@@ -1023,6 +1023,39 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
     15000,
   )
 
+  it('personal spawn and resume use native approval without opening workspace network', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const argvFile = path.join(dataDir, 'personal-argv.jsonl')
+    const workspace = {
+      root: workspaceRoot, workspace_id: 'default',
+      runtime_root: await fs.realpath(await fs.mkdtemp(path.join(dataDir, 'private-runtime-'))),
+    }
+    const session = randomUUID()
+    const rolloutFile = path.join(workspace.runtime_root, '.codex', 'sessions', rolloutFileNameFor(session))
+    const codexBin = codexBinFor([{ output: 'ok', exit: true }], '', { argvFile, rolloutFile })
+    const adapter = new CodexWorkerAdapter({ dataDir, tmux, codexBin, sessionDiscoveryTimeoutMs: 500 })
+    try {
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] })
+      const worker_id = 'codextest-' + randomUUID().slice(0, 8)
+      const first = await adapter.spawn({ worker_id, prompt: 'start', workspace })
+      await waitForState(adapter, first, 'exited')
+      const next = await adapter.resume({ worker_id, seq: 1, session_ref: session }, 'resume', { workspace })
+      await waitForState(adapter, next, 'exited')
+      const commands = (await fs.readFile(argvFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[])
+      expect(commands).toHaveLength(2)
+      expect(commands[1].slice(-2)).toEqual(['resume', session])
+      for (const args of commands) {
+        expect(args[0]).toBe('--approve-for-me')
+        expect(args).not.toContain('sandbox_workspace_write.network_access=true')
+        expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
+        expect(args).not.toContain('--sandbox')
+      }
+    } finally {
+      selected.mockRestore()
+      await adapter.dispose()
+    }
+  }, 15000)
+
   it(
     'resume command uses approve-for-me before resume with network access',
     async () => {

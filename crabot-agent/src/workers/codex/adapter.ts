@@ -16,8 +16,7 @@ import { isStandardComputerUse } from '../../agent/computer-use-owner.js'
  * Codex WorkerAdapter.
  *
  * Interactive incarnations run in tmux with approve-for-me (which selects the workspace-write
- * sandbox), and
- * workspace network access. spawn/resume wait for bracketed-paste readiness and submit opening
+ * sandbox). Spawn/resume wait for bracketed-paste readiness and submit opening
  * input through the guarded `empty -> one paste -> pending -> submit` transaction (the adapter
  * repeats the same native submission key once, never a second paste). `initial_input` on the returned handle gives the harness explicit state
  * and text ownership for accepted, not_pasted, and pending_in_ui outcomes.
@@ -111,11 +110,13 @@ const INTERACTION_PROBE_DELAYS_MS = [100, 200, 400, 800, 1600] as const
 // Codex history/revert UI instead of interrupting the active turn.
 const INTERRUPT_PROBE_DELAYS_MS = [300, 600, 1200, 2400] as const
 
-/** spawn/resume 都要带的主命令级选项:放行 workspace-write 沙箱的出网。见文件头
- * "spawn/resume 启动参数"节。取值只含 `[A-Za-z_.=]`,不含 shell 元字符,拼进经 `sh -c`
- * 跑的 tmux 命令行时无需额外引号。 */
-const CODEX_NETWORK_ACCESS_OPT = '-c sandbox_workspace_write.network_access=true'
-const CODEX_HOOK_TRUST_OPT = '--dangerously-bypass-hook-trust'
+// --approve-for-me selects the vendor sandbox. Personal installations leave
+// network access to that policy instead of granting it on every invocation.
+function interactiveCodexArgs(): string {
+  const network = installedPersonalExecutionPlatform() ? '' : ' -c sandbox_workspace_write.network_access=true'
+  return `--approve-for-me${network} --dangerously-bypass-hook-trust`
+}
+
 const CODEX_CREDENTIAL_FILES = ['.codex/config.toml', '.codex/auth.json'] as const
 
 /** POSIX shell 单引号转义,与 cc adapter 的私有 shQuote 同款用法(独立复制一份)。 */
@@ -1397,7 +1398,6 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 不传 --skip-git-repo-check(m2 实测顶层交互式 codex 不支持这个 flag,只有 codex exec
     // 才有——见文件头"spawn/resume 启动参数"节);受信目录改由 provision 写进 config.toml 的
     // [projects."<realpath>"] trust_level = "trusted" 解决。
-    // 网络放行见文件头"spawn/resume 启动参数"节。
     // newSession 成功之后才落 meta(running)+注册 runtime,同 cc 纪律:tmux 失败时不留任何
     // 持久痕迹,同 worker_id 可安全重试。CODEX_HOME 经 tmux -e 传给会话进程(execFile 直传
     // argv,不经过 shell 插值,不需要额外转义);PATH 同样经 -e 显式前置 codexBin 所在真实
@@ -1423,7 +1423,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       await assertNoCodexHookSources(codexHome, 'spawn')
       await installGeneratedCodexHookConfiguration(codexHome, eventChannel, 'spawn')
       spawnStartedAt = Date.now()
-      const command = `${spawnBin} --approve-for-me ${CODEX_NETWORK_ACCESS_OPT} ${CODEX_HOOK_TRUST_OPT}`
+      const command = `${spawnBin} ${interactiveCodexArgs()}`
       controlEndpoint = await this.tmux.newSession({
         name: sessionName, cwd: spec.workspace.root, command, env, control_log_path: controlDiagnosticPath({ dir, seq }),
       })
@@ -1722,7 +1722,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       await assertCodexProjectConfiguration(workspace, resumeCodexHome, opts?.connection_env)
       await assertNoCodexHookSources(resumeCodexHome, 'resume')
       await installGeneratedCodexHookConfiguration(resumeCodexHome, eventChannel, 'resume')
-      const command = `${resumeBin} --approve-for-me ${CODEX_NETWORK_ACCESS_OPT} ${CODEX_HOOK_TRUST_OPT} resume ${shQuote(prev.session_ref)}`
+      const command = `${resumeBin} ${interactiveCodexArgs()} resume ${shQuote(prev.session_ref)}`
       const controlEndpoint = await this.tmux.newSession({
         name: sessionName, cwd: prevRuntime.workspaceRoot, command,
         env,
