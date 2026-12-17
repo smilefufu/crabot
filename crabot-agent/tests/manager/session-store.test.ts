@@ -39,29 +39,6 @@ describe('ManagerSessionStore', () => {
     await fs.rm(dir, { recursive: true, force: true })
   })
 
-  it('only confirms a channel receipt from the original directory and a completed durable publication', async () => {
-    const key: ManagerKey = 'wechat::receipt-owner'
-    const receipt = 'a'.repeat(64), message = 'b'.repeat(64)
-    const state = { key, recent: [], foldedCount: 0, committedSystemChannelReceipts: [receipt + '/' + message] }
-    const session = join(dir, encodeSegment(key))
-    await store.ensureSession(key)
-    const realOpen = fs.open.bind(fs)
-    const failed = vi.spyOn(fs, 'open').mockImplementation(async (path, ...args) => {
-      if (path === session && args[0] === 'r') throw new Error('synthetic directory sync failure')
-      return realOpen(path, ...args)
-    })
-    try { await expect(store.save(state)).rejects.toThrow('synthetic directory sync failure') }
-    finally { failed.mockRestore() }
-    expect(await store.hasSystemChannelReceipt(key, receipt)).toBe(false)
-    await store.save(state)
-    expect(await store.hasSystemChannelReceipt(key, receipt, message)).toBe(true)
-    await expect(store.hasSystemChannelReceipt(key, receipt, 'c'.repeat(64))).rejects.toThrow()
-    const moved = join(dir, 'different-manager-directory')
-    await fs.rename(session, moved)
-    await fs.symlink(moved, session, 'dir')
-    await expect(store.hasSystemChannelReceipt(key, receipt)).rejects.toThrow()
-  })
-
   it('save 后 load 往返,含 rollingSummary/recent/lastActiveAt/foldedCount 全部字段', async () => {
     const key: ManagerKey = 'wechat::sess-1'
     const state: ManagerSessionState = {

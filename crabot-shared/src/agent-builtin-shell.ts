@@ -32,6 +32,7 @@ export type AgentBuiltinShellResult =
   | { stopped: boolean }
 
 const uuid = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value)
+const requestWorkerId = (value: unknown): value is string => typeof value === 'string' && /^w-request-[0-9a-f]{64}$/.test(value)
 const uint64 = (value: unknown): value is string => typeof value === 'string' && /^(?:0|[1-9][0-9]{0,19})$/.test(value)
   && BigInt(value) <= 18446744073709551615n
 const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
@@ -43,7 +44,9 @@ const invalid = (): never => { throw Object.assign(new Error('Invalid managed Ba
 export function isExecutionTaskWorkspaceBinding(value: unknown): value is ExecutionTaskWorkspaceBinding {
   return record(value) && exact(value, 'device,inode,layout,worker_id')
     && (value.layout === 'default_task' || value.layout === 'legacy_task')
-    && typeof value.worker_id === 'string' && value.worker_id.startsWith('w-') && uuid(value.worker_id.slice(2))
+    && typeof value.worker_id === 'string'
+    && ((value.worker_id.startsWith('w-') && uuid(value.worker_id.slice(2)))
+      || (value.layout === 'default_task' && requestWorkerId(value.worker_id)))
     && uint64(value.device) && uint64(value.inode) && value.inode !== '0'
 }
 

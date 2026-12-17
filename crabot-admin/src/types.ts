@@ -1973,7 +1973,6 @@ export interface MediaUsage {
 
 /** 聊天消息 */
 export interface ChatMessage {
-  intake?: import('crabot-client').ChatIntakeResult
   message_id: string
   role: 'user' | 'assistant'
   content: MessageContent
@@ -2072,7 +2071,7 @@ export interface ChatTaskSnapshot {
 
 /** 服务端发送的聊天消息 */
 export interface ChatServerMessage {
-  type: 'chat_reply' | 'chat_error' | 'chat_push' | 'chat_task_update' | 'chat_message_tagged' | 'chat_message_deleted' | 'chat_message_acked' | 'chat_intake_changed'
+  type: 'chat_reply' | 'chat_error' | 'chat_push' | 'chat_task_update' | 'chat_message_tagged' | 'chat_message_deleted' | 'chat_message_acked'
   /** 单 ID 兼容；新写可为一个 request_ids 成员。 */
   request_id?: string
   /** 同一 assistant response 显式结算的请求集合；chat_message_acked 携带已接收标记的请求集合；主动 push 省略。 */

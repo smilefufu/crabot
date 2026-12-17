@@ -1,13 +1,5 @@
 import type { HealthResult } from './base-protocol.js'
 import type { ModuleBase, RpcHandlerContext } from './module-base.js'
-import type { SystemChannelAccount, SystemChannelIntakeResult, SystemChannelOriginal } from './system-channel-intake.js'
-
-/** Bound to the lifetime of one registered Channel process and its authenticated platform account. */
-export interface SystemChannelReceiver {
-  readonly signal: AbortSignal
-  open(account: SystemChannelAccount): Promise<void>
-  submit(original: SystemChannelOriginal): Promise<Exclude<SystemChannelIntakeResult, { state: 'ready' }>>
-}
 
 export interface ChannelService {
   methods: Record<string, (params: any, context?: RpcHandlerContext) => unknown>

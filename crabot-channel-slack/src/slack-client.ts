@@ -142,8 +142,7 @@ export class SlackClient implements SlackApi {
   private readonly activeUpgrades = new Set<(err?: Error) => void>()
   private handshakeTimer?: ReturnType<typeof setTimeout>
   private stopped = false
-  private eventHandler?: { receive: (body: SlackEnvelope) => Promise<void>; waitForOriginalReceipt: boolean }
-  private connectionGeneration = 0
+  private eventHandler?: (body: SlackEnvelope) => Promise<void>
   private eventListenerAttached = false
 
   constructor(botToken: string, appToken: string, options: SlackClientOptions = {}) {
@@ -184,7 +183,6 @@ export class SlackClient implements SlackApi {
         void Promise.resolve(this.socket.disconnect()).catch(() => {})
         return
       }
-      this.connectionGeneration++
       this.connected = true
       console.log(`[Slack] Socket connected (proxy=${effectiveProxy()})`)
     })
@@ -365,28 +363,17 @@ export class SlackClient implements SlackApi {
     }
   }
 
-  async start(onEvent: (body: SlackEnvelope) => Promise<void>, waitForOriginalReceipt = false) {
+  async start(onEvent: (body: SlackEnvelope) => Promise<void>) {
     this.stopped = false
-    this.eventHandler = { receive: onEvent, waitForOriginalReceipt }
+    this.eventHandler = onEvent
     if (!this.eventListenerAttached) {
       this.eventListenerAttached = true
       this.socket.on('slack_event', async ({ type, body, ack }: { type: string; body: SlackEnvelope; ack: () => Promise<void> }) => {
         if (type !== 'events_api') { await ack().catch(() => {}); return }
-        const handler = this.eventHandler!
-        if (handler.waitForOriginalReceipt && body?.event?.type === 'message') {
-          const generation = this.connectionGeneration
-          if (this.stopped || !this.connected) return
-          try {
-            await handler.receive(body)
-            if (this.stopped || !this.connected || generation !== this.connectionGeneration || handler !== this.eventHandler) return
-            await ack()
-          } catch { console.warn('[Slack] 本次普通消息未确认，等待平台重新投递。') }
-          return
-        }
         try {
           await ack() // Transport receipt only; neither authorization nor Agent consumption.
           for (let attempt = 0; attempt < 3; attempt++) {
-            try { await this.eventHandler!.receive(body); return }
+            try { await this.eventHandler!(body); return }
             catch { if (attempt === 2) console.error('[Slack] inbound delivery failed after bounded retries') }
           }
         } catch { console.error('[Slack] event acknowledgement failed') }

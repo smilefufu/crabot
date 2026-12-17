@@ -420,39 +420,6 @@ describe.skipIf(process.platform==='win32')('actual Root pool composition with e
     }finally{await service.close()}
   })
 
-  it('shares the service pool for execution turns and requires both protection and the original Core without creating work',async()=>{
-    const f=fixture(),service=await f.open()
-    try {
-      const owner={instance_id:f.instance(1),runtime_id:'a'.repeat(64)}
-      const peer=f.dependencies.native.inspectProcess(900)!
-      const context={uid:62001,peer,owner,connection_id:'current',isCurrent:()=>true}
-      const request={version:1,id:1,generation:uuid(3),method:'system_execution_turn',turn:{action:'request',turn_id:uuid(88)}} as const
-      const call=()=>captured.dispatch!.call(context,request)
-      await expect(call()).rejects.toThrow('NOT_READY')
-      f.dependencies.checkPolicy=async()=>({state:'ready',reason_codes:[]})
-      f.dependencies.network.backend=()=>({engine:peer,server:peer,uplink:peer,uid:62001,gid:62001})
-      await expect(call()).rejects.toThrow('STALE_INSTANCE')
-      const pool=captured.resources.mock.calls.at(-1)![6]
-      const ledger=pool.ledger as import('./sqlite-execution-resource-ledger.js').SqliteExecutionResourceLedger
-      const reserved=ledger.reserveControlSlot(f.positions[0].baseline.baseline_id,{instance_id:owner.instance_id,uid:62001,gid:62001,
-        boot_id:f.positions[0].identity.boot_id,binding_sha256:executionAccountBinding(f.accounts[0]),startup_id:uuid(85)})
-      if(reserved.status!=='reserved')throw new Error('test control reservation failed')
-      const original=ledger.commitControlSlot(reserved.lease)
-      vi.spyOn(LinuxExecutionManagedCoreLauncher.prototype,'snapshot').mockReturnValue({version:1,baseline_id:original.baseline_id,
-        instance_id:owner.instance_id,uid:62001,phase:'running',launch:{startup_id:original.startup_id},birth:null} as ReturnType<LinuxExecutionManagedCoreLauncher['snapshot']>)
-      vi.spyOn(LinuxExecutionManagedCoreLauncher.prototype,'lookup').mockReturnValue({} as NonNullable<ReturnType<LinuxExecutionManagedCoreLauncher['lookup']>>)
-      const before=ledger.snapshot()
-      await expect(call()).resolves.toMatchObject({owner,turn:{turn_id:uuid(88),state:'ready'}})
-      f.dependencies.network.backend=()=>null
-      await expect(call()).rejects.toThrow('NOT_READY')
-      await expect(captured.dispatch!.call(context,{...request,turn:{...request.turn,action:'finish'}}))
-        .resolves.toEqual({owner,turn:{turn_id:uuid(88),state:'finished'}})
-      expect(ledger.snapshot()).toEqual(before)
-      expect(f.rows('pool_lease')).toEqual([original])
-      expect(f.rows('domain')).toEqual([])
-    } finally { await service.close() }
-  })
-
   it('does not reserve business work from a supplied owner without an original running Core',async()=>{
     const f=fixture(),service=await f.open()
     try{

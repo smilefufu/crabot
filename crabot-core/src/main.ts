@@ -218,10 +218,6 @@ async function main(): Promise<void> {
       : personal ? async () => {
         if (!host.selectedHostInstallation(CRABOT_ROOT, DATA_DIR)) throw new Error('当前个人安装无法核验。')
       } : undefined,
-    systemExecutionTurn: managedSystem && process.platform === 'linux'
-      && require('../../scripts/lib/cli-location.cjs').assertSelectedCli(CRABOT_ROOT)?.scope === 'system'
-      ? (params, current) => require('../../scripts/lib/system-execution-control.mjs')
-        .requestManagedSystemExecutionTurn(CRABOT_ROOT, managedSystem, params, current) : undefined,
     allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,

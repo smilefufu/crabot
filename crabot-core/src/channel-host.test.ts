@@ -5,13 +5,8 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ModuleBase, mountChannel, RpcError } from 'crabot-shared'
-import { isSystemChannelIntakeParams, systemChannelOriginalSha256, type SystemChannelOriginal } from 'crabot-shared/dist/system-channel-intake.js'
-import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import { CordisChannelHost } from './channel-host.js'
-vi.mock('crabot-shared/dist/runtime-rpc.js', async original => ({
-  ...await original<typeof import('crabot-shared/dist/runtime-rpc.js')>(),
-  getProcessRpcPeer: () => ({}),
-}))
+vi.mock('crabot-shared', async original => ({ ...await original<typeof import('crabot-shared')>(), getProcessRpcPeer: () => ({}) }))
 afterEach(() => vi.restoreAllMocks())
 
 describe('Cordis platform business adapter', () => {
@@ -49,60 +44,6 @@ describe('Cordis platform business adapter', () => {
   })
 })
 
-describe('current platform binding after the fixed Admin loses a return or restarts', () => {
-  it.each([false,true])('only a new platform call reopens the original account; stop during reopen=%s', async stop => {
-    const config = {module_id:'ch',module_type:'channel' as const,version:'1',protocol_version:'1'}
-    const account = {platform_account_id:'original-bot'}
-    const m: SystemChannelOriginal = {kind:'original',platform_session_id:'room',message:{
-      platform_message_id:'42',session:{channel_id:'ch',session_id:'s',type:'private'},
-      sender:{platform_user_id:'u',platform_display_name:'name'},content:{type:'text',text:'fixture'},
-      features:{is_mention_crab:false},platform_timestamp:new Date().toISOString()
-    }}
-    let receiver!:SystemChannelReceiver
-    const calls:string[]=[]
-    const reopening=Promise.withResolvers<void>()
-    let first=true
-    const host = new CordisChannelHost({createConfig:()=>config,apply:async()=>{throw Error('unprotected')},
-      async applySystemChannel(ctx,c,r){
-        receiver=r
-        await r.open(account)
-        ctx.crabotChannels.set(c.module_id,{methods:{},getHealthDetails:async()=>({})})
-      }},config,19901,true)
-    const client=(host as any).rpcClient
-    vi.spyOn(client,'callModuleManager').mockResolvedValue({registered:true})
-    vi.spyOn(client,'callModuleManagerSensitive').mockImplementation(async (...args: unknown[])=>{
-      const params=args[1]
-      if(!isSystemChannelIntakeParams(params))throw Error('invalid')
-      calls.push(params.action)
-      expect(params.account).toEqual(account)
-      if(params.action==='open'){
-        if(calls.length>1)await reopening.promise
-        return {state:'ready'}
-      }
-      if(first){first=false;throw Error('original reply lost')}
-      return {state:'accepted',receipt_id:'original',original_sha256:systemChannelOriginalSha256(params.account,params.original)}
-    })
-    try{
-      await (host as any).onStart()
-      await host.register()
-      await expect(receiver.submit(m)).rejects.toThrow('lost')
-      expect(await (host as any).getHealthDetails()).toMatchObject({ordinary_intake:'waiting_for_original_admin'})
-      await new Promise<void>(r=>setImmediate(r))
-      expect(calls).toEqual(['open','submit'])
-      await expect(receiver.open({platform_account_id:'other-bot'})).rejects.toThrow()
-      const current=Promise.allSettled([receiver.submit(m),receiver.submit(m)])
-      await new Promise<void>(r=>setImmediate(r))
-      expect(calls).toEqual(['open','submit','open'])
-      if(stop)await (host as any).onStop()
-      reopening.resolve()
-      const results=await current
-      if(!stop)expect(await (host as any).getHealthDetails()).toEqual({})
-      expect(results.map(result=>result.status)).toEqual(stop?['rejected','rejected']:['fulfilled','fulfilled'])
-      expect(calls).toEqual(stop?['open','submit','open']:['open','submit','open','submit','submit'])
-    }finally{reopening.resolve();if(!stop)await (host as any).onStop()}
-  })
-})
-
 async function runChannelHostChild(
   pluginCode: string,
   onRpcCall?: (
@@ -112,16 +53,9 @@ async function runChannelHostChild(
   ) => void,
   timeoutMs = 3000,
   onRpcReply?: (msg: { kind: string; id: string; value?: unknown; error?: unknown }) => void,
-  systemPlugin?: 'v1' | 'legacy',
 ): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-channel-host-'))
-  const pluginPath = path.join(dir, systemPlugin ? 'dist/main.js' : 'plugin.cjs')
-  if (systemPlugin) {
-    await fs.mkdir(path.dirname(pluginPath))
-    await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({
-      main: 'dist/main.js', ...(systemPlugin === 'v1' ? { crabot: { system_channel_intake: 1 } } : {}),
-    }))
-  }
+  const pluginPath = path.join(dir, 'plugin.cjs')
   await fs.writeFile(pluginPath, pluginCode, 'utf8')
   const child = spawn(process.execPath, [path.resolve('dist/channel-host.js')], {
     env: {
@@ -129,7 +63,6 @@ async function runChannelHostChild(
       CRABOT_RPC_TRANSPORT: 'ipc',
       Crabot_PORT: '21099',
       CRABOT_CHANNEL_PLUGIN_PATH: pluginPath,
-      ...(systemPlugin ? { CRABOT_SYSTEM_CHANNEL_INTAKE: '1' } : {}),
     },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     serialization: 'advanced',
@@ -178,48 +111,6 @@ async function runChannelHostChild(
     await fs.rm(dir, { recursive: true, force: true })
   }
 }
-
-describe('registered Linux system Channel intake', () => {
-  const plugin = `
-    exports.createConfig = () => ({module_id:'tg-fixture',module_type:'channel',version:'1',protocol_version:'1'});
-    exports.apply = () => {throw Error('legacy consumption');};
-    exports.applySystemChannel = async (ctx, conf, intake) => {
-      console.error('platform started'); await intake.open({platform_account_id:'qa-account'});
-      console.error('platform consuming'); ctx.crabotChannels.set(conf.module_id,{ methods:{},getHealthDetails:async()=>({}) });
-    };
-  `
-  it('blocks an old package before loading any top-level platform code', async () => {
-    const result = await runChannelHostChild('throw Error("legacy plugin executed")', undefined, 3000, undefined, 'legacy')
-    expect(result.code).toBe(1)
-    expect(result.stderr).toContain('升级')
-    expect(result.stderr).not.toContain('legacy plugin executed')
-  })
-  it('a rejected registration prevents the selected plugin from starting the platform', async () => {
-    const result = await runChannelHostChild(plugin, ({call}, fail) => {
-      expect(call.method).toBe('register')
-      fail({code:'SERVICE_UNAVAILABLE',message:'register rejected'})
-    }, 3000, undefined, 'v1')
-    expect(result.code).toBe(1)
-    expect(result.stderr).toContain('register rejected')
-    expect(result.stderr).not.toMatch(/platform started|legacy consumption/)
-  })
-  it.each([false, true])('only consumes upon original Admin readiness (%s)', async ready => {
-    const order: string[] = []
-    const result = await runChannelHostChild(plugin, ({call}, _fail, rpc) => {
-      order.push(call.method)
-      if (call.method === 'register') rpc.replyResult({registered:true})
-      if (call.method === 'system_channel_intake') {
-        rpc.replyResult(ready ? {state:'ready'} : {subscriber_count:1})
-        if (ready) setTimeout(() => rpc.callMethod('close','shutdown'), 20)
-      }
-    }, 3000, undefined, 'v1')
-    expect(order).toEqual(['register','system_channel_intake'])
-    expect(result.code).toBe(ready ? 0 : 1)
-    expect(result.stderr).toContain('platform started')
-    expect(result.stderr.includes('platform consuming')).toBe(ready)
-    expect(result.stderr).not.toContain('legacy consumption')
-  })
-})
 
 describe('CordisChannelHost startup failure process exit', () => {
   it('exits with code 1 instead of hanging on IPC when plugin startup fails', async () => {

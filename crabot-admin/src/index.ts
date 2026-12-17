@@ -22,7 +22,7 @@ import { isUserSandboxChallengeId, type AdminUserSandboxSettingParams, type Veri
   type VerifyUserSandboxHumanResult, type VerifiedUserSandboxSetting, type UserSandboxOwnerConfirmation } from 'crabot-shared/dist/user-sandbox-setting.js'
 import { parseAdminManagedCodexApprovalRequest, parseAdminManagedCodexApprovalResult,
   type VerifyManagedCodexHumanParams, type VerifyManagedCodexHumanResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
-import { ChatIntakeActionSchema, RequestIdSchema, parseChatMultipartMetadata } from 'crabot-client'
+import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
 import { VoiceGateway } from './voice-gateway.js'
@@ -41,7 +41,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http'
 import type { Socket, Server as NetServer } from 'node:net'
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
-import { createReadStream, createWriteStream, constants as fsConstants } from 'node:fs'
+import { createReadStream, createWriteStream } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
@@ -306,7 +306,6 @@ import {
 } from './schedule-migration.js'
 import { ModuleInstaller } from './module-installer.js'
 import { ChatManager, buildChatTaskSnapshot } from './chat-manager.js'
-import { chatIntakeHttpError, type SystemChatLogin } from './system-chat-intake.js'
 import { MediaStore } from './media-store.js'
 import { handleTmpPageRequest, resolveTmpPageBaseUrl } from './tmp-page-proxy.js'
 import {
@@ -321,13 +320,6 @@ import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
 import { Cron } from 'croner'
 import { ScheduleEngine } from './schedule-engine.js'
-import { getProcessRpcPeer } from 'crabot-shared/dist/runtime-rpc.js'
-import { isAcceptSystemChannelIntakeParams, type SystemChannelOrigin, type SystemChannelOriginal, type SystemChannelAccount } from 'crabot-shared/dist/system-channel-intake.js'
-import { SystemChannelIntake } from './system-channel-intake.js'
-import { SystemChannelDispatch } from './system-channel-dispatch.js'
-import { SystemExecutionTurn } from './system-execution-turn.js'
-import { SystemScheduleDispatch } from './system-schedule-dispatch.js'
-import { SystemScheduleIntake, sameSchedulePlan } from './system-schedule-intake.js'
 import { renderScheduleInstruction } from './schedule-instruction.js'
 import {
   collectDialogObjectChannelSessions,
@@ -856,18 +848,6 @@ export class AdminModule extends ModuleBase {
 
   // 调度引擎
   private scheduleEngine: ScheduleEngine
-  private readonly systemExecutionTurns: boolean
-  private systemChannelStore?: SystemChannelIntake
-  private systemChannelDispatch?: SystemChannelDispatch
-  private readonly systemChannelBindings = new Map<string, {origin: SystemChannelOrigin; account: SystemChannelAccount}>()
-  private systemChannelFriendsVerified = true
-  private systemTurns?: SystemExecutionTurn
-  private systemScheduleStore?: SystemScheduleIntake
-  private systemScheduleDispatch?: SystemScheduleDispatch
-  private readonly systemScheduleLimit = 4096
-  private readonly scheduleAdmissions = new Map<string, { current: Schedule; tail: Promise<void> }>()
-  private admittingSchedules = 0
-  private schedulesUnreadable = false
 
   // Memory v2 REST router
   private memoryV2Router!: ReturnType<typeof createMemoryV2RestRouter>
@@ -922,8 +902,6 @@ export class AdminModule extends ModuleBase {
   ) {
     super(moduleConfig)
     this.adminConfig = { ...DEFAULT_ADMIN_CONFIG, ...adminConfig }
-    this.systemExecutionTurns = process.env.CRABOT_SYSTEM_EXECUTION_TURNS === '1'
-    delete process.env.CRABOT_SYSTEM_EXECUTION_TURNS
     this.workspaceService = new WorkspaceService({ dataRoot: path.resolve(this.adminConfig.data_dir, '..'),
       storageRoot: process.env.WORKER_WORKSPACES_DIR || undefined,
       execution: async () => WorkspaceExecutionInventorySchema.parse(await this.callAgentRpc('get_workspace_execution_admin', {})) })
@@ -1056,10 +1034,7 @@ export class AdminModule extends ModuleBase {
       parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
     )
     this.scheduleEngine = new ScheduleEngine({
-      includeScheduledFor: this.systemExecutionTurns,
-      onTrigger: (schedule, scheduledFor) => scheduledFor === undefined
-        ? this.handleScheduleTrigger(schedule)
-        : this.admitSystemSchedule(schedule, scheduledFor),
+      onTrigger: (schedule) => this.handleScheduleTrigger(schedule),
     })
 
     this.onboardingManager = new OnboardingManager()
@@ -1262,7 +1237,6 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('consume_admin_chat_assertion', this.handleConsumeAdminChatAssertion.bind(this))
     this.registerMethod('request_admin_chat_reactivation', this.handleRequestAdminChatReactivation.bind(this))
     this.registerMethod('chat_callback', this.handleChatCallback.bind(this))
-    this.registerMethod('accept_system_channel_intake', this.acceptSystemChannelIntake.bind(this))
     this.registerMethod('get_chat_history', this.handleGetChatHistory.bind(this))
     // admin-web 伪 channel：worker send_message 出站收口（spec 2026-06-10-master-chat-redesign §4）
     this.registerMethod('send_message', this.handleChatSendMessage.bind(this))
@@ -1473,8 +1447,6 @@ export class AdminModule extends ModuleBase {
           throw new RpcError('SERVICE_UNAVAILABLE', 'Admin Chat execution readiness could not be verified')
         }
       },
-      this.systemExecutionTurns,
-      grant => this.currentSystemChatLogin(grant),
     )
     this.chatManager.setOnChatSessionReady(() => {
       void (async () => {
@@ -1553,10 +1525,6 @@ export class AdminModule extends ModuleBase {
 
   protected override async onStop(): Promise<void> {
     this.stopCoreAgentCutoverRetry()
-    if (this.systemExecutionTurns) {
-      this.scheduleEngine.stop()
-      await this.stopSystemSchedules()
-    }
     const onboardingStop = this.onboardingManager.shutdown()
     void onboardingStop.catch(() => {})
     await this.workspaceService.close()
@@ -1575,7 +1543,7 @@ export class AdminModule extends ModuleBase {
     // 停止 waiting_human 超时扫描器
     if (this.waitingHumanScanTimer) clearInterval(this.waitingHumanScanTimer)
 
-    if (!this.systemExecutionTurns) this.scheduleEngine.stop()
+    this.scheduleEngine.stop()
 
     // 保存数据
     await this.saveData()
@@ -1641,7 +1609,6 @@ export class AdminModule extends ModuleBase {
             this.agentPort = port
           }
           this.wakeCoreAgentCutover()
-          this.wakeSystemIntakes()
           this.voiceAdmin.replayPending().catch(() => console.warn('[Admin] Voice pending batches remain durable; replay will retry'))
           console.log(`[Admin] Core Agent started (port=${port}), publishing invalidation hint...`)
           this.publishAgentConfigInvalidation().catch((err: Error) => {
@@ -1674,8 +1641,6 @@ export class AdminModule extends ModuleBase {
 
       case 'channel.message_received': {
         const { channel_id, message, crab_display_name, crab_self_handle } = event.payload as { channel_id: ModuleId; message: ChannelMessageRef; crab_display_name?: string; crab_self_handle?: string }
-        if (this.systemExecutionTurns && ['text', 'image', 'file'].includes(message.content.type)
-          && this.channelManager.getInstance(channel_id)?.implementation_id !== 'channel-voice') return
         await this.handleChannelMessage(channel_id, message, crab_display_name, crab_self_handle)
         break
       }
@@ -2965,11 +2930,6 @@ export class AdminModule extends ModuleBase {
       }
 
       // Chat 路由
-      const chatIntake = /^\/api\/chat\/requests\/([^/]*)\/intake$/.exec(pathname)
-      if (chatIntake && (req.method === 'GET' || req.method === 'POST')) {
-        await this.handleChatIntakeHttp(req, res, chatIntake[1])
-        return
-      }
       if (pathname === '/api/chat/messages' && req.method === 'GET') {
         await this.handleGetChatMessagesApi(req, res, url)
         return
@@ -3939,13 +3899,6 @@ export class AdminModule extends ModuleBase {
   private async verifyHumanToken(token: string): Promise<JwtPayload | null> {
     const payload = await this.verifyAuthenticatedToken(token)
     return payload?.sub === 'admin' && !payload.agent_cli ? payload : null
-  }
-
-  private async currentSystemChatLogin(grant: SystemChatLogin): Promise<boolean> {
-    if (!this.systemExecutionTurns || grant.instance_id !== process.env.CRABOT_INSTANCE_ID || grant.exp * 1000 <= Date.now()) return false
-    const cred = await readCredentials(this.adminConfig.data_dir)
-    if (grant.desktop) return grant.epoch === (cred?.token_epoch ?? 0) && this.desktopSessions?.validate(grant.desktop, grant.exp) === true
-    return !!cred && cred.token_epoch === grant.epoch
   }
 
   private async handleVerifyManagedCodexHuman(params: VerifyManagedCodexHumanParams, context?: RpcHandlerContext): Promise<VerifyManagedCodexHumanResult> {
@@ -5558,88 +5511,7 @@ export class AdminModule extends ModuleBase {
     if (!this.cutoverActivated) throw Object.assign(new Error('Core Agent cutover is incomplete'), { code: 'ADMIN_CORE_AGENT_CUTOVER_INCOMPLETE' })
   }
 
-  private originalChannelStore(): SystemChannelIntake {
-    const store = this.systemChannelStore
-    if (!this.systemExecutionTurns || !this.dataLoaded || !this.systemChannelFriendsVerified || !store || !getProcessRpcPeer()) {
-      throw new RpcError('SERVICE_UNAVAILABLE', '本人渠道收件尚未就绪。请核实后台状态和好友数据后重试。')
-    }
-    return store
-  }
-
-  private startSystemChannelIntake(): void {
-    if (!this.systemExecutionTurns || !this.dataLoaded || this.systemChannelStore) return
-    try {
-      this.systemChannelStore = new SystemChannelIntake(path.resolve(this.adminConfig.data_dir), {
-        records: 4096, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
-      }, {
-        requireCurrent: origin => this.requireSystemChannel(origin),
-        classify: async (origin, original) => {
-          const decision = await this.systemChannelDecision(origin, original)
-          if (decision.state !== 'authorized') return { state: decision.state }
-          return { state: 'authorized', authorized: {
-            message: decision.message, friend: decision.friend,
-            ...(original.crab_display_name !== undefined ? { crab_display_name: original.crab_display_name } : {}),
-            ...(original.crab_self_handle !== undefined ? { crab_self_handle: original.crab_self_handle } : {}),
-          } }
-        },
-        onAuthorized: (origin, authorized) => this.publishMessageAuthorizedEvent(
-          origin.channel_id, authorized.message, authorized.friend, authorized.crab_display_name, authorized.crab_self_handle,
-        ),
-        handleControl: async (origin, original) => {
-          const decision = await this.systemChannelDecision(origin, original)
-          await this.requireSystemChannel(origin)
-          return decision.state === 'control' && decision.perform()
-        },
-      })
-    } catch {
-      console.error('[Admin] 无法打开本人渠道收件记录。请核对后台数据目录的权限和可用空间，修复后重启后台。')
-    }
-  }
-
-  private async requireSystemChannel(origin: SystemChannelOrigin): Promise<void> {
-    const store = this.originalChannelStore(), peer = getProcessRpcPeer()!
-    const instanceId = process.env.CRABOT_INSTANCE_ID, mmPort = Number(process.env.CRABOT_MM_PORT)
-    const unavailable = () => new RpcError('SERVICE_UNAVAILABLE', '本人渠道的原运行或插件尚未核实。请核对渠道配置和模块状态。')
-    const instance = this.channelManager.getInstance(origin.channel_id)
-    const impl = this.channelManager.getImplementation(origin.implementation_id)
-    if (!instanceId || !Number.isSafeInteger(mmPort) || mmPort <= 0 || !instance?.module_registered
-      || !impl?.installed_path || impl.id === 'channel-voice' || instance.implementation_id !== impl.id) throw unavailable()
-    const { modules } = await peer.call<{modules: ResolvedModule[]}>({ target: mmPort, method: 'resolve', source: this.config.moduleId,
-      params: { module_id: origin.channel_id } }, 1000)
-    if (modules.length !== 1 || modules[0].module_id !== origin.channel_id || modules[0].module_type !== 'channel') throw unavailable()
-    const identity = await peer.call<unknown>({ target: modules[0].port, method: 'get_runtime_identity', source: this.config.moduleId, params: {} }, 1400)
-    const current = this.channelManager.getImplementation(origin.implementation_id)
-    if (this.originalChannelStore() !== store || getProcessRpcPeer() !== peer || this.channelManager.getInstance(origin.channel_id) !== instance
-      || current?.installed_path !== impl.installed_path || current.version !== impl.version
-      || !isDeepStrictEqual(identity, { instance_id: instanceId, module_id: origin.channel_id, runtime_id: origin.runtime_id })) throw unavailable()
-  }
-
-  private async acceptSystemChannelIntake(params: unknown, context?: RpcHandlerContext) {
-    if (context?.authorizationBearer || !isAcceptSystemChannelIntakeParams(params)) throw new RpcError('FORBIDDEN', '渠道来源或原件未核实。')
-    const store = this.originalChannelStore()
-    const result = await store.accept(params)
-    if (this.originalChannelStore() !== store) throw new RpcError('SERVICE_UNAVAILABLE', '原后台已停止收件。')
-    if (params.intake.action === 'open') this.systemChannelBindings.set(params.origin.channel_id, { origin: params.origin, account: params.intake.account })
-    if (this.cutoverActivated) this.systemChannelDispatch?.wake()
-    return result
-  }
-
-  private async systemChannelDecision(origin: SystemChannelOrigin, original: SystemChannelOriginal) {
-    this.originalChannelStore()
-    const { message } = original, channel = origin.channel_id, session = message.session
-    if (session.channel_id !== channel) throw new RpcError('FORBIDDEN', '原消息会话不符。')
-    if (session.type === 'group') {
-      const current = await this.resolveChannelSession(channel, session.session_id, this.getMasterPlatformUserIdsForChannel(channel))
-      if (current.channel_id !== channel || current.id !== session.session_id || current.type !== 'group'
-        || (current.platform_session_id !== undefined && current.platform_session_id !== original.platform_session_id)) {
-        throw new RpcError('SERVICE_UNAVAILABLE', '无法核实原群聊与平台会话。')
-      }
-      if (!sessionHasMasterParticipant(current, this.friends.values())) return { state: 'ignored' } as const
-    }
-    return this.ordinaryChannelDecision(channel, message, true)
-  }
-
-  private ordinaryChannelDecision<T extends ChannelMessageRef>(channel: ModuleId, message: T, verifyPending: boolean) {
+  private ordinaryChannelDecision<T extends ChannelMessageRef>(channel: ModuleId, message: T) {
     const { platform_user_id: sender, platform_display_name: name } = message.sender
     const friend = this.resolveFriendByChannelIdentity(channel, sender)
     const body = normalizeSlash(message.content.text ?? '')
@@ -5648,9 +5520,9 @@ export class AdminModule extends ModuleBase {
       if (message.session.type !== 'private') return { state: 'ignored' } as const
       if (friend) return control(() => this.replyClaimHint(channel, message.session.session_id, sender, ALREADY_CLAIMED_HINT_TEXT))
       return control(async () => {
-        const result = await this.handleUpsertPendingMessage({ channel_id: channel, platform_user_id: sender, platform_display_name: name,
+        await this.handleUpsertPendingMessage({ channel_id: channel, platform_user_id: sender, platform_display_name: name,
           content_preview: body, intent: CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply', raw_message: message })
-        return !verifyPending || this.confirmChannelPendingMessage(result.pending_message)
+        return true
       })
     }
     if (friend?.permission === 'master') {
@@ -5669,29 +5541,6 @@ export class AdminModule extends ModuleBase {
       created_at: now, updated_at: now,
     }
     return { state: 'authorized', message, friend: guest } as const
-  }
-
-  private async confirmChannelPendingMessage(pending: PendingMessage): Promise<boolean> {
-    const file = await fs.open(this.pendingMessagesFilePath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
-    try {
-      const st = await file.stat()
-      if (!st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() || st.size < 1 || st.size > 8 * 1024 * 1024) return false
-      const bytes = Buffer.alloc(st.size + 1)
-      let offset = 0
-      while (offset < bytes.length) {
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset)
-        if (!bytesRead) break
-        offset += bytesRead
-      }
-      if (offset !== st.size) return false
-      const entries: unknown = JSON.parse(bytes.subarray(0, offset).toString('utf8'))
-      if (!Array.isArray(entries) || entries.filter(entry => isDeepStrictEqual(entry, pending)).length !== 1) return false
-      await file.sync()
-      const directory = await fs.open(path.dirname(this.pendingMessagesFilePath), fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW)
-      try { await directory.sync() } finally { await directory.close() }
-      const current = await fs.lstat(this.pendingMessagesFilePath)
-      return current.dev === st.dev && current.ino === st.ino && current.ctimeMs === st.ctimeMs && this.pendingMessages.get(pending.id) === pending
-    } finally { await file.close() }
   }
 
 
@@ -5727,7 +5576,7 @@ export class AdminModule extends ModuleBase {
       return
     }
 
-    const decision = this.ordinaryChannelDecision(channelId, message, false)
+    const decision = this.ordinaryChannelDecision(channelId, message)
     if (decision.state === 'control') await decision.perform()
     else if (decision.state === 'authorized') {
       await this.publishMessageAuthorizedEvent(channelId, decision.message, decision.friend, crabDisplayName, crabSelfHandle)
@@ -5893,8 +5742,7 @@ export class AdminModule extends ModuleBase {
         }
       }
       console.log(`[Admin] Loaded ${this.friends.size} friends`)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') this.systemChannelFriendsVerified = false
+    } catch {
       console.log('[Admin] No existing friends data, starting fresh')
     }
 
@@ -5954,10 +5802,6 @@ export class AdminModule extends ModuleBase {
     try {
       const schedulesData = await fs.readFile(this.schedulesFilePath, 'utf-8')
       const schedulesArray = JSON.parse(schedulesData) as Schedule[]
-      if (this.systemExecutionTurns && (!Array.isArray(schedulesArray)
-        || schedulesArray.some(s => !s?.id || !s.trigger) || new Set(schedulesArray.map(s => s.id)).size !== schedulesArray.length)) {
-        throw new Error('无法核实原定时计划。')
-      }
       for (const schedule of schedulesArray) {
         this.schedules.set(schedule.id, schedule)
       }
@@ -5965,13 +5809,8 @@ export class AdminModule extends ModuleBase {
 
       // 一次性迁移 legacy task_template.input.target_* → target_session（幂等，跑失败 no-op）
       await this.runScheduleMigration()
-    } catch (error) {
-      if (this.systemExecutionTurns && (error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.schedulesUnreadable = true
-        console.error('[Admin] 无法读取原定时计划，已暂停定时服务。请核对 schedules.json 和访问权限后重启实例。')
-      } else {
-        console.log('[Admin] No existing schedules data')
-      }
+    } catch {
+      console.log('[Admin] No existing schedules data')
     }
 
     // Legacy Admin tasks are no longer executable in v3. Any persisted non-terminal
@@ -6064,7 +5903,6 @@ export class AdminModule extends ModuleBase {
   }
 
   private async repairScheduleTargetSessionReference(schedule: Schedule): Promise<Schedule> {
-    const verifyOriginal = this.systemExecutionTurns && !schedule.is_builtin && !schedule.script
     const targetSessionLookup: TargetSessionRepairLookup = async (channelId, sessionId, platformSessionId, scheduleForLookup) => {
       const expectedType = scheduleForLookup?.target_session?.type
       if (platformSessionId && expectedType) {
@@ -6074,7 +5912,6 @@ export class AdminModule extends ModuleBase {
             (s) => s.platform_session_id === platformSessionId && s.type === expectedType,
           )
           const match = matches[0]
-          if (verifyOriginal && (matches.length !== 1 || match.channel_id !== channelId)) return undefined
           if (match) {
             return {
               session_id: match.id,
@@ -6090,7 +5927,6 @@ export class AdminModule extends ModuleBase {
 
       try {
         const session = await this.resolveChannelSession(channelId as ModuleId, sessionId)
-        if (verifyOriginal && (session.id !== sessionId || session.channel_id !== channelId)) return undefined
         return {
           session_id: session.id,
           type: session.type,
@@ -6158,12 +5994,8 @@ export class AdminModule extends ModuleBase {
     const friendPermissionConfigsArray = serializeFriendPermissionRecords(this.friendPermissionConfigs, this.friendStorageOverrides)
     await this.atomicWriteFile(this.friendPermissionConfigsFilePath, JSON.stringify(friendPermissionConfigsArray, null, 2))
 
-    if (!this.schedulesUnreadable) {
-      const schedulesArray = Array.from(this.schedules.values())
-      await this.atomicWriteFile(this.schedulesFilePath, JSON.stringify(schedulesArray, null, 2))
-      try { this.systemScheduleStore?.retireAfterSave(this.schedulesFilePath, Date.now(), schedulesArray) }
-      catch { console.warn('[Admin] 无法核实定时计划已保存，保留受理记录。请核对计划文件和可用空间。') }
-    }
+    const schedulesArray = Array.from(this.schedules.values())
+    await this.atomicWriteFile(this.schedulesFilePath, JSON.stringify(schedulesArray, null, 2))
 
     await this.saveTasks()
   }
@@ -7102,7 +6934,6 @@ export class AdminModule extends ModuleBase {
 
   private async handleCreateSchedule(params: CreateScheduleParams): Promise<{ schedule: ScheduleView }> {
     this.assertIngressOpen()
-    this.assertSchedulesReadable()
     // 验证 cron 表达式
     if (params.trigger.type === 'cron') {
       if (!this.isValidCronExpression(params.trigger.expression)) {
@@ -7232,7 +7063,6 @@ export class AdminModule extends ModuleBase {
 
   private async handleUpdateSchedule(params: UpdateScheduleParams): Promise<{ schedule: ScheduleView }> {
     this.assertIngressOpen()
-    this.assertSchedulesReadable()
     const existing = this.schedules.get(params.schedule_id)
     if (!existing) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7299,7 +7129,6 @@ export class AdminModule extends ModuleBase {
       next_trigger_at: this.calculateNextTriggerTime(merged.trigger),
     }
 
-    if (this.systemExecutionTurns && params.enabled === false) await this.cancelSystemSchedule(existing)
     this.schedules.set(schedule.id, schedule)
 
     // 同步调度引擎
@@ -7324,7 +7153,6 @@ export class AdminModule extends ModuleBase {
 
   private async handleDeleteSchedule(params: DeleteScheduleParams): Promise<{ deleted: true }> {
     this.assertIngressOpen()
-    this.assertSchedulesReadable()
     const schedule = this.schedules.get(params.schedule_id)
     if (!schedule) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7334,7 +7162,6 @@ export class AdminModule extends ModuleBase {
       throw new Error('Cannot delete builtin schedule. Use update to disable it instead.')
     }
 
-    if (this.systemExecutionTurns) await this.cancelSystemSchedule(schedule)
     this.scheduleEngine.remove(params.schedule_id)
     this.schedules.delete(params.schedule_id)
     await this.saveData()
@@ -7353,7 +7180,6 @@ export class AdminModule extends ModuleBase {
     accepted: true
     task_id?: string
   }> {
-    this.assertSchedulesReadable()
     const schedule = this.schedules.get(params.schedule_id)
     if (!schedule) {
       throw new Error(AdminErrorCode.SCHEDULE_NOT_FOUND)
@@ -7456,210 +7282,8 @@ export class AdminModule extends ModuleBase {
     }
   }
 
-  private assertSchedulesReadable(): void {
-    if (this.schedulesUnreadable) throw new RpcError('SERVICE_UNAVAILABLE', '请核实定时计划文件和访问权限后重启实例。')
-  }
-
-  private wakeSystemIntakes(): void {
-    void this.systemScheduleDispatch?.wake()
-    this.systemChannelDispatch?.wake()
-    this.chatManager?.wakeSystemText()
-  }
-
   private startSchedules(): void {
-    if (this.systemExecutionTurns) {
-      this.startSystemChannelIntake()
-      this.systemTurns ??= new SystemExecutionTurn(
-        params => this.rpcClient.callModuleManagerSensitive('system_execution_turn', params, this.config.moduleId, { timeoutMs: 2000 }),
-        () => this.wakeSystemIntakes(),
-      )
-      if (this.cutoverActivated) this.chatManager?.startSystemTextDispatch(this.systemTurns)
-      if (this.systemChannelStore && !this.systemChannelDispatch) {
-        this.systemChannelDispatch = new SystemChannelDispatch(this.systemChannelStore, this.systemTurns,
-          params => this.rpcClient.callModuleManagerSensitive('system_channel_handoff', params, this.config.moduleId, { timeoutMs: 4000 }),
-          stage => console.warn(`[Admin] 渠道交接尚未核实（${stage}）。请核对原渠道和 Agent 模块状态，已尝试的消息只核对原结果。`))
-        this.systemChannelDispatch.wake()
-      }
-    }
-    if (this.schedulesUnreadable) return
-    if (this.systemExecutionTurns && !this.systemScheduleDispatch) {
-      const turns = this.systemTurns!
-      let store: SystemScheduleIntake | undefined
-      try {
-        store = new SystemScheduleIntake(path.resolve(this.adminConfig.data_dir), {
-          records: this.systemScheduleLimit, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
-        })
-        const review = store.restore(this.schedules, Date.now())
-        if (review.attempted.length || review.expired.length) {
-          console.warn(`[Admin] 定时交接待核实 ${review.attempted.length} 项，过期 ${review.expired.length} 项。请核对原任务记录，不会自动重发。`)
-        }
-        this.systemScheduleStore = store
-        this.systemScheduleDispatch = this.createSystemScheduleDispatch(store, turns)
-        void this.systemScheduleDispatch.wake()
-      } catch {
-        this.systemScheduleStore = undefined
-        store?.close()
-        console.error('[Admin] 无法核实本人定时受理记录，普通定时指令已暂停。请核对后台数据目录权限、原件和剩余空间后重启实例。')
-      }
-    }
     this.scheduleEngine.startAll(Array.from(this.schedules.values()))
-  }
-
-  private createSystemScheduleDispatch(store: SystemScheduleIntake, turns: SystemExecutionTurn): SystemScheduleDispatch {
-    const guidance = {
-      store: '无法核实定时记录。请保留原件，检查后台数据目录的权限、可用空间和相关日志。',
-      prepare: '未能确认派发条件。请核对 Agent 状态、计划有效期、原会话和创建人权限。',
-      turn: '未能确认执行机会仍有效。请检查执行保护和原任务记录。',
-      send: '未确认 Agent 是否接收。请核对原任务和会话回复，系统不会自动重发。',
-      confirm: 'Agent 已接收，后台未能确认记录已保存。请检查可用空间并核对原任务，系统不会自动重发。',
-      event: 'Agent 已接收，触发通知发布失败。请核对原任务和会话回复，勿重复提交。',
-      finish: '未确认执行机会已归还。请等待原服务核实或到期，若持续出现请检查执行保护。',
-    }
-    return new SystemScheduleDispatch(store, turns, {
-      current: id => this.cutoverActivated ? this.schedules.get(id) : undefined,
-      prepare: async plan => {
-        const port = await this.ensureAgentPort()
-        if (!port || !await this.authorizeSystemSchedule(plan, store)) return
-        if (this.agentPort === port) return port
-      },
-      send: async (port, item) => {
-        const s = item.schedule
-        try {
-          // An attempted RPC must not take the normal Agent reconnect-and-retry path.
-          const result = await this.rpcClient.call<unknown, { accepted: true }>(port, 'trigger_schedule', {
-            schedule_id: s.id, trigger_id: item.trigger_id, schedule_name: s.name,
-            ...item.instruction, target_session: s.target_session,
-            ...(s.creator_friend_id ? { creator_friend_id: s.creator_friend_id } : {}),
-          }, this.config.moduleId)
-          if (result?.accepted !== true) throw new Error('未收到原 Agent 的接收确认。')
-        } catch (error) {
-          if (error instanceof RpcCallError && error.code === 'AGENT_SCHEDULE_AUTH_REVOKED'
-            && error.details?.disable_schedule === true) await this.revokeSystemSchedule(s, store)
-          throw error
-        }
-      },
-      confirmed: item => this.publishAdminEvent('admin.schedule_triggered', {
-        schedule_id: item.schedule.id, trigger_id: item.trigger_id, trigger_type: item.schedule.trigger.type,
-      }),
-      report: stage => console.warn(`[Admin] 定时处理未完成（${stage}）。${guidance[stage]}`),
-    })
-  }
-
-  private async stopSystemSchedules(): Promise<void> {
-    const dispatch = this.systemScheduleDispatch
-    const store = this.systemScheduleStore
-    const turns = this.systemTurns, channel = this.systemChannelDispatch, channelStore = this.systemChannelStore
-    this.systemChannelDispatch = undefined
-    this.systemChannelStore = undefined
-    this.systemChannelBindings.clear()
-    this.systemScheduleDispatch = undefined
-    this.systemScheduleStore = undefined
-    this.scheduleAdmissions.clear()
-    this.systemTurns = undefined
-    try { await Promise.all([dispatch?.stop(), channel?.stop(), this.chatManager?.stopSystemTextDispatch(), turns?.stop()]) }
-    catch { console.warn('[Admin] 定时执行机会归还未确认，等待原服务核实或到期。') }
-    finally { store?.close(); channelStore?.close() }
-  }
-
-  private async cancelSystemSchedule(plan: Schedule): Promise<void> {
-    if (!this.systemExecutionTurns || plan.is_builtin || plan.script || plan.task_template?.type === 'memory_curate') return
-    if (!this.systemScheduleDispatch) throw new RpcError('SERVICE_UNAVAILABLE', '无法核实待办，请修复定时受理记录后再试。')
-    await this.systemScheduleDispatch.cancel(plan.id)
-    if (this.schedules.get(plan.id) !== plan) throw new RpcError('ADMIN_SCHEDULE_CONTENT_CHANGED', '定时计划已变化，请刷新后再试。')
-  }
-
-  private async revokeSystemSchedule(plan: Schedule, store: SystemScheduleIntake): Promise<void> {
-    const current = this.schedules.get(plan.id)
-    if (!current || this.systemScheduleStore !== store || !sameSchedulePlan(plan, current)) return
-    await this.cancelSystemSchedule(current)
-    if (this.systemScheduleStore !== store || !current.enabled) return
-    this.scheduleEngine.disable(current.id)
-    this.schedules.set(current.id, { ...current, enabled: false, updated_at: generateTimestamp() })
-    await this.saveData()
-  }
-
-  private async authorizeSystemSchedule(plan: Schedule, store: SystemScheduleIntake): Promise<boolean> {
-    const target = plan.target_session, creator = plan.creator_friend_id
-    if (!target?.channel_id || !target.session_id || !['private', 'group'].includes(target.type)) return false
-    const adminMaster = target.channel_id === 'admin-web' && target.session_id === 'admin-chat' && creator === 'master'
-    if (target.type === 'private' && !adminMaster && (!creator || !this.friends.has(creator))) {
-      await this.revokeSystemSchedule(plan, store)
-      return false
-    }
-    const context = { channel_id: target.channel_id, session_id: target.session_id, session_type: target.type }
-    try {
-      await resolvePermissionSessionTarget(context, {
-        channelIds: () => [],
-        getSession: async (channel, session) => {
-          const original = await this.resolveChannelSession(channel, session)
-          if (target.platform_session_id && target.platform_session_id !== original.platform_session_id) {
-            throw new Error('定时目标与原会话不符。')
-          }
-          return original
-        },
-      })
-    } catch (error) {
-      if (error instanceof RpcError && error.code === 'NOT_FOUND') await this.revokeSystemSchedule(plan, store)
-      return false
-    }
-    const permissions = await this.resolvePrincipalPermissions({
-      ...context, ...(target.type === 'private' ? { sender_friend_id: creator } : {}),
-    })
-    if (permissions.sources?.fallback || !permissions.resolved?.cli_access) return false
-    if (permissions.resolved.cli_access.schedule === 'write') return true
-    await this.revokeSystemSchedule(plan, store)
-    return false
-  }
-
-  private async admitSystemSchedule(timer: Schedule, scheduledFor: string): Promise<void> {
-    const store = this.systemScheduleStore, plan = this.schedules.get(timer.id)
-    if (!store || !this.cutoverActivated || !plan?.enabled || !sameSchedulePlan(timer, plan)) return
-    if (this.admittingSchedules >= this.systemScheduleLimit) {
-      console.warn('[Admin] 本次定时未受理，正在核验的定时指令已满。请检查渠道响应和触发频率。')
-      return
-    }
-    // Follow only our own plan updates. A user edit invalidates the old callbacks.
-    const prior = this.scheduleAdmissions.get(plan.id)
-    const batch = prior?.current === plan ? prior : { current: plan, tail: Promise.resolve() }
-    const work = batch.tail.then(() => this.recordSystemSchedule(store, batch, scheduledFor))
-    batch.tail = work
-    this.scheduleAdmissions.set(plan.id, batch)
-    this.admittingSchedules++
-    try { await work }
-    finally {
-      this.admittingSchedules--
-      if (this.scheduleAdmissions.get(plan.id)?.tail === work) this.scheduleAdmissions.delete(plan.id)
-    }
-  }
-
-  private async recordSystemSchedule(store: SystemScheduleIntake, batch: { current: Schedule }, scheduledFor: string): Promise<void> {
-    const plan = batch.current
-    if (this.systemScheduleStore !== store || !this.cutoverActivated || !plan.enabled || this.schedules.get(plan.id) !== plan) return
-    try {
-      const repaired = plan.target_session?.channel_id === 'admin-web' ? plan : await this.repairScheduleTargetSessionReference(plan)
-      if (this.systemScheduleStore !== store || this.schedules.get(plan.id) !== plan) return
-      if (repaired !== plan) {
-        batch.current = repaired
-        this.schedules.set(plan.id, repaired)
-        if (repaired.trigger.type !== 'once') this.scheduleEngine.update(plan.id, repaired)
-        await this.saveData()
-      }
-      if (!await this.authorizeSystemSchedule(repaired, store)) {
-        console.warn('[Admin] 未受理本次定时指令，请核对原会话和创建权限。')
-        return
-      }
-      if (this.systemScheduleStore === store && store.needsRetirement(Date.now())) await this.saveData()
-      if (this.systemScheduleStore !== store || !this.cutoverActivated || this.schedules.get(plan.id) !== repaired) return
-      const item = store.admit(repaired, scheduledFor, Date.now(), this.calculateNextTriggerTime(repaired.trigger))
-      if (!isDeepStrictEqual(item.schedule, JSON.parse(JSON.stringify(repaired)))) return
-      batch.current = item.applied
-      this.schedules.set(plan.id, item.applied)
-      if (!item.applied.enabled) this.scheduleEngine.disable(plan.id)
-      await this.saveData()
-      if (this.systemScheduleStore === store) void this.systemScheduleDispatch?.wake()
-    } catch {
-      console.error('[Admin] 无法核实本次定时受理。请核对原计划、会话权限、待核记录和可用空间后重启实例。')
-    }
   }
 
   /**
@@ -9213,7 +8837,6 @@ export class AdminModule extends ModuleBase {
       await step(() => this.skillManager.scanWorkspaceSkills(this.workspaceDir))
       this.workspaceStartupSkillsPending = false
     }
-    this.startSystemChannelIntake()
     if (registerChannels) await step(() => this.channelManager.reRegisterInstances())
     await step(() => this.ensureBuiltinSchedules())
     await step(() => this.publishCurrentAgentConfigInvalidation())
@@ -9258,7 +8881,6 @@ export class AdminModule extends ModuleBase {
           this.cutoverActivated = false
           this.configInvalidationPublicationEnabled = false
           this.scheduleEngine.stop()
-          await this.stopSystemSchedules()
           throw error
         }
       })
@@ -10211,12 +9833,7 @@ export class AdminModule extends ModuleBase {
   private async handleDeleteChannelInstance(params: { instance_id: string }): Promise<{
     deleted: true
   }> {
-    const binding = this.systemChannelBindings.get(params.instance_id)
     await this.channelManager.deleteInstance(params.instance_id)
-    if (binding && this.systemChannelBindings.get(params.instance_id) === binding) {
-      this.systemChannelStore?.retire(binding.origin, binding.account)
-      this.systemChannelBindings.delete(params.instance_id)
-    }
     this.publishAdminEvent('admin.channel_instance_deleted', { instance_id: params.instance_id })
     return { deleted: true }
   }
@@ -11812,36 +11429,6 @@ export class AdminModule extends ModuleBase {
   // Chat REST API
   // ============================================================================
 
-  private async handleChatIntakeHttp(req: IncomingMessage, res: ServerResponse, encodedId: string): Promise<void> {
-    res.setHeader('Cache-Control', 'no-store')
-    const authorization = req.headers.authorization ?? ''
-    const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
-    if (!await this.verifyHumanToken(token)) return sendJson(res, 403, { error: '当前人类管理会话已失效。' })
-    let id: string
-    try { id = decodeURIComponent(encodedId) } catch { return sendJson(res, 400, { error: '请求编号无效。' }) }
-    if (!RequestIdSchema.safeParse(id).success) return sendJson(res, 400, { error: '请求编号无效。' })
-    if (!this.systemExecutionTurns) return sendJson(res, 404, { error: '未找到这条后台文字。' })
-    if (!this.chatManager) return sendJson(res, 503, { code: 'ADMIN_CHAT_INTAKE_UNAVAILABLE', error: '暂时无法核对原消息，请稍后重试。' })
-    let action: import('crabot-client').ChatIntakeAction | undefined
-    if (req.method === 'POST') {
-      const body = await this.readJsonBody<{ action?: unknown }>(req, 2048).catch(() => null)
-      const parsed = ChatIntakeActionSchema.safeParse(body?.action)
-      if (!body || Object.keys(body).join(',') !== 'action' || !parsed.success) {
-        return sendJson(res, 400, { error: '请求操作无效。' })
-      }
-      action = parsed.data
-    }
-    let status
-    try { status = await this.chatManager.getSystemTextIntake(id,action,token) }
-    catch (error) {
-      if (error instanceof RpcError && error.code === 'FORBIDDEN') return sendJson(res,403,{error:'当前人类管理会话已失效。'})
-      return sendJson(res,503,{code:'ADMIN_CHAT_INTAKE_UNAVAILABLE',error:'暂时无法核对原消息，请检查本人存储后重试。'})
-    }
-    if (!await this.verifyHumanToken(token)) return sendJson(res, 403, { error: '当前人类管理会话已失效。' })
-    if (!status) return sendJson(res, 404, { error: '未找到这条后台文字。' })
-    return sendJson(res, 200, status)
-  }
-
   private async handleGetChatMessagesApi(
     _req: IncomingMessage,
     res: ServerResponse,
@@ -11856,7 +11443,7 @@ export class AdminModule extends ModuleBase {
     const limit = parseInt(url.searchParams.get('limit') ?? '50', 10)
     const before = url.searchParams.get('before') ?? undefined
 
-    const messages = await this.chatManager.visibleSystemHistory(limit, before)
+    const messages = this.chatManager.getMessages(limit, before)
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ messages }))
   }
@@ -11947,8 +11534,6 @@ export class AdminModule extends ModuleBase {
         return
       }
       const conflict = (err as { code?: string })?.code === 'ADMIN_CHAT_REQUEST_CONFLICT'
-      const failure = chatIntakeHttpError(err)
-      if (failure) return sendJson(res,failure.status,{code:failure.code,error:failure.error})
       sendJson(res, conflict ? 409 : 400, { error: err instanceof Error ? err.message : 'invalid multipart request' })
     }
   }

@@ -10,9 +10,6 @@
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
-import type { SystemChannelOriginal } from 'crabot-shared/dist/system-channel-intake.js'
-import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
 import {
   ModuleBase,
   type ModuleConfig,
@@ -29,7 +26,6 @@ import {
   MediaFetchManager,
   RpcError,
   type FetchMediaResult,
-  type MediaHandleRecord,
 } from 'crabot-shared'
 import { TelegramClient, TelegramApiError } from './telegram-client.js'
 import { SessionManager } from './session-manager.js'
@@ -98,9 +94,8 @@ export class TelegramChannel extends ModuleBase {
 
   private pollingActive = false
   private pollingOffset: number | undefined = undefined
-  private pending?: { updateHash: string; original: SystemChannelOriginal; history: Parameters<MessageStore['appendInbound']>[0] }
 
-  constructor(config: TelegramChannelInitConfig, private readonly receiver?: SystemChannelReceiver) {
+  constructor(config: TelegramChannelInitConfig) {
     const moduleConfig: ModuleConfig = {
       moduleId: config.module_id,
       moduleType: config.module_type,
@@ -118,18 +113,16 @@ export class TelegramChannel extends ModuleBase {
     this.client = new TelegramClient(config.telegram.bot_token)
     this.sessionManager = new SessionManager(config.module_id, config.data_dir)
     this.messageStore = new MessageStore(config.data_dir, config.cache)
-    this.mediaHandleStore = new MediaHandleStore(config.data_dir, !!receiver)
+    this.mediaHandleStore = new MediaHandleStore(config.data_dir)
     this.mediaCleaner = new MediaCleaner(config.data_dir, 7)
     this.mediaFetch = new MediaFetchManager({
       store: this.mediaHandleStore,
       channelId: this.config.moduleId,
       download: async (rec) => {
         try {
-          if (this.receiver && !this.isCurrentMediaRecord(rec)) return null
           const { localPath } = await this.client.downloadFileToLocal(
             rec.credential.file_id as string,
             path.join(this.dataDir, 'media'),
-            this.receiver ? rec.credential.file_unique_id as string | undefined : undefined,
           )
           const stat = await fs.stat(localPath)
           return { filePath: localPath, size: stat.size, ...(rec.mime_type ? { mimeType: rec.mime_type } : {}) }
@@ -150,12 +143,6 @@ export class TelegramChannel extends ModuleBase {
 
   protected override async onStart(): Promise<void> {
     this.botUser = await this.client.getMe()
-    if (this.receiver) {
-      if (!this.botUser.is_bot || !Number.isSafeInteger(this.botUser.id) || this.botUser.id <= 0) {
-        throw new Error('Telegram 未返回可核实的 Bot 账号。')
-      }
-      await this.receiver.open({ platform_account_id: String(this.botUser.id) })
-    }
     this.botMentionLower = this.botUser.username
       ? `@${this.botUser.username}`.toLowerCase()
       : null
@@ -176,7 +163,6 @@ export class TelegramChannel extends ModuleBase {
 
   protected override async onStop(): Promise<void> {
     this.pollingActive = false
-    this.pending = undefined
     this.messageStore.stopCleanup()
     this.mediaCleaner.stopCleanup()
 
@@ -188,9 +174,8 @@ export class TelegramChannel extends ModuleBase {
   // ============================================================================
 
   private async startPolling(): Promise<void> {
-    this.receiver?.signal.throwIfAborted()
     await this.client.deleteWebhook()
-    this.receiver?.signal.throwIfAborted()
+
     this.pollingActive = true
     console.log('[TelegramChannel] Starting long polling...')
 
@@ -209,13 +194,6 @@ export class TelegramChannel extends ModuleBase {
         backoffMs = 1000
 
         for (const update of updates) {
-          if (this.receiver) {
-            if (!this.pollingActive || this.receiver.signal.aborted) return
-            await this.handleUpdate(update)
-            if (!this.pollingActive || this.receiver.signal.aborted) return
-            this.pollingOffset = update.update_id + 1
-            continue
-          }
           this.pollingOffset = update.update_id + 1
           this.handleUpdate(update).catch((error) => {
             console.error('[TelegramChannel] Error handling update:', error)
@@ -247,12 +225,6 @@ export class TelegramChannel extends ModuleBase {
 
     // 跳过服务消息（入群、退群等），它们没有用户内容
     if (message.new_chat_members || message.left_chat_member) return
-
-    const updateHash = this.receiver ? sha256CanonicalJson(update) : undefined
-    if (this.receiver && this.pending && this.pending.updateHash === updateHash) {
-      await this.submitPending(this.receiver, this.pending)
-      return
-    }
 
     const chatId = String(message.chat.id)
     const isGroup = message.chat.type === 'group' || message.chat.type === 'supergroup'
@@ -289,7 +261,7 @@ export class TelegramChannel extends ModuleBase {
         }
       : content
 
-    const channelMessage = {
+    const channelMessage: ChannelMessage = {
       platform_message_id: String(message.message_id),
       session: {
         session_id: session.id,
@@ -304,12 +276,11 @@ export class TelegramChannel extends ModuleBase {
       features: {
         is_mention_crab: isMentionCrab,
         ...(replyTo ? { reply_to_message_id: String(replyTo.message_id) } : {}),
-        ...(this.receiver && message.message_thread_id !== undefined ? { thread_id: String(message.message_thread_id) } : {}),
       },
       platform_timestamp: new Date(message.date * 1000).toISOString(),
-    } satisfies ChannelMessage
+    }
 
-    const history = {
+    await this.messageStore.appendInbound({
       sessionId: session.id,
       platformMessageId: String(message.message_id),
       senderPlatformUserId: senderId,
@@ -320,27 +291,8 @@ export class TelegramChannel extends ModuleBase {
       mimeType: content.mime_type,
       filename: content.filename,
       timestamp: channelMessage.platform_timestamp,
-    }
-    if (this.receiver && updateHash) {
-      this.receiver.signal.throwIfAborted()
-      const media = message.photo?.at(-1) ?? message.document
-      if (media && (!media.file_unique_id || !['image', 'file'].includes(content.type))) {
-        throw new Error('Telegram 原附件未能核实，尚未确认该条消息。')
-      }
-      const original: SystemChannelOriginal = {
-        kind: update.edited_message ? 'edit' : 'original',
-        platform_session_id: chatId, message: channelMessage,
-        ...(replyTo ? { platform_text: content.text ?? '' } : {}),
-        ...(media ? { attachment_ids: [media.file_unique_id] } : {}),
-        ...(this.botUser ? { crab_display_name: formatTgUserName(this.botUser) } : {}),
-        ...(this.botUser?.username ? { crab_self_handle: '@' + this.botUser.username } : {}),
-      }
-      this.pending = { updateHash, original, history }
-      await this.submitPending(this.receiver, this.pending)
-      return
-    }
+    })
 
-    await this.messageStore.appendInbound(history)
     const event: Event = {
       id: generateId(),
       type: 'channel.message_received',
@@ -360,15 +312,6 @@ export class TelegramChannel extends ModuleBase {
     console.log(`[TelegramChannel] Published channel.message_received, session=${session.id}`)
   }
 
-  private async submitPending(receiver: SystemChannelReceiver, pending: NonNullable<TelegramChannel['pending']>): Promise<void> {
-    const receipt = await receiver.submit(pending.original)
-    if (!this.pollingActive || receiver.signal.aborted) return
-    if (receipt.state !== 'conflict' && !await this.messageStore.findByMessageId(pending.history.sessionId, pending.history.platformMessageId)) {
-      await this.messageStore.appendInbound(pending.history)
-    }
-    this.pending = undefined
-  }
-
   // ============================================================================
   // 消息内容转换
   // ============================================================================
@@ -381,12 +324,11 @@ export class TelegramChannel extends ModuleBase {
       try {
         const { localPath } = await this.client.downloadFileToLocal(
           largest.file_id,
-          mediaDir,
-          this.receiver ? largest.file_unique_id : undefined,
+          mediaDir
         )
         return {
           type: 'image',
-          ...(msg.caption === undefined ? {} : { text: msg.caption }),
+          text: msg.caption ?? undefined,
           media_url: localPath,
           mime_type: 'image/jpeg',
         }
@@ -403,10 +345,7 @@ export class TelegramChannel extends ModuleBase {
         ...(msg.document.mime_type !== undefined ? { mime_type: msg.document.mime_type } : {}),
         ...(msg.document.file_size !== undefined ? { size: msg.document.file_size } : {}),
         session_id: sessionId,
-        credential: { file_id: msg.document.file_id, ...(this.receiver ? {
-          platform_account_id: String(this.botUser!.id), platform_session_id: String(msg.chat.id),
-          platform_message_id: String(msg.message_id), file_unique_id: msg.document.file_unique_id,
-        } : {}) },
+        credential: { file_id: msg.document.file_id },
       })
       return {
         type: 'file',
@@ -660,37 +599,8 @@ export class TelegramChannel extends ModuleBase {
     }
   }
 
-  private isCurrentMediaRecord(record: MediaHandleRecord): boolean {
-    const source = record.credential
-    return this.pollingActive && !this.receiver?.signal.aborted && !!this.botUser && !!record.session_id
-      && source.platform_account_id === String(this.botUser.id)
-      && typeof source.platform_session_id === 'string' && !!source.platform_session_id
-      && typeof source.platform_message_id === 'string' && !!source.platform_message_id
-      && typeof source.file_id === 'string' && !!source.file_id
-      && typeof source.file_unique_id === 'string' && !!source.file_unique_id
-  }
-
   private async handleFetchMedia(params: FetchMediaParams): Promise<FetchMediaResult> {
-    const record = this.mediaHandleStore.get(params.handle)
-    if (!this.receiver || !record) return this.mediaFetch.fetch(params.handle)
-    const unavailable = { status: 'failed', error: '无法核实当前 Telegram 账号的原附件。请重发该附件。' } as const
-    if (!this.isCurrentMediaRecord(record)) return unavailable
-    const originalBot = this.botUser
-    if (record.downloaded_file_path) {
-      const file = record.downloaded_file_path
-      if (path.dirname(file) !== path.join(this.dataDir, 'media')
-        || (path.basename(file) !== record.credential.file_unique_id && path.parse(file).name !== record.credential.file_unique_id)) return unavailable
-      try {
-        const stat = await fs.lstat(file)
-        if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o022)
-          || await fs.realpath(file) !== file) return unavailable
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return unavailable
-      }
-    }
-    if (originalBot !== this.botUser || !this.isCurrentMediaRecord(record)) return unavailable
-    const result = await this.mediaFetch.fetch(params.handle)
-    return originalBot === this.botUser && this.isCurrentMediaRecord(record) ? result : unavailable
+    return this.mediaFetch.fetch(params.handle)
   }
 
   private handleGetSessions(params: GetSessionsParams) {

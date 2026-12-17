@@ -36,49 +36,6 @@ function dispatchFixture() {
 }
 
 describe('restricted execution protocol',()=>{
-  const turn = { action: 'request' as const, turn_id: generation }
-  const envelope = { ...base, method: 'system_execution_turn' as const, turn }
-
-  it('accepts only the private turn identifier and action, without business or account data', () => {
-    expect(parseExecutionControlRequest(envelope)).toEqual(envelope)
-    for (const extra of [{ uid: 62002 }, { text: 'private' }, { owner: 'other' }, { target_session: 'other' }]) {
-      expect(() => parseExecutionControlRequest({ ...envelope, ...extra })).toThrow('INVALID_REQUEST')
-      expect(() => parseExecutionControlRequest({ ...envelope, turn: { ...turn, ...extra } })).toThrow('INVALID_REQUEST')
-    }
-  })
-
-  it('uses only the verified peer for a short turn and never reserves, starts or stops a domain', async () => {
-    const f = dispatchFixture()
-    const result = { state: 'ready' as const, turn_id: generation, valid_for_ms: 500 }
-    const take = vi.fn(() => result)
-    const dispatch = new ExecutionControlDispatch(f.operations, undefined, undefined, undefined, take)
-    await expect(f.dispatch.call(f.context, envelope)).rejects.toThrow('UNAUTHORIZED')
-    await expect(dispatch.call(f.context, envelope)).resolves.toEqual({ owner: f.context.owner, turn: result })
-    expect(take).toHaveBeenCalledWith(f.context.owner, turn)
-    expect(f.operations.assertWorkAllowed).toHaveBeenCalledTimes(1)
-    expect(f.operations.create).not.toHaveBeenCalled()
-    expect(f.operations.stop).not.toHaveBeenCalled()
-    result.turn_id = 'wrong'
-    await expect(dispatch.call(f.context, envelope)).rejects.toThrow('SERVICE_UNAVAILABLE')
-  })
-
-  it('blocks an unprotected or replaced runtime while keeping withdrawal independent of work permission', async () => {
-    const f = dispatchFixture()
-    const done = { state: 'finished' as const, turn_id: generation }
-    const take = vi.fn(() => done)
-    const dispatch = new ExecutionControlDispatch(f.operations, undefined, undefined, undefined, take)
-    vi.mocked(f.operations.assertWorkAllowed).mockRejectedValueOnce(new ExecutionControlError('NOT_READY'))
-    await expect(dispatch.call(f.context, envelope)).rejects.toThrow('NOT_READY')
-    expect(take).not.toHaveBeenCalled()
-    await expect(dispatch.call(f.context, { ...envelope, turn: { ...turn, action: 'finish' } })).resolves.toEqual({
-      owner: f.context.owner, turn: done,
-    })
-    expect(f.operations.assertWorkAllowed).toHaveBeenCalledTimes(1)
-    vi.mocked(f.operations.assertWorkAllowed).mockImplementationOnce(async () => f.expire())
-    await expect(dispatch.call(f.context, envelope)).rejects.toThrow('STALE_INSTANCE')
-    expect(take).toHaveBeenCalledTimes(1)
-  })
-
   it('reads only the original personal setting without work admission or a client-supplied identity', async () => {
     const f = dispatchFixture(), request = { ...base, method: 'read_user_sandbox_setting' as const }
     expect(parseExecutionControlRequest(request)).toEqual(request)
@@ -152,10 +109,27 @@ describe('restricted execution protocol',()=>{
     expect(controlBase64(bytes.toString('base64'))).toEqual(bytes)
     expect(()=>controlBase64(Buffer.alloc(32769).toString('base64'))).toThrow('INVALID_REQUEST')
   })
-  it.each(['builtin-shell-v1', 'builtin-file-v1'])('requires the original task directory identity on %s', profile_id => {
+  it.each(['builtin-shell-v1', 'builtin-file-v1'])('requires the original task directory identity on %s and supports w-request default_task', profile_id => {
     const original = { layout: 'default_task', worker_id: 'w-' + generation, device: '0', inode: '18446744073709551615' }
+    const requestWorker = { layout: 'default_task', worker_id: 'w-request-' + 'f'.repeat(64), device: '0', inode: '2' }
     const create = { ...base, method: 'create_domain', execution_id: 'task-tool', profile_id, workspace_id: 'default' }
     expect(parseExecutionControlRequest({ ...create, task_workspace: original })).toEqual({ ...create, task_workspace: original })
+    expect(parseExecutionControlRequest({ ...create, task_workspace: requestWorker })).toEqual({ ...create, task_workspace: requestWorker })
+    expect(() => parseExecutionControlRequest({ ...create, task_workspace: { ...requestWorker, layout: 'legacy_task' } })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionControlRequest({ ...create, task_workspace: { ...requestWorker, worker_id: 'w-request-' + 'F'.repeat(64) } })).toThrow('INVALID_REQUEST')
+    expect(() => parseExecutionControlRequest({ ...create, task_workspace: { ...requestWorker, worker_id: 'w-request-' + 'f'.repeat(63) } })).toThrow('INVALID_REQUEST')
+    expect(parseExecutionControlRequest({
+      ...base, method: 'create_domain', profile_id: 'workspace-git-v1', workspace_id: 'default',
+      execution_id: 'workspace-git-' + generation, task_workspace: requestWorker,
+    })).toEqual({
+      ...base, method: 'create_domain', profile_id: 'workspace-git-v1', workspace_id: 'default',
+      execution_id: 'workspace-git-' + generation, task_workspace: requestWorker,
+    })
+    expect(() => parseExecutionControlRequest({
+      ...base, method: 'create_domain', profile_id: 'worker-codex-v1', workspace_id: 'default',
+      execution_id: 'worker-codex-' + requestWorker.worker_id + '-' + generation,
+      task_workspace: requestWorker, worker_runtime: { device: '8', inode: '16' }, provider_hostname: 'api.example.com',
+    })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest(create)).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest({ ...create, profile_id: 'mcp-stdio-v1', task_workspace: original })).toThrow('INVALID_REQUEST')
     expect(() => parseExecutionControlRequest({ ...create, workspace_id: generation, task_workspace: original })).toThrow('INVALID_REQUEST')

@@ -13,9 +13,6 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import { isSystemChannelHandoffParams, type SystemChannelHandoffResult } from 'crabot-shared/dist/system-channel-intake.js'
-import { channelConversationKey, channelReceiptKey, channelInputSource, type ChannelInputSource } from './manager/system-channel-source.js'
-import { isSystemAdminChatIntakeParams, isSystemAdminChatText, isSystemAdminChatTurn, type SystemAdminChatIntakeResult, type SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
 import { getProcessRpcPeer, type AgentBuiltinFileRequest, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
@@ -191,7 +188,7 @@ import {
   WorkerNotFoundError,
 } from './workers/harness/harness.js'
 import { applyStatusTransition, isDecisionVisibleWorker } from './workers/harness/task-status.js'
-import { HumanEpisodeNotAccepting, SYSTEM_TASKS_MANAGER_KEY, SystemChannelOriginChanged } from './manager/registry.js'
+import { SYSTEM_TASKS_MANAGER_KEY } from './manager/registry.js'
 import { splitManagerKey } from './manager/principal.js'
 import {
   WorkboardRevisionConflictError,
@@ -735,8 +732,6 @@ export class UnifiedAgent extends ModuleBase {
   // - direct lane：私聊每条消息独立 item
   // - group lane：每个 attention scheduler batch 是一个 item（多条消息）
   // Spec: 2026-05-20-session-lane-dispatcher-design.md §3.4
-  private readonly originalChannelInputs = new WeakMap<ChannelMessage, ChannelInputSource>()
-  private readonly enqueuedChannelInputs = new Map<string, { message: string; enqueued: boolean }>()
   private directLaneRegistry!: SessionLaneRegistry<{ message: ChannelMessage; friend: Friend }>
   private groupLaneRegistry!: SessionLaneRegistry<{ messages: BufferedMessage[]; sessionId: string }>
 
@@ -2209,8 +2204,6 @@ export class UnifiedAgent extends ModuleBase {
    */
   private registerMethods(): void {
     // 编排接口
-    this.registerMethod('receive_system_channel_handoff', this.receiveSystemChannelHandoff.bind(this))
-    this.registerMethod('get_system_admin_chat_intake', this.handleSystemAdminChatIntake.bind(this))
     this.registerMethod('process_message', this.handleProcessMessage.bind(this))
     this.registerMethod('reactivate_admin_chat', this.handleReactivateAdminChat.bind(this))
 
@@ -2764,98 +2757,6 @@ export class UnifiedAgent extends ModuleBase {
     await Promise.all(this.voiceDrains.values())
   }
 
-  private systemChannelCorrelation(messages: readonly ChannelMessage[], boundEpisode?: string): import('./manager/loop.js').ManagerWakeCorrelation | undefined {
-    const sources = messages.map(message => this.originalChannelInputs.get(message) ?? null)
-    return sources.some(Boolean) ? { system_channel_sources: sources, ...(boundEpisode ? { system_channel_bound_episode: boundEpisode } : {}) } : undefined
-  }
-
-  private async receiveSystemChannelHandoff(params: unknown): Promise<SystemChannelHandoffResult> {
-    if (!this.protectedSystemIntakeTransport()) throw new RpcError('FORBIDDEN', 'Original managed channel IPC is required')
-    if (!isSystemChannelHandoffParams(params)) throw new RpcError('INVALID_PARAMS', 'Invalid original channel handoff')
-    const { ref } = params
-    const key = `${ref.channel_id}::${ref.session_id}` as ManagerKey
-    const { registry, store } = this.requireManagerStack()
-    const receipt = channelReceiptKey(ref)
-    const conversation = channelConversationKey(ref)
-    const compatibleQueue = () => {
-      const direct = this.directLaneRegistry.snapshot(key)
-      const group = this.groupLaneRegistry.snapshot(key)
-      const queued = [...direct.current, ...direct.queued, ...this.attentionScheduler.snapshotBuffer(ref.session_id),
-        ...[...group.current, ...group.queued].flatMap(batch => batch.messages)]
-      return queued.every(({ message }) => this.originalChannelInputs.get(message)?.conversation === conversation)
-    }
-    const currentTurn = () => {
-      const runtime = process.env.CRABOT_MODULE_RUNTIME_ID
-      const episode = registry.appendableHumanEpisode(key)
-      if (runtime && episode && registry.hasChannelConversation(key, conversation)) {
-        return { episode, id: sha256CanonicalJson([runtime, episode, conversation]) }
-      }
-    }
-    if (params.action === 'active') {
-      if (!compatibleQueue()) return { state: 'unconfirmed' }
-      const turn = currentTurn()
-      return turn ? { state: 'active', turn_id: turn.id } : { state: registry.isExecuting(key) ? 'unconfirmed' : 'not_accepting' }
-    }
-    const source = 'authorized' in params ? channelInputSource(ref, params.authorized.message) : undefined
-    try {
-      if (await store.hasSystemChannelReceipt(key, receipt, source?.message)) {
-        this.enqueuedChannelInputs.delete(receipt)
-        return { state: 'recorded' }
-      }
-    } catch { return { state: 'unconfirmed' } }
-    if (!source || !('authorized' in params)) return { state: 'unconfirmed' }
-    await this.assertRuntimeExecutionProtection()
-    if (!this.protectedSystemIntakeTransport()) throw new RpcError('FORBIDDEN', 'Original managed channel IPC is required')
-    const { message, friend } = params.authorized
-    const prior = this.enqueuedChannelInputs.get(receipt)
-    if (prior) return prior.message === source.message && prior.enqueued ? { state: 'enqueued' } : { state: 'unconfirmed' }
-    const turn = currentTurn()
-    if (params.action === 'append' && (!turn || turn.id !== params.turn_id)) return { state: 'not_accepting' }
-    if (!compatibleQueue() || (registry.isExecuting(key) && !turn)) return { state: 'unconfirmed' }
-    if (this.enqueuedChannelInputs.size >= 4096) return { state: 'unconfirmed' }
-    const pending = { message: source.message, enqueued: false }
-    this.enqueuedChannelInputs.set(receipt, pending)
-    this.originalChannelInputs.set(message, source)
-    try {
-      if (params.action === 'append' && turn) {
-        const group = message.session.type === 'group'
-        const buffered = group ? this.attentionScheduler.snapshotBuffer(ref.session_id) : []
-        const lane = group ? this.groupLaneRegistry.snapshot(key) : this.directLaneRegistry.snapshot(key)
-        // A waiting attention batch keeps its own ordering and trigger. An append must never skip that batch.
-        if (buffered.length || lane.queued.length || (group && !await this.channelMessageNeedsImmediateAttention(message))) {
-          this.enqueuedChannelInputs.delete(receipt)
-          return { state: 'not_accepting' }
-        }
-        const bound = { id: turn.episode, assertAuthority: () => {
-          this.assertRuntimeExecutionAdmission()
-          if (!this.protectedSystemIntakeTransport()) throw new RpcError('FORBIDDEN', 'Original channel IPC is unavailable')
-          if (!compatibleQueue() || currentTurn()?.id !== turn.id) throw new HumanEpisodeNotAccepting()
-        } }
-        bound.assertAuthority()
-        this.noteChannelIdentity(params.authorized)
-        if (group) {
-          await this.processGroupLaneBatch([{ messages: [{ message, friend }], sessionId: ref.session_id }], undefined, bound)
-        } else {
-          await this.processDirectBatch([{ message, friend }], undefined, bound)
-        }
-        if (!await store.hasSystemChannelReceipt(key, receipt, source.message)) return { state: 'unconfirmed' }
-        this.enqueuedChannelInputs.delete(receipt)
-        return { state: 'recorded' }
-      }
-      await this.handleMessageReceived(params.authorized, () => {
-        if (!compatibleQueue() || (registry.isExecuting(key) && !currentTurn())) throw new Error('Original channel queue cannot be verified')
-      })
-      pending.enqueued = true
-      return { state: 'enqueued' }
-    } catch (error) {
-      if (params.action === 'append' && error instanceof HumanEpisodeNotAccepting) {
-        this.enqueuedChannelInputs.delete(receipt)
-        return { state: 'not_accepting' }
-      }
-      return { state: 'unconfirmed' }
-    }
-  }
-
   private noteChannelIdentity(payload: { message: ChannelMessage; crab_display_name?: string; crab_self_handle?: string }): void {
     const channel = payload.message.session.channel_id
     if (payload.crab_display_name && channel) this.crabDisplayNames.set(channel, payload.crab_display_name)
@@ -2870,7 +2771,7 @@ export class UnifiedAgent extends ModuleBase {
       || this.isDirectReplyToCrab(session.channel_id, session.session_id, reply, message.platform_timestamp))
   }
 
-  private async handleMessageReceived(payload: { message: ChannelMessage; friend: Friend; crab_display_name?: string; crab_self_handle?: string }, verifyQueue?: () => void): Promise<void> {
+  private async handleMessageReceived(payload: { message: ChannelMessage; friend: Friend; crab_display_name?: string; crab_self_handle?: string }): Promise<void> {
     // Runtime admission happens before any message metadata is cached or any downstream
     // routing/reply side effect is attempted.
     this.assertRuntimeExecutionAdmission()
@@ -2881,7 +2782,6 @@ export class UnifiedAgent extends ModuleBase {
     if (session.type === 'group') {
       const urgency = this.channelMessageNeedsImmediateAttention(message)
       const immediate = typeof urgency === 'boolean' ? urgency : await urgency
-      verifyQueue?.()
       this.attentionScheduler.enqueue(
         session.session_id,
         message,
@@ -2911,7 +2811,6 @@ export class UnifiedAgent extends ModuleBase {
   private async processDirectBatch(
     batch: ReadonlyArray<{ message: ChannelMessage; friend: Friend }>,
     release?: () => void,
-    boundEpisode?: NonNullable<import('./manager/registry.js').HumanInputCallbacks['boundEpisode']>,
   ): Promise<void> {
     if (batch.length === 0) return
     const messages = batch.map(b => b.message)
@@ -2927,9 +2826,8 @@ export class UnifiedAgent extends ModuleBase {
         session.session_id,
         messages,
         friend,
-        this.systemChannelCorrelation(messages, boundEpisode?.id),
+        undefined,
         {
-          ...(boundEpisode ? {boundEpisode} : {}),
           onInitialInputCommitted: release,
           onLlmResponse: (lastAcceptedMessageId) => this.reactToAcceptedHumanMessage(
             session.channel_id,
@@ -2952,8 +2850,6 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
     } catch (err) {
-      if (boundEpisode) throw err
-      if (err instanceof SystemChannelOriginChanged) return
       console.error(
         `[${this.config.moduleId}] processDirectBatch manager episode failed:`,
         err instanceof Error ? err.message : String(err),
@@ -2995,7 +2891,6 @@ export class UnifiedAgent extends ModuleBase {
   private async processGroupLaneBatch(
     batch: ReadonlyArray<{ messages: BufferedMessage[]; sessionId: string }>,
     release?: () => void,
-    boundEpisode?: NonNullable<import('./manager/registry.js').HumanInputCallbacks['boundEpisode']>,
   ): Promise<void> {
     if (batch.length === 0) return
     const buffered: BufferedMessage[] = batch.flatMap(b => b.messages)
@@ -3023,8 +2918,6 @@ export class UnifiedAgent extends ModuleBase {
         messages,
         lastEntry.friend,
         {
-          channelCorrelation: this.systemChannelCorrelation(messages, boundEpisode?.id),
-          ...(boundEpisode ? {boundEpisode} : {}),
           onInitialInputCommitted: release,
           onLlmResponse: (lastAcceptedMessageId) => this.reactToAcceptedHumanMessage(
             session.channel_id,
@@ -3065,8 +2958,6 @@ export class UnifiedAgent extends ModuleBase {
         })
       }
     } catch (err) {
-      if (boundEpisode) throw err
-      if (err instanceof SystemChannelOriginChanged) return
       console.error(
         `[${this.config.moduleId}] processGroupLaneBatch manager episode failed:`,
         err instanceof Error ? err.message : String(err),
@@ -3619,46 +3510,27 @@ export class UnifiedAgent extends ModuleBase {
   // RPC 方法处理器
   // ============================================================================
 
-  private protectedSystemIntakeTransport(): boolean {
-    return this.config.moduleId === 'crabot-agent' && process.platform === 'linux' && !!getProcessRpcPeer() && requiresManagedSystemExecution()
-  }
-
-  private async handleSystemAdminChatIntake(params: unknown): Promise<SystemAdminChatIntakeResult> {
-    if (!isSystemAdminChatIntakeParams(params)) throw new RpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
-    const result = await this.adminChatCorrelationStore().readSystemIntake(params)
-    if (result.state === 'unconfirmed' && !params.append_to && this.protectedSystemIntakeTransport()) {
-      const turn = { runtime_id: process.env.CRABOT_MODULE_RUNTIME_ID, episode_id: this.managerStack?.registry.appendableHumanEpisode(params.manager_key) }
-      if (isSystemAdminChatTurn(turn)) return {state:'unconfirmed', active_turn:turn}
-    }
-    return result
-  }
-
   private async handleProcessMessage(params: {
     message: ChannelMessage
     source_type?: 'channel' | 'admin_chat'
     callback_info?: { source_module_id: string; request_id: string }
     admin_chat_assertion?: string
-    append_to?: SystemAdminChatTurn
-  }): Promise<{ decision_types: string[]; task_ids?: string[]; append_result?: 'appended' | 'not_received' }> {
-    const { message, source_type, callback_info, admin_chat_assertion, append_to } = params
-    if ('append_to' in params && (!isSystemAdminChatTurn(append_to) || !this.protectedSystemIntakeTransport()
-      || source_type !== 'admin_chat' || callback_info?.source_module_id !== 'admin-web' || !isSystemAdminChatText(message.content)
-      || message.session.channel_id !== 'admin-web' || message.session.session_id !== 'admin-chat' || message.session.type !== 'private'
-      || append_to.runtime_id !== process.env.CRABOT_MODULE_RUNTIME_ID)) throw new RpcError('FORBIDDEN', 'Original bound episode is unavailable')
+  }): Promise<{ decision_types: string[]; task_ids?: string[] }> {
+    const { message, source_type, callback_info, admin_chat_assertion } = params
 
     if (source_type === 'admin_chat' && callback_info && admin_chat_assertion) {
       const modules = await this.rpcClient.resolve({ module_id: 'admin-web' }, this.config.moduleId)
       const adminPort = modules[0]?.port
       if (!adminPort) throw new Error('official Admin module is unavailable')
       const consumeResult = await this.rpcClient.callSensitive<
-        { assertion: string; expected: import('crabot-shared/dist/system-admin-chat-intake.js').SystemAdminChatIntakeParams },
+        { assertion: string; expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string } },
         { consumed?: unknown; expires_at?: unknown }
       >(adminPort, 'consume_admin_chat_assertion', {
         assertion: admin_chat_assertion,
         expected: {
           manager_key: 'admin-web::admin-chat',
           request_id: callback_info.request_id,
-          payload_sha256: sha256CanonicalJson(message), ...(append_to ? {append_to} : {}),
+          payload_sha256: sha256CanonicalJson(message),
         },
       }, this.config.moduleId)
       if (consumeResult?.consumed !== true || typeof consumeResult.expires_at !== 'string' ||
@@ -3677,24 +3549,13 @@ export class UnifiedAgent extends ModuleBase {
         expiresAt: consumeResult.expires_at,
       })
       const expiresAt = Date.parse(consumeResult.expires_at)
-      const append = append_to ? async () => {
-        const assertAuthority = () => {
-          const active = stack.principals.currentMasterAuthorization('admin-web::admin-chat')
-          if (active?.kind !== 'admin_chat_jwt' || active.assertion_id !== assertionId || Date.now() >= expiresAt
-            || process.env.CRABOT_MODULE_RUNTIME_ID !== append_to.runtime_id || !this.protectedSystemIntakeTransport()) {
-            throw new RpcError('FORBIDDEN', 'Original append authorization is unavailable')
-          }
-        }
-        assertAuthority()
-        await this.processAdminChatMessage(message, callback_info, {turn:append_to, assertAuthority})
-      } : undefined
       const admission = await this.adminChatCorrelationStore().admitInbound({
         kind: 'admin_chat_wake',
         request_id: callback_info.request_id,
         manager_key: 'admin-web::admin-chat' as ManagerKey,
         message_sha256: sha256CanonicalJson(message),
         message,
-        received_at: new Date().toISOString(), ...(append_to ? {append_to} : {}),
+        received_at: new Date().toISOString(),
       }, async () => {
         let ready = true
         try { await this.verifyRuntimeExecutionProtection() }
@@ -3704,34 +3565,16 @@ export class UnifiedAgent extends ModuleBase {
         }
         if (Date.now() >= expiresAt) throw new RpcError('FORBIDDEN', 'Admin Chat assertion expired during readiness validation')
         return ready
-      }, append).catch(error => {
-        if (append_to && error instanceof HumanEpisodeNotAccepting) return 'not_received' as const
-        throw error
       })
-      if (admission === 'not_received') return {decision_types:[],append_result:'not_received'}
       if (admission === 'execution_protection_blocked') throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
-      if (append_to) {
-        if (admission === 'duplicate') {
-          const receipt = await this.adminChatCorrelationStore().readSystemIntake({ manager_key:'admin-web::admin-chat',
-            request_id:callback_info.request_id, payload_sha256:sha256CanonicalJson(message), append_to })
-          if (receipt.state !== 'received' && receipt.state !== 'delivered') throw new RpcError('SERVICE_UNAVAILABLE', 'Original receipt is unavailable')
-        }
-        return {decision_types:[],append_result:'appended'}
-      }
       if (admission === 'duplicate') {
         return { decision_types: [] }
       }
-      const work = this.processAdminChatMessage(message, callback_info).catch(async error => {
+      return this.processAdminChatMessage(message, callback_info).catch(async error => {
         if (!(error instanceof ExecutionProtectionError)) throw error
         await this.adminChatCorrelationStore().blockInboundExecution('admin-web::admin-chat', [callback_info.request_id])
         throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
       })
-      if (callback_info.source_module_id === 'admin-web' && isSystemAdminChatText(message.content) && this.protectedSystemIntakeTransport()) {
-        // The original Agent now owns the durable wake. Model acknowledgement and final delivery still take their normal routes.
-        void work.catch(() => console.warn('[Admin Chat] 文字已收件，处理或回复未确认。请核对原请求与会话。'))
-        return { decision_types: [] }
-      }
-      return work
     }
 
     if (source_type !== 'admin_chat') {
@@ -3800,13 +3643,11 @@ export class UnifiedAgent extends ModuleBase {
   private async processAdminChatMessage(
     message: ChannelMessage,
     callbackInfo: { source_module_id: string; request_id: string },
-    bound?: { turn: SystemAdminChatTurn; assertAuthority(): void },
   ): Promise<{ decision_types: string[]; task_ids?: string[] }> {
     // Admin Chat 使用固定 channel / session：不看消息自带的 session
     const sessionId = 'admin-chat'
 
     if (!this.isConfigured()) {
-      if (bound) throw new RpcError('SERVICE_UNAVAILABLE', 'Original episode is unavailable')
       // P6-A §11.11：未配置直回也走同一个 admin-web send_message 入口（delivery 事务），
       // chat_callback 不再写消息。
       await this.deliverDirectAdminChatReply(
@@ -3829,12 +3670,11 @@ export class UnifiedAgent extends ModuleBase {
         sessionId,
         [message],
         MASTER_FRIEND,
-        { admin_chat_request_ids: [callbackInfo.request_id], ...(bound ? {admin_chat_append_to:bound.turn} : {}) },
+        { admin_chat_request_ids: [callbackInfo.request_id] },
         // 「已接收」标记（protocol-agent-v3 §4.1 / protocol-admin §3.20.2）：人类输入
         // 首次包含输入的 LLM 请求成功后 best-effort 通知 admin，web 在对应用户消息上渲染标记，
         // 与 channel 的 acknowledged reaction 同语义同时机。失败只落日志，不影响回复链路。
-        { onLlmResponse: () => this.ackAdminChatHumanInput(callbackInfo.request_id),
-          ...(bound ? {boundEpisode:{id:bound.turn.episode_id, assertAuthority:bound.assertAuthority}} : {}) },
+        { onLlmResponse: () => this.ackAdminChatHumanInput(callbackInfo.request_id) },
         // 注入在跑 episode 时(PR #131):占位 result 恒 completed,F1 判不到真实失败——
         // 若被注入 episode 最终 failed/aborted,结算委托给该 episode 的真实收尾 result,
         // 在此补发 fail-loud(否则 consumedEvents=false 不走 settleUnclaimedAdminChatWakes,
@@ -3855,7 +3695,7 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
     } catch (err) {
-      if (bound || err instanceof ExecutionProtectionError) throw err
+      if (err instanceof ExecutionProtectionError) throw err
       // F2：episode 中途抛错。
       console.error(
         `[${this.config.moduleId}] processAdminChatMessage manager episode failed:`,
@@ -6196,7 +6036,6 @@ export class UnifiedAgent extends ModuleBase {
       for (const key of keys) {
         const pending = await this.adminChatCorrelationStore().pendingWakes(key)
         for (const wake of pending) {
-          if (wake.append_to) continue // Only the original episode checkpoint can resume a bound append.
           if (this.workspaceRetirements().adminChat(key, wake.request_id, wake.message_sha256)) continue
           try {
             const outcome = await stack.registry.routeHumanMessages(
@@ -6231,7 +6070,7 @@ export class UnifiedAgent extends ModuleBase {
   /** P6-A §3.2/§3.5：Admin Chat correlation 持久化（inbound wake journal + outbound delivery）。 */
   private adminChatCorrelationStore(): import('./manager/chat-correlation-store.js').AdminChatCorrelationStore {
     if (!this.adminChatCorrelationStoreInstance) {
-      this.adminChatCorrelationStoreInstance = new AdminChatCorrelationStore(path.join(getAgentDataDir(), 'managers'), this.protectedSystemIntakeTransport())
+      this.adminChatCorrelationStoreInstance = new AdminChatCorrelationStore(path.join(getAgentDataDir(), 'managers'))
     }
     return this.adminChatCorrelationStoreInstance
   }

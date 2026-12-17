@@ -86,7 +86,8 @@ export function parseAgentWorkerTerminalRequest(value: unknown): AgentWorkerTerm
       : 'args,env,executor,incarnation_id,operation,task_workspace,worker_runtime'
     if (!fields(value, expected) || (withProvider && !isManagedProviderHostname(provider_hostname))
       || !uuid(incarnation_id) || (executor !== 'codex' && executor !== 'claude-code')
-      || !isExecutionTaskWorkspaceBinding(task_workspace) || !isExecutionWorkerRuntimeBinding(worker_runtime)
+      || !isExecutionTaskWorkspaceBinding(task_workspace) || !task_workspace.worker_id.startsWith('w-') || !uuid(task_workspace.worker_id.slice(2))
+      || !isExecutionWorkerRuntimeBinding(worker_runtime)
       || !Array.isArray(args) || args.length > 255) return invalid()
     try {
       const cwd = '/workspace'

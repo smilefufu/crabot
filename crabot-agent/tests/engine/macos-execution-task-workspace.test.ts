@@ -48,6 +48,14 @@ describe.skipIf(process.platform !== 'darwin')('installed Mac task directory ide
     await expect(bindExecutionTaskWorkspace(legacy, legacyId)).resolves.toEqual({
       layout: 'legacy_task', worker_id: legacyId, device: String(old.dev), inode: String(old.ino),
     })
+    const reqId = 'w-request-' + 'b'.repeat(64)
+    const reqTask = await f.catalog.resolveDefaultTask(reqId)
+    const reqStat = await fs.stat(reqTask.root, { bigint: true })
+    await expect(bindExecutionTaskWorkspace(reqTask.root, reqId)).resolves.toEqual({
+      layout: 'default_task', worker_id: reqId, device: String(reqStat.dev), inode: String(reqStat.ino),
+    })
+    await fs.mkdir(path.join(target, reqId), { mode: 0o700 })
+    await expect(bindExecutionTaskWorkspace(path.join(target, reqId), reqId)).rejects.toThrow()
     await fs.mkdir(f.task.root, { recursive: true })
     await expect(bindExecutionTaskWorkspace(f.task.root, f.id)).rejects.toThrow()
     await expect(bindExecutionTaskWorkspace(cwd, legacyId)).rejects.toThrow()

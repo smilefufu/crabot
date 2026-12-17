@@ -1,4 +1,3 @@
-import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import path from 'node:path'
 import { mountChannel, type ChannelPluginContext } from 'crabot-shared'
 import { SlackChannel } from './slack-channel.js'
@@ -7,9 +6,6 @@ export const name = 'crabot-channel-slack'
 export const inject = ['crabotChannels']
 export async function apply(ctx: ChannelPluginContext, config: ReturnType<typeof createConfig>): Promise<void> {
   return mountChannel(ctx, new SlackChannel(config))
-}
-export async function applySystemChannel(ctx: ChannelPluginContext, config: ReturnType<typeof createConfig>, receiver: SystemChannelReceiver): Promise<void> {
-  return mountChannel(ctx, new SlackChannel(config, undefined, receiver))
 }
 export function createConfig(env: NodeJS.ProcessEnv = process.env) {
   const id = env.CRABOT_MODULE_ID ?? env.Crabot_MODULE_ID

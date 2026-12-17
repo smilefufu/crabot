@@ -45,14 +45,3 @@
 @media (prefers-reduced-motion: reduce) {
   .chat-activity-row[data-thinking='true'] .chat-activity-dots i { animation: none; }
 }
-
-.chat-intake {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin: -0.4rem 0 0.75rem;
-  color: var(--text-secondary);
-  font-size: 0.85rem;
-}

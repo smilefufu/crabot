@@ -35,7 +35,7 @@ const SCRIPT_SCHEDULE: Schedule = {
   updated_at: '2026-09-01T00:00:00.000Z',
 }
 
-it('labels a due instruction as accepted while its execution is still unconfirmed', async () => {
+it('shows execution count on schedule card', async () => {
   const occurrence: Schedule = {
     ...SCRIPT_SCHEDULE, script: undefined, task_template: { title: '检查状态', description: '', priority: 'normal', tags: [] },
     enabled: false, trigger: { type: 'once', execute_at: '2026-09-01T02:00:00.000Z' }, execution_count: 1,
@@ -44,9 +44,8 @@ it('labels a due instruction as accepted while its execution is still unconfirme
   vi.mocked(api.get).mockImplementation(async url => ({ items: url.startsWith('/schedules') ? [occurrence] : [] }))
   try {
     render(<ToastProvider><ScheduleList /></ToastProvider>)
-    const label = await screen.findByText('已受理次数')
-    expect(label.parentElement).toHaveTextContent('已受理次数1')
-    expect(screen.queryByText('执行次数')).toBeNull()
+    const label = await screen.findByText('执行次数')
+    expect(label.parentElement).toHaveTextContent('执行次数1')
   } finally {
     vi.mocked(api.get).mockReset()
   }

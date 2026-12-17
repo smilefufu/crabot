@@ -16,10 +16,7 @@
  */
 
 import { promises as fs } from 'fs'
-import { boundedReceiptReader } from './bounded-receipt-reader.js'
-import { sha256CanonicalJson } from 'crabot-shared/dist/canonical-json.js'
-import type { SystemAdminChatIntakeParams, SystemAdminChatIntakeResult, SystemAdminChatTurn } from 'crabot-shared/dist/system-admin-chat-intake.js'
-import { basename, join, dirname } from 'path'
+import { join, dirname } from 'path'
 import { createHash, randomUUID } from 'crypto'
 import { encodeSegment, decodeSegment } from '../workers/harness/ledger-store.js'
 import type { ManagerKey } from '../workers/harness/ledger-types.js'
@@ -27,8 +24,6 @@ import type { ChannelMessage } from '../types.js'
 
 export interface AdminChatWakeRecord {
   readonly kind: 'admin_chat_wake'
-  readonly append_to?: SystemAdminChatTurn
-  readonly receipt_basis?: 'wake_and_index'
   readonly request_id: string
   readonly manager_key: ManagerKey
   /** canonical inbound fingerprint（原文 ChannelMessage 的 sha256，见 §3.4 request index）。 */
@@ -44,7 +39,6 @@ export interface AdminChatRequestIndexEntry {
   readonly request_id: string
   readonly message_sha256: string
   readonly manager_key: ManagerKey
-  readonly append_to?: SystemAdminChatTurn
   status: 'pending' | 'settled' | 'expired' | 'execution_protection_blocked'
   readonly created_at: string
 }
@@ -67,52 +61,18 @@ export interface OutboundDeliveryRecord {
   updated_at: string
 }
 
-async function syncDirectory(path: string): Promise<void> {
-  const directory = await fs.open(path, 'r')
-  try { await directory.sync() } finally { await directory.close() }
-}
-
-async function makeRecordDirectory(path: string, durable: boolean): Promise<void> {
-  const first = await fs.mkdir(path, { recursive:true, mode:0o700 })
-  if (!first || !durable) return
-  for (let parent = dirname(path); ; parent = dirname(parent)) {
-    await syncDirectory(parent)
-    if (parent === dirname(first)) break
-  }
-}
-
-async function writeRecord(path: string, content: string, durable: boolean): Promise<void> {
-  const dir = dirname(path)
-  await makeRecordDirectory(dir, durable)
-  const tmp = join(dir, `.tmp-${randomUUID()}.json`)
-  try {
-    await fs.writeFile(tmp, content, { flag:'wx', mode:0o600, flush:durable })
-    await fs.rename(tmp,path)
-    if (durable) await syncDirectory(dir)
-  } finally { await fs.rm(tmp,{force:true}) }
-}
-
-function sameAppendTarget(left?: SystemAdminChatTurn, right?: SystemAdminChatTurn): boolean {
-  return left?.runtime_id === right?.runtime_id && left?.episode_id === right?.episode_id
-}
-
-function isConfirmedChatDelivery(delivery: OutboundDeliveryRecord, name: string, requestId: string): boolean {
-  if (delivery.kind !== 'outbound_delivery' || delivery.status !== 'confirmed' || delivery.manager_key !== 'admin-web::admin-chat'
-    || name !== delivery.delivery_id + '.json' || delivery.target_session?.channel_id !== 'admin-web'
-    || delivery.target_session?.session_id !== 'admin-chat' || !Array.isArray(delivery.request_ids)
-    || !delivery.request_ids.includes(requestId)) return false
-  const payload = delivery.payload as { session_id?: string; content?: unknown; task_id?: string }
-  return payload?.session_id === 'admin-chat' && !!payload.content && delivery.payload_sha256 === dispatchPayloadSha256({
-    session_id: 'admin-chat', content: payload.content, request_ids: delivery.request_ids, task_id: payload.task_id ?? null,
-  })
+async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
+  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
+  await fs.writeFile(tmpPath, JSON.stringify(data), { mode: 0o600 })
+  await fs.rename(tmpPath, path)
 }
 
 export class AdminChatCorrelationStore {
   /** request index 的 read-modify-write 串行锁（并发入站 dispatch 不得互相覆盖条目）。 */
   private indexTail: Promise<void> = Promise.resolve()
-  private readonly confirmedFiles = new Map<string, { name: string; sha256: string }>()
 
-  constructor(private readonly managersRoot: string, private readonly durable = false) {}
+  constructor(private readonly managersRoot: string) {}
 
   private withIndexLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.indexTail.then(fn)
@@ -154,98 +114,8 @@ export class AdminChatCorrelationStore {
     }
   }
 
-  /** Read the original receipts without enqueueing work, repairing files or recreating history. */
-  readSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
-    return this.withIndexLock(() => this.readOriginalSystemIntake(params))
-  }
-
-  private async readOriginalSystemIntake(params: SystemAdminChatIntakeParams): Promise<SystemAdminChatIntakeResult> {
-    const key = params.manager_key
-    const unknown = { state: 'unconfirmed' } as const
-    const readOriginal = boundedReceiptReader()
-    try {
-      if (!(await fs.lstat(this.dirFor(key))).isDirectory()) return unknown
-      const indexed = JSON.parse(await readOriginal(this.indexPath(key)) ?? '[]') as AdminChatRequestIndexEntry[]
-      if (!Array.isArray(indexed) || indexed.length > 4096) return unknown
-      const matches = indexed.filter(record => record.request_id === params.request_id)
-      if (matches.length > 1) return unknown
-      const entry = matches[0]
-      if (entry && (entry.manager_key !== key || entry.message_sha256 !== params.payload_sha256)) return { state: 'conflict' }
-      if (entry && !['pending', 'settled', 'execution_protection_blocked'].includes(entry.status)) return unknown
-      if (entry && !sameAppendTarget(entry.append_to, params.append_to)) return unknown
-      if (entry?.status === 'execution_protection_blocked') return { state:'execution_protection_blocked' }
-
-      const journal = await readOriginal(this.wakesPath(key))
-      const lines = journal?.trimEnd().split('\n', 4097) ?? []
-      if (lines.length > 4096) return unknown
-      let original: AdminChatWakeRecord | undefined
-      for (const line of lines) {
-        if (!line) continue
-        const wake = JSON.parse(line) as AdminChatWakeRecord
-        if (wake.request_id !== params.request_id) continue
-        if (original || wake.kind !== 'admin_chat_wake' || !['pending','settled'].includes(wake.status)
-          || (wake.receipt_basis !== undefined && wake.receipt_basis !== 'wake_and_index')
-          || sha256CanonicalJson(wake.message) !== wake.message_sha256) return unknown
-        if (wake.manager_key !== key || wake.message_sha256 !== params.payload_sha256) return { state: 'conflict' }
-        if (wake.message.session?.channel_id !== 'admin-web' || wake.message.session?.session_id !== 'admin-chat') return unknown
-        original = wake
-      }
-      if (original && !sameAppendTarget(original.append_to, params.append_to)) return unknown
-      if (params.append_to && (!original || !entry)) {
-        const raw = await readOriginal(join(this.dirFor(key), 'running.json'))
-        if (raw && await this.checkpointContainsBoundInput(raw, params)) return {state:'received'}
-      }
-      if (!original && !entry) return unknown
-      const received = original && (original.receipt_basis !== 'wake_and_index' || entry) ? { state: 'received' } as const : unknown
-
-      const folder = this.outboundDir(key)
-      const hint = this.confirmedFiles.get(params.request_id)
-      const confirmsRequest = async (name: string, sha256?: string) => {
-        const raw = await readOriginal(join(folder, name))
-        if (!raw) return false
-        const delivery = JSON.parse(raw) as OutboundDeliveryRecord
-        return (sha256 === undefined || delivery.payload_sha256 === sha256)
-          && isConfirmedChatDelivery(delivery, name, params.request_id)
-      }
-      let dir
-      try {
-        if (!(await fs.lstat(folder)).isDirectory()) return received
-        if (hint && await confirmsRequest(hint.name, hint.sha256)) return { state: 'delivered' }
-        dir = await fs.opendir(folder)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return received
-        throw error
-      }
-      let entries = 0, reads = hint ? 1 : 0
-      for await (const file of dir) {
-        if (++entries > 64 || reads >= 64) break
-        if (!file.isFile() || file.name === hint?.name || !file.name.endsWith('.json')) continue
-        reads++
-        if (await confirmsRequest(file.name)) return { state: 'delivered' }
-      }
-      return received
-    } catch {
-      return unknown
-    }
-  }
-
-  private async checkpointContainsBoundInput(raw: string, params: SystemAdminChatIntakeParams): Promise<boolean> {
-    const turn = params.append_to
-    if (!turn) return false
-    const { ManagerSessionStore } = await import('./session-store.js')
-    const checkpoint = ManagerSessionStore.decodeCheckpoint(params.manager_key, raw)
-    if (checkpoint.episodeId !== turn.episode_id) return false
-    return [...checkpoint.envelopes, ...checkpoint.pending].some(envelope => {
-      const corr = envelope.correlation
-      return corr?.admin_chat_append_to?.runtime_id === turn.runtime_id && corr.admin_chat_append_to.episode_id === turn.episode_id
-        && corr.admin_chat_request_ids?.length === 1 && corr.admin_chat_request_ids[0] === params.request_id
-        && envelope.wake.kind === 'human_messages' && envelope.wake.messages.length === 1
-        && sha256CanonicalJson(envelope.wake.messages[0]) === params.payload_sha256
-    })
-  }
-
   private async writeRequestIndex(managerKey: ManagerKey, entries: Map<string, AdminChatRequestIndexEntry>): Promise<void> {
-    await writeRecord(this.indexPath(managerKey), JSON.stringify(Array.from(entries.values())), this.durable)
+    await writeJsonAtomic(this.indexPath(managerKey), Array.from(entries.values()))
   }
 
   /**
@@ -255,22 +125,19 @@ export class AdminChatCorrelationStore {
   async admitInbound(
     record: Omit<AdminChatWakeRecord, 'status'>,
     verifyNew?: () => Promise<boolean>,
-    append?: () => Promise<void>,
   ): Promise<'committed' | 'duplicate' | 'execution_protection_blocked'> {
     // 判重 + wake journal + index 写是一个 read-modify-write 事务，必须串行
     // （并发入站各自跑 dispatch loop，无锁会互相覆盖 index 条目）。
     return this.withIndexLock(async () => {
-      if (!!record.append_to !== !!append) throw new Error('Bound input requires original episode admission')
-      const bound = record.append_to ? { append_to:record.append_to } : {}
       const index = await this.readRequestIndex(record.manager_key)
       let existing = index.get(record.request_id)
       if (!existing) {
         // index 缺失时查 wake journal（journal 先于 index 落盘）：崩在两者之间的请求
         // 必须按 duplicate 处理并自愈 index，否则 Admin 重放会被当成新请求再跑一遍 episode。
-        const wakes = append ? await this.readWakes(record.manager_key) : await this.pendingWakes(record.manager_key)
+        const wakes = await this.pendingWakes(record.manager_key)
         const fromJournal = wakes.find((wake) => wake.request_id === record.request_id)
         if (fromJournal) {
-          if (fromJournal.message_sha256 !== record.message_sha256 || !sameAppendTarget(fromJournal.append_to, record.append_to)) {
+          if (fromJournal.message_sha256 !== record.message_sha256) {
             throw new Error(`admin chat request conflict: ${record.request_id}`)
           }
           index.set(record.request_id, {
@@ -278,22 +145,17 @@ export class AdminChatCorrelationStore {
             message_sha256: record.message_sha256,
             manager_key: record.manager_key,
             status: 'pending',
-            created_at: fromJournal.received_at, ...bound,
+            created_at: fromJournal.received_at,
           })
           await this.writeRequestIndex(record.manager_key, index)
           return 'duplicate'
         }
       }
       if (existing) {
-        if (existing.message_sha256 !== record.message_sha256 || existing.manager_key !== record.manager_key || !sameAppendTarget(existing.append_to, record.append_to)) {
+        if (existing.message_sha256 !== record.message_sha256 || existing.manager_key !== record.manager_key) {
           throw new Error(`admin chat request conflict: ${record.request_id}`)
         }
         return existing.status === 'execution_protection_blocked' ? 'execution_protection_blocked' : 'duplicate'
-      }
-      if (append && record.append_to) {
-        const raw = await boundedReceiptReader()(join(this.dirFor(record.manager_key), 'running.json'))
-        if (raw && await this.checkpointContainsBoundInput(raw, { manager_key:'admin-web::admin-chat',
-          request_id:record.request_id, payload_sha256:record.message_sha256, append_to:record.append_to })) return 'duplicate'
       }
       if (verifyNew && !await verifyNew()) {
         index.set(record.request_id, {
@@ -301,26 +163,24 @@ export class AdminChatCorrelationStore {
           message_sha256: record.message_sha256,
           manager_key: record.manager_key,
           status: 'execution_protection_blocked',
-          created_at: record.received_at, ...bound,
+          created_at: record.received_at,
         })
         await this.writeRequestIndex(record.manager_key, index)
         return 'execution_protection_blocked'
       }
       // 先写 wake journal（完整可重放 envelope），再写 index——崩溃在两者之间时重启靠
       // journal 重放补 index（见 replayPendingWakes 的 index 自愈）。
-      if (append) await append()
-      const wake: AdminChatWakeRecord = { ...record, status: 'pending', ...(this.durable ? {receipt_basis:'wake_and_index'} : {}) }
+      const wake: AdminChatWakeRecord = { ...record, status: 'pending' }
       const line = JSON.stringify(wake) + '\n'
       const wakesPath = this.wakesPath(record.manager_key)
-      await makeRecordDirectory(dirname(wakesPath), this.durable)
-      await fs.appendFile(wakesPath, line, { mode:0o600, flush:this.durable })
-      if (this.durable) await syncDirectory(dirname(wakesPath))
+      await fs.mkdir(dirname(wakesPath), { recursive: true, mode: 0o700 })
+      await fs.appendFile(wakesPath, line, { mode: 0o600 })
       index.set(record.request_id, {
         request_id: record.request_id,
         message_sha256: record.message_sha256,
         manager_key: record.manager_key,
         status: 'pending',
-        created_at: record.received_at, ...bound,
+        created_at: record.received_at,
       })
       await this.writeRequestIndex(record.manager_key, index)
       return 'committed'
@@ -390,7 +250,10 @@ export class AdminChatCorrelationStore {
     const settled = wakes.filter((wake) => wake.status === 'settled').slice(-100)
     const compacted = [...pending, ...settled]
     const wakesPath = this.wakesPath(managerKey)
-    await writeRecord(wakesPath, compacted.map(wake => JSON.stringify(wake)).join('\n') + '\n', this.durable)
+    await fs.mkdir(dirname(wakesPath), { recursive: true, mode: 0o700 })
+    const tmpPath = `${wakesPath}.tmp-${randomUUID()}`
+    await fs.writeFile(tmpPath, compacted.map((wake) => JSON.stringify(wake)).join('\n') + '\n', { mode: 0o600 })
+    await fs.rename(tmpPath, wakesPath)
   }
 
   /** 启动重放：所有未结算 wake（settled 不重放）。同一 request ID 只恢复一次（按序去重）。 */
@@ -435,7 +298,7 @@ export class AdminChatCorrelationStore {
   async prepareOutbound(record: Omit<OutboundDeliveryRecord, 'kind' | 'status' | 'created_at' | 'updated_at'>): Promise<void> {
     const now = new Date().toISOString()
     const full: OutboundDeliveryRecord = { kind: 'outbound_delivery', status: 'prepared', created_at: now, updated_at: now, ...record }
-    await writeRecord(this.outboundPath(record.manager_key, record.delivery_id), JSON.stringify(full), this.durable)
+    await writeJsonAtomic(this.outboundPath(record.manager_key, record.delivery_id), full)
   }
 
   async readOutbound(managerKey: ManagerKey, deliveryId: string): Promise<OutboundDeliveryRecord | null> {
@@ -453,25 +316,7 @@ export class AdminChatCorrelationStore {
     if (!record) return
     record.status = status
     record.updated_at = new Date().toISOString()
-    await writeRecord(this.outboundPath(managerKey, deliveryId), JSON.stringify(record), this.durable)
-    this.rememberConfirmedFile(managerKey, deliveryId + '.json', record)
-  }
-
-  /** Keep bounded lookup hints from records already written or read at startup. Each query still reads the original file. */
-  private rememberConfirmedFile(key: ManagerKey, name: string, record: OutboundDeliveryRecord): void {
-    if (!this.durable || key !== 'admin-web::admin-chat' || record.manager_key !== key || record.status !== 'confirmed'
-      || typeof record.delivery_id !== 'string' || name !== record.delivery_id + '.json' || basename(name) !== name
-      || typeof record.payload_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(record.payload_sha256)
-      || !Array.isArray(record.request_ids) || record.request_ids.length > 4096) return
-    const hint = { name, sha256: record.payload_sha256 }
-    for (const id of record.request_ids) {
-      if (typeof id !== 'string' || !id.length || id.length > 128) continue
-      this.confirmedFiles.set(id, hint)
-      if (this.confirmedFiles.size > 4096) {
-        const oldest = this.confirmedFiles.keys().next()
-        if (!oldest.done) this.confirmedFiles.delete(oldest.value)
-      }
-    }
+    await writeJsonAtomic(this.outboundPath(managerKey, deliveryId), record)
   }
 
   /** startup reconcile：prepared（响应丢失/未发出）与 failed（传输失败，结果未知）
@@ -499,8 +344,6 @@ export class AdminChatCorrelationStore {
         // 终态（confirmed/abandoned）超 24h 即删——Admin 侧确认语义已闭环，无消费者。
         if (now - Date.parse(record.updated_at) > 24 * 3600 * 1000) {
           await fs.rm(filePath, { force: true }).catch(() => {})
-        } else {
-          this.rememberConfirmedFile(managerKey, entry, record)
         }
       } catch { /* 坏 record 隔离跳过 */ }
     }

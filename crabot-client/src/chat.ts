@@ -1,6 +1,6 @@
 import type { HttpClient, RequestOptions } from './http.js'
 import { createRequestId } from './http.js'
-import { ChatHistorySchema, ChatSendResultSchema, ChatTaskSnapshotSchema, ChatActiveTasksSchema, ChatInputMetadataSchema, ChatIntakeActionSchema, ChatIntakeResultSchema, RequestIdSchema, type ChatIntakeAction, z } from './contracts/index.js'
+import { ChatHistorySchema, ChatSendResultSchema, ChatTaskSnapshotSchema, ChatActiveTasksSchema, ChatInputMetadataSchema, z } from './contracts/index.js'
 
 export interface ChatRequest {
   readonly request_id: string
@@ -37,19 +37,6 @@ export class ChatClient {
     headers.delete('Content-Type')
     // No automatic retry: the caller retains this exact request for retry/reconciliation.
     return this.http.request('/chat/messages', ChatSendResultSchema, { timeoutMs: 90_000, ...options, headers, requestId: request.request_id, method: 'POST', body })
-  }
-  intake(requestId: string, options?: RequestOptions) {
-    return this.intakeRequest(requestId, { ...options, method: 'GET', body: undefined })
-  }
-  changeIntake(requestId: string, action: ChatIntakeAction, options?: RequestOptions) {
-    const headers = new Headers(options?.headers)
-    headers.set('Content-Type', 'application/json')
-    return this.intakeRequest(requestId, { ...options, headers, method: 'POST',
-      body: JSON.stringify({ action: ChatIntakeActionSchema.parse(action) }) })
-  }
-  private intakeRequest(requestId: string, options: RequestOptions) {
-    const path = '/chat/requests/' + encodeURIComponent(RequestIdSchema.parse(requestId)) + '/intake'
-    return this.http.request(path, ChatIntakeResultSchema.refine(result => result.request_id === requestId), options)
   }
   delete(messageId: string, options?: RequestOptions) {
     return this.http.request('/chat/messages/' + encodeURIComponent(messageId), z.undefined(), { ...options, method: 'DELETE' })

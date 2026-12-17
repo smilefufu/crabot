@@ -9,42 +9,6 @@ function mkdtemp(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'mhs-test-'))
 }
 
-test('verified system media cannot acknowledge an in-memory handle or overwrite unreadable originals', async t => {
-  const dir = mkdtemp()
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const file = path.join(dir, 'media-handles.json')
-  fs.writeFileSync(file, '{bad', {mode:0o600})
-  const store = new MediaHandleStore(dir, true)
-  await assert.rejects(store.init())
-  assert.equal(fs.readFileSync(file,'utf8'),'{bad')
-  fs.unlinkSync(file)
-  await store.init()
-  fs.mkdirSync(file)
-  await assert.rejects(store.put({kind:'file',session_id:'one',credential:{file_unique_id:'original'}}))
-  assert.equal(fs.readdirSync(dir).length,1)
-})
-
-test('verified media survives overlapping saves, reopens the same scoped original, and keeps the peer session separate', async t => {
-  const dir = mkdtemp()
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const store = new MediaHandleStore(dir, true)
-  await store.init()
-  const items = Array.from({length:10},(_,i)=>({kind:'file' as const,session_id:'chat-a',credential:{id:String(i)}}))
-  const handles = await Promise.all(items.map(rec=>store.put(rec)))
-  await store.markDownloaded(handles[0],'/fixture/user-file')
-  assert.equal(await store.put(items[0]),handles[0])
-  const other = await store.put({...items[0],session_id:'chat-b'})
-  assert.notEqual(other,handles[0])
-  const reopened=new MediaHandleStore(dir,true)
-  await reopened.init()
-  for (const [i,handle] of handles.entries()) {
-    assert.deepEqual(reopened.get(handle)?.credential,items[i].credential)
-    assert.equal(reopened.get(handle)?.session_id,'chat-a')
-  }
-  assert.equal(reopened.get(other)?.session_id,'chat-b')
-  assert.equal(fs.statSync(path.join(dir,'media-handles.json')).mode & 0o777,0o600)
-})
-
 test('put 返回 fm_ 前缀的 12 位 hex handle', async () => {
   const store = new MediaHandleStore(mkdtemp())
   const handle = await store.put({ kind: 'image', credential: { url: 'https://example.com/img.png' } })

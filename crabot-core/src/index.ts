@@ -9,11 +9,6 @@
 import { spawn, ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
 import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
-import { isSystemExecutionTurnParams, isSystemExecutionTurnResult,
-  type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
-import { isSystemAdminChatIntakeParams, isSystemAdminChatIntakeResult, isSystemAdminChatText } from 'crabot-shared/dist/system-admin-chat-intake.js'
-import { isAcceptSystemChannelIntakeParams, isSystemChannelIntakeParams, isSystemChannelIntakeResult,
-  isSystemChannelHandoffParams, isSystemChannelHandoffResult, type SystemChannelOrigin } from 'crabot-shared/dist/system-channel-intake.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
 import { PersonalExternalWorkerSourceChecks, type VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
@@ -248,7 +243,6 @@ export interface ModuleManagerOptions {
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   /** Trusted startup hook; never provided by an RPC or module definition. */
   assertExecutionReady?: () => Promise<void>
-  systemExecutionTurn?: (params: SystemExecutionTurnParams, assertCurrent: () => void) => Promise<SystemExecutionTurnResult>
   allowDevelopmentAdminChat?: boolean
   observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
@@ -303,7 +297,6 @@ interface ManagedChildState {
   rootPid?: number
   rootExited: boolean
   mcpIdentity?: WorkerProcessIdentity
-  systemChannel?: { origin: SystemChannelOrigin; definition: object }
   processJob?: object
   reachedRunning: boolean
   intentionalReason?: ModuleStopReason
@@ -484,7 +477,6 @@ export class ModuleManager {
   private readonly childStates: WeakMap<ChildProcess, ManagedChildState> = new WeakMap()
   private readonly lifecycleQueues: Map<ModuleId, Promise<void>> = new Map()
   private readonly restartTimers: Map<ModuleId, NodeJS.Timeout> = new Map()
-  private readonly systemChannels = new WeakMap<ModuleRuntime, { key: string; overrides?: string }>()
   private readonly envOverrides: Map<ModuleId, Record<string, string>> = new Map()
   private readonly healthProbes: Set<ModuleId> = new Set()
   private readonly healthRecoveries: Set<ModuleId> = new Set()
@@ -507,8 +499,6 @@ export class ModuleManager {
   private readonly assertExecutionReady?: () => Promise<void>
   private readonly initialModuleStarts = new Map<ModuleId, InitialModuleStart>()
   private readonly initialModuleStartsUsed = new Set<ModuleId>()
-  private readonly systemExecutionTurn?: ModuleManagerOptions['systemExecutionTurn']
-  private systemTurnPending = false
   private readonly allowDevelopmentAdminChat: boolean
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
   private readonly userSandboxSetting?: UserSandboxSettingChannel
@@ -532,7 +522,6 @@ export class ModuleManager {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
     this.assertExecutionReady = options.assertExecutionReady
-    this.systemExecutionTurn = this.useIpc ? options.systemExecutionTurn : undefined
     this.allowDevelopmentAdminChat = options.allowDevelopmentAdminChat === true
     this.observeExecutionProtection = options.observeExecutionProtection
     this.observeUserSandboxProtection = options.observeUserSandboxProtection
@@ -598,9 +587,6 @@ export class ModuleManager {
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
     this.registerMethod('admin_user_sandbox_setting', this.handleAdminUserSandboxSetting.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
-    this.registerMethod('system_channel_intake', this.handleSystemChannelIntake.bind(this))
-    this.registerMethod('system_channel_handoff', this.handleSystemChannelHandoff.bind(this))
-    this.registerMethod('system_execution_turn', this.handleSystemExecutionTurn.bind(this))
     this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
     this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
     this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
@@ -756,46 +742,8 @@ export class ModuleManager {
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, envelopeId?: string): Promise<unknown> {
     const originalPermissionRead = this.personalWorkerSources.read(envelopeId, runtimeChild, call)
     if (originalPermissionRead) return originalPermissionRead
-    if (this.systemExecutionTurn && call.method === 'on_event') {
-      const type = (call.params as { event?: { type?: string } } | null)?.event?.type
-      if (type === 'channel.message_authorized' || type === 'channel.message_received') {
-        throw new RuntimeRpcError('FORBIDDEN', '原渠道事件由本人的 Core 通知订阅者。')
-      }
-    }
-    if (call.method === 'accept_system_channel_intake' || call.method === 'receive_system_channel_handoff') {
-      throw new RuntimeRpcError('FORBIDDEN', 'Channel intake forwarding requires the original Core connection')
-    }
-    if ((call.method === 'system_channel_intake' || call.method === 'system_channel_handoff') && call.target !== this.config.port) {
-      throw new RuntimeRpcError('FORBIDDEN', 'Channel intake requires current direct IPC to Core')
-    }
-    const chat = call.params as {source_type?: unknown; message?: {content?: unknown}} | null
-    if (this.systemExecutionTurn && call.method === 'process_message' && chat?.source_type === 'admin_chat'
-      && isSystemAdminChatText(chat.message?.content)) {
-      if (call.target !== this.modules.get('crabot-agent')?.port || call.metadata?.authorizationBearer) {
-        throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
-      }
-      return (await this.callOriginalIntakeAgent(runtimeChild, 'process_message', call.params, true)).result
-    }
-    if (call.method === 'get_system_admin_chat_intake') {
-      const agent = this.modules.get('crabot-agent')
-      if (!this.systemExecutionTurn || !agent || call.target !== agent.port) {
-        throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
-      }
-      if (call.metadata?.authorizationBearer || !isSystemAdminChatIntakeParams(call.params)) {
-        throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid admin chat receipt request')
-      }
-      const { result, runtimeId } = await this.callOriginalIntakeAgent(runtimeChild, call.method, call.params)
-      if (!isSystemAdminChatIntakeResult(result) ||
-        (result.state === 'unconfirmed' && result.active_turn && result.active_turn.runtime_id !== runtimeId)) {
-        throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Chat receipt cannot be verified')
-      }
-      return result
-    }
     if (call.method === 'agent_user_external_worker' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接请求。')
-    }
-    if (call.method === 'system_execution_turn' && call.target !== this.config.port) {
-      throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Core IPC is required')
     }
     if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
@@ -814,9 +762,7 @@ export class ModuleManager {
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
           || call.method === 'agent_user_external_worker' || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
-          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting' || call.method === 'system_execution_turn' || call.method === 'system_channel_handoff'
-          || call.method === 'system_channel_intake' || call.method === 'publish_event' || call.method === 'register_module_definition' || call.method === 'update_module_definition'
-          || call.method === 'start_module' || call.method === 'restart_module') ? { runtimeChild } : {}),
+          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -830,20 +776,6 @@ export class ModuleManager {
       throw new RuntimeRpcError('STALE_INSTANCE', 'Pinned module runtime has changed')
     }
     bindings?.set(call.target, { child, peer })
-    if (this.systemExecutionTurn && call.method === 'get_runtime_identity' && runtime.module_type === 'channel'
-      && !this.isVoiceModule(runtime.module_id) && runtimeChild === this.processes.get('admin-web')) {
-      const admin = this.protectedChildRuntime('admin-web', runtimeChild)
-      const channel = this.pinSystemChannel(child)
-      let result: unknown
-      try { result = await peer.call<unknown>({ ...call, source: 'admin-web' }, 1200) }
-      catch { throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '本人渠道当前运行无法核实。') }
-      admin.assertCurrent()
-      channel.current()
-      if (!runtimeChild?.connected || !result || sha256CanonicalJson(result) !== sha256CanonicalJson({
-        instance_id: this.runtimeRegistry.getInstanceId(), module_id: channel.origin.channel_id, runtime_id: channel.origin.runtime_id,
-      })) throw new RuntimeRpcError('FORBIDDEN', '渠道运行身份已变化。')
-      return result
-    }
     if (call.method !== 'get_mcp_call_admission_status') return peer.call(call)
     if (runtime.module_id !== 'crabot-agent') throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
     const verifyAdmin = this.pinCurrentChild('admin-web', 'admin', runtimeChild)
@@ -1318,170 +1250,6 @@ export class ModuleManager {
     }
   }
 
-  private async callOriginalIntakeAgent(caller: ChildProcess | undefined, method: 'get_system_admin_chat_intake' | 'process_message' | 'receive_system_channel_handoff',
-    params: unknown, needsExecution = false) {
-    const denied = 'Current direct Admin to Agent IPC is required'
-    if (!this.systemExecutionTurn) throw new RuntimeRpcError('FORBIDDEN', denied)
-    const admin = this.protectedChildRuntime('admin-web', caller, denied)
-    const child = this.processes.get('crabot-agent'), port = this.modules.get('crabot-agent')?.port
-    if (!child || !port) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current Agent is unavailable')
-    const agent = this.protectedChildRuntime('crabot-agent', child, denied)
-    const peer = this.runtimePeers.get(child)
-    if (!peer) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current Agent is unavailable')
-    const current = () => {
-      admin.assertCurrent()
-      agent.assertCurrent()
-      if (!caller?.connected || !child.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
-    }
-    const execution = () => {
-      if (this.managementOnly || !this.assertExecutionReady) throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
-      this.assertWorkspaceStartAllowed('crabot-agent')
-    }
-    current()
-    if (needsExecution) {
-      execution()
-      try { await this.assertExecutionReady!() } catch { current(); throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE) }
-      current()
-      execution()
-    }
-    const source = method === 'receive_system_channel_handoff' ? 'module-manager' : 'admin-web'
-    let result: unknown
-    try { result = await peer.call({ target: port, source, method, params }, 2000) }
-    catch { current(); throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Original intake receipt cannot be verified') }
-    current()
-    return { result, runtimeId: agent.original.runtimeId }
-  }
-
-  private selectedChannelKey(def: ModuleDefinition): string | undefined {
-    const env = def.env, implementation = env?.CRABOT_CHANNEL_IMPLEMENTATION_ID, cwd = def.cwd
-    if (def.module_type !== 'channel' || !implementation || !cwd || !path.isAbsolute(cwd) || path.normalize(cwd) !== cwd
-      || def.entry !== `node "${path.join(__dirname, 'channel-host.js')}"` || def.skip_health_check
-      || env.CRABOT_MODULE_ID !== def.module_id || env.CRABOT_CHANNEL_PLUGIN_PATH !== path.join(cwd, 'dist/main.js')) return
-    return sha256CanonicalJson({ id: def.module_id, entry: def.entry, cwd, env })
-  }
-
-  private rememberSelectedChannel(runtime: ModuleRuntime, definition: ModuleDefinition, context?: RpcHandlerContext): void {
-    if (!this.systemExecutionTurn || runtime.module_type !== 'channel' || !runtime.is_installed || !context?.runtimeChild) return
-    try { this.protectedChildRuntime('admin-web', context.runtimeChild) } catch { return }
-    const key = this.selectedChannelKey(definition)
-    if (key && key === this.selectedChannelKey(runtime) && this.systemChannels.get(runtime)?.key !== key) {
-      this.systemChannels.set(runtime, { key })
-    }
-  }
-
-  private systemChannelForStart(runtime: ModuleRuntime, entry?: string, env: Record<string, string> = {}): string | undefined {
-    if (!this.systemExecutionTurn || runtime.module_type !== 'channel') return
-    const selected = this.systemChannels.get(runtime)
-    const definition = runtime.env
-    const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', '请从本人管理后台核对当前渠道插件和启动配置，再重试启动。')
-    if (!this.useIpc || entry !== undefined || !runtime.is_installed || !definition || !selected
-      || selected.key !== this.selectedChannelKey(runtime)) throw unavailable()
-    if (Object.keys(env).length && sha256CanonicalJson(env) !== selected.overrides
-      && !Object.entries(env).every(([key, value]) => Object.prototype.hasOwnProperty.call(definition, key) && definition[key] === value)) throw unavailable()
-    const implementation = definition.CRABOT_CHANNEL_IMPLEMENTATION_ID
-    // The host and the selected plugin are the authority boundary, independent of channel configuration.
-    const effective = { ...definition, ...env }
-    if (['CRABOT_CHANNEL_IMPLEMENTATION_ID', 'CRABOT_CHANNEL_PLUGIN_PATH', 'CRABOT_MODULE_ID', 'DATA_DIR'].some(key => effective[key] !== definition[key])
-      || Object.keys(effective).some(key => /^(?:NODE_OPTIONS$|NODE_PATH$|LD_|DYLD_)/i.test(key))) throw unavailable()
-    return implementation
-  }
-
-  private rememberChannelStart(moduleId: string, env: Record<string, string> | undefined, context?: RpcHandlerContext): void {
-    const runtime = this.modules.get(moduleId), selected = runtime && this.systemChannels.get(runtime)
-    if (!selected || !env || Object.keys(env).length === 0 || !context?.runtimeChild) return
-    try { this.protectedChildRuntime('admin-web', context.runtimeChild) } catch { return }
-    selected.overrides = sha256CanonicalJson(env)
-  }
-
-  private pinSystemChannel(child: ChildProcess | undefined) {
-    const denied = '可靠收件需要本人当前渠道到原管理后台的直接连接。'
-    const state = child && this.childStates.get(child), registration = state?.systemChannel, origin = registration?.origin
-    if (!this.systemExecutionTurn || !child || !origin || !registration || state?.runtimeId !== origin.runtime_id) throw new RuntimeRpcError('FORBIDDEN', denied)
-    const source = this.protectedChildRuntime(origin.channel_id, child, denied, 'channel')
-    const current = () => {
-      source.assertCurrent()
-      const runtime = this.modules.get(origin.channel_id)
-      if (this.managementOnly || !child.connected || !runtime || state.systemChannel !== registration
-        || this.systemChannels.get(runtime) !== registration.definition || runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID !== origin.implementation_id) {
-        throw new RuntimeRpcError('FORBIDDEN', denied)
-      }
-    }
-    current()
-    return { origin, current }
-  }
-
-  private async handleSystemChannelIntake(params: unknown, context?: RpcHandlerContext) {
-    const denied = '可靠收件需要本人当前渠道到原管理后台的直接连接。'
-    if (context?.authorizationBearer) throw new RuntimeRpcError('FORBIDDEN', denied)
-    if (!isSystemChannelIntakeParams(params)) throw new RuntimeRpcError('INVALID_PARAMS', '原渠道收件参数无效。')
-    const channel = this.pinSystemChannel(context?.runtimeChild)
-    const adminChild = this.processes.get('admin-web'), port = this.modules.get('admin-web')?.port
-    const admin = this.protectedChildRuntime('admin-web', adminChild, denied)
-    const peer = adminChild && this.runtimePeers.get(adminChild)
-    if (!port || !peer) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '本人后台尚未就绪。')
-    const verify = () => {
-      channel.current()
-      admin.assertCurrent()
-      if (!adminChild?.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
-    }
-    const request = { origin: channel.origin, intake: params }
-    if (!isAcceptSystemChannelIntakeParams(request)) throw new RuntimeRpcError('INVALID_PARAMS', '原件与当前渠道不一致。')
-    verify()
-    let result: unknown
-    try { result = await peer.call({ target: port, method: 'accept_system_channel_intake', source: 'module-manager', params: request }, 4000) }
-    catch { verify(); throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '本人渠道尚未确认本次收件，请保留原件。') }
-    verify()
-    if (!isSystemChannelIntakeResult(result, params)) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', '本人渠道收件回执无法核实。')
-    return result
-  }
-
-  private async handleSystemChannelHandoff(params: unknown, context?: RpcHandlerContext) {
-    if (context?.authorizationBearer || !isSystemChannelHandoffParams(params)) throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid channel handoff')
-    const { result } = await this.callOriginalIntakeAgent(context?.runtimeChild, 'receive_system_channel_handoff', params,
-      params.action === 'submit' || params.action === 'append')
-    if (!isSystemChannelHandoffResult(result, params)) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Channel receipt cannot be verified')
-    return result
-  }
-
-  private async handleSystemExecutionTurn(params: unknown, context?: RpcHandlerContext): Promise<SystemExecutionTurnResult> {
-    const started = performance.now()
-    const denied = 'Current direct Admin to Core IPC is required'
-    if (!this.systemExecutionTurn) throw new RuntimeRpcError('FORBIDDEN', denied)
-    const child = context?.runtimeChild
-    const admin = this.protectedChildRuntime('admin-web', child, denied)
-    if (!isSystemExecutionTurnParams(params)) throw new RuntimeRpcError('INVALID_PARAMS', 'Invalid execution turn')
-    const turn = Object.freeze({ action: params.action, turn_id: params.turn_id })
-    const assertCurrent = () => {
-      admin.assertCurrent()
-      if (!child?.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
-      if (turn.action === 'request') {
-        if (this.managementOnly) throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
-        this.assertWorkspaceStartAllowed('crabot-agent')
-      }
-    }
-    assertCurrent()
-    const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current execution turn is unavailable')
-    if (this.systemTurnPending) throw unavailable()
-    this.systemTurnPending = true
-    try {
-      let result: SystemExecutionTurnResult
-      try { result = await this.systemExecutionTurn(turn, assertCurrent) }
-      catch (error) {
-        assertCurrent()
-        if ((error as { reason_code?: string })?.reason_code === 'NOT_READY') {
-          throw new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
-        }
-        throw unavailable()
-      }
-      assertCurrent()
-      if (!isSystemExecutionTurnResult(result, turn)) throw unavailable()
-      if (result.state !== 'ready') return result
-      const remaining = result.valid_for_ms - Math.ceil(performance.now() - started)
-      if (remaining < 1) throw unavailable()
-      return { ...result, valid_for_ms: remaining }
-    } finally { this.systemTurnPending = false }
-  }
-
   private async handleVerifyAdminChatExecutionReady(
     params: VerifyAdminChatExecutionReadyParams, context?: RpcHandlerContext,
   ): Promise<VerifyAdminChatExecutionReadyResult> {
@@ -1918,7 +1686,6 @@ export class ModuleManager {
     this.enqueueLifecycle(params.module_id, async () => {
       this.cancelAutoRestart(params.module_id)
       const env = { ...(params.env ?? {}) }
-      this.rememberChannelStart(params.module_id, params.env, context)
       this.envOverrides.set(params.module_id, env)
       await this.startModuleProcess(params.module_id, params.entry_override, env)
       this.cancelAutoRestart(params.module_id)
@@ -1954,7 +1721,7 @@ export class ModuleManager {
     module_id: ModuleId
     force?: boolean
     env?: Record<string, string>
-  }, context?: RpcHandlerContext): Promise<{ status: 'accepted'; tracking_id: string }> {
+  }): Promise<{ status: 'accepted'; tracking_id: string }> {
     this.assertLifecycleRequestsAllowed()
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertAgentLifecycleAllowed(params.module_id)
@@ -1976,7 +1743,6 @@ export class ModuleManager {
         : params.env === undefined
           ? { ...(this.envOverrides.get(params.module_id) ?? {}) }
           : { ...params.env }
-      this.rememberChannelStart(params.module_id, params.env, context)
       if (params.module_id === 'crabot-agent') this.envOverrides.delete(params.module_id)
       else this.envOverrides.set(params.module_id, env)
       await this.stopModuleProcess(params.module_id, params.force ? 'forced' : 'shutdown')
@@ -2084,36 +1850,12 @@ export class ModuleManager {
     return { unsubscribed: true }
   }
 
-  private channelEventRecipients(event: Event, subscribers: ModuleId[], caller?: ChildProcess): ModuleId[] {
-    if (!this.systemExecutionTurn || !['channel.message_received', 'channel.message_authorized'].includes(event.type)) return subscribers
-    const denied = '普通渠道事件只允许来自本人的原模块。'
-    const payload = event.payload as { channel_id?: string; message?: { session?: { channel_id?: string }; content?: { type?: string } } }
-    const id = payload?.channel_id, contentType = payload?.message?.content?.type
-    if (!id || payload.message?.session?.channel_id !== id || !contentType || !caller?.connected) throw new RuntimeRpcError('FORBIDDEN', denied)
-    const voice = this.isVoiceModule(id)
-    const authorized = event.type === 'channel.message_authorized'
-    if (authorized) {
-      this.protectedChildRuntime('admin-web', caller, denied)
-      if (event.source !== 'admin-web') throw new RuntimeRpcError('FORBIDDEN', denied)
-    } else {
-      if (event.source !== id) throw new RuntimeRpcError('FORBIDDEN', denied)
-      if (voice) {
-        const binding = this.runtimeBearers.get(id)
-        if (!binding || binding.child !== caller || binding.revoked) throw new RuntimeRpcError('FORBIDDEN', denied)
-        this.pinCurrentChild(id, 'channel', caller)
-      } else if (this.pinSystemChannel(caller).origin.channel_id !== id) throw new RuntimeRpcError('FORBIDDEN', denied)
-    }
-    if (voice || contentType === 'system_event') return subscribers
-    return subscribers.filter(subscriber => subscriber !== (authorized ? 'crabot-agent' : 'admin-web'))
-  }
-
-
-  private async handlePublishEvent(params: PublishEventParams, context?: RpcHandlerContext): Promise<{ subscriber_count: number }> {
+  private async handlePublishEvent(params: PublishEventParams): Promise<{ subscriber_count: number }> {
     if (this.managementOnly && !params.event.type.startsWith('module_manager.')) {
       throw Object.assign(new Error('Event publication is closed during core Agent cutover'), { code: 'MODULE_MANAGER_CUTOVER_INCOMPLETE' })
     }
     const { event } = params
-    const matchingSubscribers = this.channelEventRecipients(event, this.findSubscribers(event.type), context?.runtimeChild)
+    const matchingSubscribers = this.findSubscribers(event.type)
 
     // 异步发送给所有订阅者
     await Promise.all(
@@ -2139,7 +1881,7 @@ export class ModuleManager {
 
   private handleRegisterModuleDefinition(params: {
     module_definition: ModuleDefinition
-  }, context?: RpcHandlerContext): { module_id: ModuleId; registered: true } {
+  }): { module_id: ModuleId; registered: true } {
     if (this.managementOnly) throw Object.assign(new Error('Module definition changes are closed during core Agent cutover'), { code: 'MODULE_MANAGER_CUTOVER_INCOMPLETE' })
     const def = params.module_definition
 
@@ -2156,8 +1898,6 @@ export class ModuleManager {
 
     // 名称保留大小写，冲突检查独立折叠，避免日志/数据目录在不同文件系统上碰撞。
     const idKey = def.module_id.normalize('NFC').toLowerCase()
-    const exact = this.modules.get(def.module_id)
-    if (exact) this.rememberSelectedChannel(exact, def, context)
     if (Array.from(this.modules.keys()).some(id => id.normalize('NFC').toLowerCase() === idKey)) {
       throw Object.assign(new Error('Module ID already exists'), {
         code: 'MODULE_MANAGER_DUPLICATE_ID',
@@ -2173,7 +1913,6 @@ export class ModuleManager {
       is_installed: true,
       installed_at: generateTimestamp(),
     })
-    this.rememberSelectedChannel(this.modules.get(def.module_id)!, def, context)
 
     // 发布事件
     this.publishEvent(
@@ -2225,7 +1964,7 @@ export class ModuleManager {
   private handleUpdateModuleDefinition(params: {
     module_id: ModuleId
     updates: Partial<ModuleDefinition>
-  }, context?: RpcHandlerContext): { module_definition: ModuleDefinition } {
+  }): { module_definition: ModuleDefinition } {
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertAgentLifecycleAllowed(params.module_id)
     const runtime = this.modules.get(params.module_id)
@@ -2246,11 +1985,6 @@ export class ModuleManager {
     // 应用更新（不允许修改 module_id 和 module_type）
     const { module_id: _, module_type: __, ...updates } = params.updates
     Object.assign(runtime, updates)
-    if (this.systemExecutionTurn && runtime.module_type === 'channel') {
-      const selected = this.systemChannels.get(runtime)
-      if (selected?.key !== this.selectedChannelKey(runtime)) this.systemChannels.delete(runtime)
-      if (updates.entry && updates.cwd && updates.env) this.rememberSelectedChannel(runtime, runtime, context)
-    }
 
     console.log(`[ModuleManager] Module definition updated: ${params.module_id}`)
     return { module_definition: runtime }
@@ -5641,8 +5375,6 @@ export class ModuleManager {
     this.assertLifecycleRequestsAllowed()
     this.assertManagementOnlyAllowed(moduleId)
     this.assertWorkspaceProcessStartCurrent(moduleId, validationPermit, restorationGuard)
-    const channelImplementation = this.systemChannelForStart(runtime, entryOverride, envOverride)
-    const selectedChannel = channelImplementation ? this.systemChannels.get(runtime) : undefined
     runtime.status = 'starting'
     runtime.health_check_failures = 0
 
@@ -5705,14 +5437,7 @@ export class ModuleManager {
     }
     for (const key of Object.keys(childEnv)) {
       const name = key.toUpperCase()
-      if (name === 'CRABOT_SYSTEM_CHANNEL_INTAKE' || name === 'CRABOT_SYSTEM_EXECUTION_TURNS' || (moduleId !== 'admin-web'
-        && ['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(name))) delete childEnv[key]
-    }
-    const systemChannel = channelImplementation && channelImplementation !== 'channel-voice'
-      ? { channel_id: moduleId, implementation_id: channelImplementation, runtime_id: runtimeId } : undefined
-    if (systemChannel) childEnv.CRABOT_SYSTEM_CHANNEL_INTAKE = '1'
-    if (this.systemExecutionTurn && ipc && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed) {
-      childEnv.CRABOT_SYSTEM_EXECUTION_TURNS = '1'
+      if (moduleId !== 'admin-web' && ['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(name)) delete childEnv[key]
     }
     delete childEnv.CRABOT_VOICE_RUNTIME_BEARER
     // Runtime credentials bind only the exact core Agent or voice child.
@@ -5897,17 +5622,14 @@ export class ModuleManager {
       logStream,
       logEnded: false,
     }
-    if (systemChannel) childState.systemChannel = { origin: Object.freeze(systemChannel), definition: selectedChannel! }
     this.childStates.set(proc, childState)
     if (ipc && moduleId === 'crabot-agent' && this.agentUserExternalWorker) {
       const revoke = () => this.agentUserExternalWorker?.revokeOwner(childState)
       if (proc.connected) proc.once('disconnect', revoke)
       else revoke()
     }
-    if (systemChannel || (this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
+    if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
       || (this.agentUserExternalWorker && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed)
-      || (this.systemExecutionTurn && !runtime.is_installed && ((moduleId === 'admin-web' && runtime.module_type === 'admin')
-        || (moduleId === 'crabot-agent' && runtime.module_type === 'agent')))
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)

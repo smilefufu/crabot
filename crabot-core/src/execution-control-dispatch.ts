@@ -1,5 +1,4 @@
 import { EXECUTION_CONTROL_REASON_CODES } from 'crabot-shared'
-import { isSystemExecutionTurnResult, type SystemExecutionTurnParams, type SystemExecutionTurnResult } from 'crabot-shared/dist/system-execution-turn.js'
 import { isVerifiedUserSandboxSetting, type UserSandboxChange, type UserSandboxOwnerConfirmation, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlActor } from './execution-control-authority.js'
 import type { ExecutionControlDomain, ExecutionControlOutput, ExecutionControlRequest, ExecutionControlResult, ExecutionControlStatus } from './execution-control-types.js'
@@ -42,22 +41,10 @@ export class ExecutionControlDispatch {
     private readonly readUserSetting?: (context: ExecutionControlContext) => VerifiedUserSandboxSetting,
     private readonly saveUserSetting?: (context: ExecutionControlContext, change: Readonly<UserSandboxChange>,
       check: ExecutionSettingCheck) => Promise<VerifiedUserSandboxSetting>,
-    private readonly userOwnerAvailable?: (context: ExecutionControlContext) => boolean,
-    private readonly systemTurn?: (owner: ExecutionControlActor['owner'], params: SystemExecutionTurnParams) => SystemExecutionTurnResult) {}
+    private readonly userOwnerAvailable?: (context: ExecutionControlContext) => boolean) {}
 
   async call(context: ExecutionControlContext, request: ExecutionControlRequest, check?: ExecutionSettingCheck): Promise<ExecutionControlResult> {
     this.current(context)
-    if (request.method === 'system_execution_turn') {
-      if (!this.systemTurn) return unauthorized()
-      if (request.turn.action === 'request') {
-        await this.operations.assertWorkAllowed(context)
-        this.current(context)
-      }
-      const turn = this.systemTurn(context.owner, request.turn)
-      this.current(context)
-      if (!isSystemExecutionTurnResult(turn, request.turn)) return unavailable()
-      return { owner: { ...context.owner }, turn }
-    }
     if (request.method === 'save_user_sandbox_setting' || request.method === 'confirm_disable_user_sandbox') {
       const { change } = request, remaining = change.expires_at - Date.now()
       if (!check || check.signal.aborted || !this.saveUserSetting || change.owner !== String(context.uid)

@@ -34,8 +34,7 @@ const limits:ExecutionControlLimits={connections:4,connectionsPerUid:2,inFlight:
 const servers:ExecutionControlServer[]=[]
 afterEach(async()=>{await Promise.all(servers.splice(0).map(server=>server.close()));vi.useRealTimers()})
 function fixture(overrides:Partial<ExecutionControlLimits>={}, save?: ConstructorParameters<typeof ExecutionControlDispatch>[2],
-  canConfirm?: ConstructorParameters<typeof ExecutionControlDispatch>[3],
-  turn?: ConstructorParameters<typeof ExecutionControlDispatch>[4]) {
+  canConfirm?: ConstructorParameters<typeof ExecutionControlDispatch>[3]) {
   const native={inspectProcess:vi.fn(()=>({...peer})),inspectProcessArguments:vi.fn(()=>[peer.executable,'/opt/crabot/core.js'])}
   const managed=vi.fn(()=>true)
   const authority=new ExecutionControlAuthority(native,()=>[{uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}],peer.executable,'/opt/crabot/core.js','boot-1',managed)
@@ -46,47 +45,12 @@ function fixture(overrides:Partial<ExecutionControlLimits>={}, save?: Constructo
     stop:vi.fn(async()=>({...record,state:'stopped' as const,stop_requested:true})),write:vi.fn(async()=>{}),
     read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),unknown:vi.fn(),disconnected:vi.fn()}
   const inspectPeer=vi.fn(()=>({...peer}))
-  const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations,undefined,save,canConfirm,turn),{...limits,...overrides})
+  const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations,undefined,save,canConfirm),{...limits,...overrides})
   servers.push(server)
   const socket=()=>{const socket=new TestSocket();server.accept(socket.socket());return socket}
   return {server,socket,native,inspectPeer,operations,managed,owner:actor.owner}
 }
 const settle=async()=>{for(let n=0;n<20;n++)await Promise.resolve()}
-
-it('leaves request capacity for management during a burst of turn requests', async () => {
-  const turn = { action: 'request', turn_id: generation }
-  const waiting = { state: 'waiting' as const, turn_id: generation, retry_after_ms: 1500 }
-  const take = vi.fn(() => waiting)
-  const f = fixture({ requestsPerSecond: 4, requestsPerUidSecond: 4 }, undefined, undefined, take)
-  const socket = f.socket()
-  for (let id = 1; id <= 4; id++) {
-    socket.request({ ...base, id, method: 'system_execution_turn', turn })
-    await settle()
-  }
-  socket.request({ ...base, id: 5 })
-  await settle()
-  expect(socket.replies().map(r => r.ok ? r.result : r.error.code)).toEqual([
-    { owner: f.owner, turn: waiting }, { owner: f.owner, turn: waiting }, 'CAPACITY_WAIT', 'CAPACITY_WAIT',
-    { owner: f.owner, state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] },
-  ])
-  expect(take).toHaveBeenCalledTimes(2)
-})
-
-it('keeps room inside the turn budget to finish a grant before using management capacity', async () => {
-  const request = { action: 'request', turn_id: generation } as const
-  const f = fixture({ requestsPerSecond: 8, requestsPerUidSecond: 8 }, undefined, undefined,
-    (_owner, params) => params.action === 'finish' ? { state: 'finished', turn_id: params.turn_id }
-      : { state: 'waiting', turn_id: params.turn_id, retry_after_ms: 1000 })
-  const socket = f.socket()
-  for (let id = 1; id <= 5; id++) {
-    socket.request({ ...base, id, method: 'system_execution_turn', turn: id === 5 ? { ...request, action: 'finish' } : request })
-    await settle()
-  }
-  socket.request({ ...base, id: 6 })
-  await settle()
-  expect(socket.replies().map(r => r.ok ? r.result.turn?.state ?? r.result.state : r.error.code))
-    .toEqual(['waiting', 'waiting', 'waiting', 'CAPACITY_WAIT', 'finished', 'not_ready'])
-})
 
 describe('original setting connection', () => {
   const setting = { installation_id: generation, owner: peer.owner, desired_policy: 'enabled' as const,

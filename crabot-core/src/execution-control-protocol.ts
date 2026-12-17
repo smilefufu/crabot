@@ -1,5 +1,4 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared/dist/agent-builtin-shell.js'
-import { isSystemExecutionTurnParams } from 'crabot-shared/dist/system-execution-turn.js'
 import { isManagedProviderHostname } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { MANAGED_CODEX_EXECUTION_PREFIX, managedCodexWorkerPrefix } from 'crabot-shared/dist/agent-managed-codex-session.js'
 import { isManagedCodexId } from 'crabot-shared/dist/managed-codex-session.js'
@@ -53,7 +52,8 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
     const attempt = request.execution_id.slice(workspaceGitExecutionPrefix.length)
     if (!request.execution_id.startsWith(workspaceGitExecutionPrefix) || !controlUuid(attempt) || attempt !== attempt.toLowerCase()) return invalid()
   } else if (request.execution_id.startsWith(workspaceGitExecutionPrefix)) return invalid()
-  if (worker && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()
+  if (worker && (!isExecutionWorkerRuntimeBinding(request.worker_runtime)
+    || !controlUuid((request.task_workspace as { worker_id: string }).worker_id.slice(2)))) return invalid()
   if (codex) {
     if (!isExecutionTaskWorkspaceBinding(request.task_workspace) || !isManagedCodexId(request.task_workspace.worker_id.slice(2))) return invalid()
     const prefix = managedCodexWorkerPrefix(request.task_workspace.worker_id)
@@ -77,10 +77,6 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
   const base = ['version','id','generation','method']
   let fields: string[]
   switch (input.method) {
-    case 'system_execution_turn':
-      if (!isSystemExecutionTurnParams(input.turn)) return invalid()
-      fields = ['turn']
-      break
     case 'confirm_disable_user_sandbox':
       if (input.id !== 1 || !isAdminUserSandboxSettingParams({ action: 'confirm_disable', change: input.change })) return invalid()
       fields = ['change']

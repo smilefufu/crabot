@@ -2,7 +2,6 @@
 import path from 'node:path'
 import { parseMarkdownFormat } from 'crabot-shared'
 import type { Context } from 'cordis'
-import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
 import type { Event } from 'crabot-shared'
 import { FeishuChannel, type FeishuChannelInitConfig } from './feishu-channel.js'
 
@@ -21,20 +20,12 @@ declare module 'cordis' {
 }
 
 export async function apply(ctx: Context, config: Config): Promise<void> {
-  await mount(ctx, config)
-}
-
-export async function applySystemChannel(ctx: Context, config: Config, receiver: SystemChannelReceiver): Promise<void> {
-  await mount(ctx, config, receiver)
-}
-
-async function mount(ctx: Context, config: Config, receiver?: SystemChannelReceiver): Promise<void> {
   const id = config.module_id
   const channels = ctx.crabotChannels
   if (channels.has(id)) throw new Error(`Duplicate channel: ${id}`)
   const channel = new FeishuChannel(config, {
     publishEvent: event => ctx.parallel('crabot/channel-event', structuredClone(event)),
-  }, receiver)
+  })
   await ctx.effect(async () => {
     try {
       await channel.start()

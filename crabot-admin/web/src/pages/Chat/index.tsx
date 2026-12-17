@@ -9,8 +9,7 @@ import { useToast } from '../../contexts/ToastContext'
 import { ChatMessageItem, type MessageState } from './ChatMessageItem'
 import { MessageContextMenu } from './MessageContextMenu'
 import { ChatActivity, type PendingChatRequest } from './ChatActivity'
-import { createRequestId, ClientError, type ChatIntakeAction } from 'crabot-client'
-import { ChatIntakeStatus, intakeSendFailure, messageIntake, type IntakeCheck } from './ChatIntakeStatus'
+import { createRequestId, ClientError } from 'crabot-client'
 import { ChatSnapshotController, useServerScope, getServerScope } from '../../services/server-state'
 import { isDesktop } from '../../services/desktop-host'
 
@@ -67,8 +66,6 @@ export const Chat: React.FC = () => {
   const historySuspended = useRef(false)
   const pageEpoch = useRef(0)
   const readingSnapshot = useRef<symbol | undefined>(undefined)
-  const intakeRequests = useRef(new Map<string, { controller: AbortController; readAgain: boolean }>())
-  const [intakeChecks, setIntakeChecks] = useState(new Map<string, IntakeCheck>())
   const snapshotController = useMemo(() => new ChatSnapshotController({
     history: (...args) => chatService.loadHistory(...args), task: (...args) => chatService.getTaskSnapshot(...args),
   }, scope), [scope])
@@ -195,13 +192,8 @@ export const Chat: React.FC = () => {
     try {
       const snapshot = await snapshotController.refresh(known, PAGE_SIZE)
       if (!snapshot) return
-      settleWaiting(snapshot.messages.flatMap(message => {
-        if (message.role === 'assistant') return message.request_ids ?? (message.request_id ? [message.request_id] : [])
-        const intake = messageIntake(message)
-        return intake ? [intake.request_id] : []
-      }))
-      setIntakeChecks(previous => previous.size
-        ? new Map([...previous].filter(([id]) => intakeRequests.current.has(id))) : previous)
+      settleWaiting(snapshot.messages.flatMap(message => message.role === 'assistant'
+        ? message.request_ids ?? (message.request_id ? [message.request_id] : []) : []))
       const chronological = [...snapshot.messages].sort((a, b) => a.timestamp.localeCompare(b.timestamp))
       const view = chronological.map(message => ({ ...message, status: 'completed' as const }))
       messagesRef.current = view
@@ -227,7 +219,6 @@ export const Chat: React.FC = () => {
     pendingSend.current = null
     setIsSending(false)
     messagesRef.current = []
-    setIntakeChecks(new Map())
     setMessages([]); setTaskStatuses(new Map())
     setWaitingRequests(new Map())
     setLoadingMore(false); isLoadingHistoryRef.current = false
@@ -236,18 +227,12 @@ export const Chat: React.FC = () => {
     const closeReads = () => {
       pageEpoch.current++
       snapshotController.dispose(); paginationEpoch.current++; olderAbort.current?.abort()
-      for (const { controller } of intakeRequests.current.values()) controller.abort()
-      intakeRequests.current.clear()
     }
     const hide = (event: PageTransitionEvent) => {
       if (!event.persisted) return
       historySuspended.current = true
       closeReads()
-      const history = messagesRef.current.map(message => messageIntake(message) ? { ...message, intake: undefined } : message)
-      messagesRef.current = history
       flushSync(() => {
-        setMessages(history)
-        setIntakeChecks(new Map())
         setWaitingRequests(new Map())
         setIsSending(false)
       })
@@ -367,58 +352,8 @@ export const Chat: React.FC = () => {
     return () => observer.disconnect()
   }, [hasMore, loadingMore, loadOlderMessages])
 
-  const changeIntake = async (id: string, action?: ChatIntakeAction) => {
-    if (scope !== getServerScope() || messagesScope.current !== scope || historySuspended.current) return
-    const original = messagesRef.current.find(message => messageIntake(message)?.request_id === id)
-    if (!original) return
-    const previous = intakeRequests.current.get(id)
-    if (previous) {
-      if (!action) previous.readAgain = true
-      return
-    }
-    const operation = { controller: new AbortController(), readAgain: false }
-    intakeRequests.current.set(id, operation)
-    const current = () => !operation.controller.signal.aborted && scope === getServerScope()
-      && intakeRequests.current.get(id) === operation
-      && messagesRef.current.some(message => message.message_id === original.message_id && messageIntake(message)?.request_id === id)
-    const show = (check?: IntakeCheck) => setIntakeChecks(before => {
-      const next = new Map(before)
-      if (check) next.set(id, check)
-      else next.delete(id)
-      return next
-    })
-    show('busy')
-    try {
-      const intake = action ? await chatService.changeIntake(id, action, operation.controller.signal)
-        : await chatService.readIntake(id, operation.controller.signal)
-      if (!current()) return
-      if (intake.request_id !== id) {
-        show('unverified')
-        return
-      }
-      setMessages(before => before.map(message => message.message_id === original.message_id
-        && messageIntake(message)?.request_id === id ? { ...message, intake } : message))
-      show()
-      // A history request already in flight may have observed this item before the action.
-      if (readingSnapshot.current) void refreshSnapshot()
-    } catch (error) {
-      if (!current()) return
-      show('unverified')
-      if (readingSnapshot.current || error instanceof ClientError && error.status === 404) void refreshSnapshot()
-    } finally {
-      if (intakeRequests.current.get(id) === operation) {
-        intakeRequests.current.delete(id)
-        if (operation.readAgain && !operation.controller.signal.aborted) void changeIntake(id)
-      }
-    }
-  }
-
   // 处理服务端消息
   const handleServerMessage = async (message: ChatServerMessage) => {
-    if (message.type === 'chat_intake_changed') {
-      await changeIntake(message.request_id)
-      return
-    }
     if (message.type === 'chat_push' && message.message.role === 'assistant') {
       settleWaiting(message.message.request_ids ?? (message.message.request_id ? [message.message.request_id] : []))
     } else if (message.type === 'chat_reply') {
@@ -613,8 +548,7 @@ export const Chat: React.FC = () => {
         ? await chatService.sendMessageWithAttachments(composed, files, requestId)
         : await chatService.sendMessage(composed, requestId)
       if (!isCurrent()) return
-      if (messageIntake(message)) settleWaiting([requestId])
-      else updateWaiting(requestId, 'waiting')
+      updateWaiting(requestId, 'waiting')
       setMessages(prev => prev.some(item => item.message_id === message.message_id)
         ? prev : [...prev, { ...message, status: 'sent' as const }])
       setAttachments(current => current.filter(file => !files.includes(file)))
@@ -629,8 +563,12 @@ export const Chat: React.FC = () => {
       const uncertain = error instanceof ClientError && ['unreachable', 'timeout', 'cancelled'].includes(error.kind)
       if (uncertain) updateWaiting(requestId, 'unknown')
       else settleWaiting([requestId])
-      const limitation = error instanceof ClientError && !files.length ? intakeSendFailure(error) : undefined
-      toast.error(limitation ?? (uncertain ? '发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。' : '发送失败，草稿已保留，请重试'))
+      const executionProtectionUnavailable = error instanceof ClientError && error.status === 503
+        && typeof error.body === 'object' && error.body !== null
+        && (error.body as { code?: unknown }).code === 'EXECUTION_PROTECTION_UNAVAILABLE'
+      toast.error(executionProtectionUnavailable
+        ? '执行保护当前不可用，消息未发送。请到「设置 → 执行保护」查看原因，修复后再发送'
+        : (uncertain ? '发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。' : '发送失败，草稿已保留，请重试'))
     } finally {
       if (isCurrent()) setIsSending(false)
     }
@@ -849,7 +787,6 @@ export const Chat: React.FC = () => {
               {messages.map((message, i) => {
                 const prev = messages[i - 1]
                 const showDate = !prev || !sameLocalDay(prev.timestamp, message.timestamp)
-                const intake = messageIntake(message)
                 return (
                   <React.Fragment key={message.message_id}>
                     {showDate && (
@@ -874,7 +811,6 @@ export const Chat: React.FC = () => {
                       taskSnapshot={message.task_id ? taskStatuses.get(message.task_id) : undefined}
                       highlighted={contextMenu?.message.message_id === message.message_id}
                     />
-                    {intake && <ChatIntakeStatus intake={intake} check={intakeChecks.get(intake.request_id)} onAction={changeIntake} />}
                   </React.Fragment>
                 )
               })}
@@ -1154,11 +1090,7 @@ export const Chat: React.FC = () => {
       <ConfirmModal
         open={showClearConfirm}
         title="清空聊天记录"
-        message={messages.some(message => {
-          const state = messageIntake(message)?.state
-          return state === 'waiting' || state === 'authorization_required'
-        }) ? '清空会删除全部聊天记录。仍在等待的消息会保留。如需撤回，请先在对应消息下点「取消等待」。'
-          : '确定清空全部聊天记录吗？此操作不可撤销。'}
+        message="确定清空全部聊天记录吗？此操作不可撤销。"
         confirmText="清空"
         confirmVariant="danger"
         loading={isClearingMessages}

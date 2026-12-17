@@ -1,4 +1,3 @@
-import { committedInputKeys, humanInputKey, storedInputKeys, type ChannelInputSource } from './system-channel-source.js'
 import {
   attachManagerHumanSources,
   DelegationReviewCoordinator,
@@ -263,10 +262,7 @@ export interface PendingReplyObligation {
  * 不进工具 schema、不伪造 Friend 字段。
  */
 export interface ManagerWakeCorrelation {
-  readonly system_channel_bound_episode?: string
-  readonly system_channel_sources?: ReadonlyArray<ChannelInputSource | null>
   readonly admin_chat_request_ids?: ReadonlyArray<string>
-  readonly admin_chat_append_to?: import('crabot-shared/dist/system-admin-chat-intake.js').SystemAdminChatTurn
 }
 
 export interface TimedWakeEnvelope {
@@ -536,18 +532,6 @@ export class ManagerLoop {
     return this.currentTraceId
   }
 
-  private receivingHumanEpisode?: string
-
-  get appendableHumanEpisode(): string | undefined {
-    if (this.currentToolProfile === 'normal' && !this.isVoiceConversation && !this.deps.isSystemThread) return this.receivingHumanEpisode
-  }
-
-  acceptsSystemChannelConversation(conversation: string): boolean {
-    const original = this.currentEpisodeEnvelopes.find(envelope => isHumanWake(envelope.wake))
-    const sources = original?.correlation?.system_channel_sources
-    return !!sources?.length && sources.every(source => source?.conversation === conversation)
-  }
-
   get isExecuting(): boolean {
     return this.currentEpisodeInjected !== null
   }
@@ -768,7 +752,7 @@ export class ManagerLoop {
     const envelopes = [...this.currentEpisodeEnvelopes, ...(this.currentEpisodeInjected ?? [])]
       .filter((item) => !pendingSet.has(item))
     const nextState = state ?? this.resumeCheckpoint.state
-    const committedIds = committedInputKeys(nextState)
+    const committedIds = new Set(nextState.committedHumanMessageIds ?? [])
     const imageRefs = new Map((nextState.imageRefs ?? []).map((ref) => [ref.message_id, ref]))
     let protectedTailMessageId = this.resumeCheckpoint.protectedTailMessageId
     if (state) {
@@ -776,7 +760,7 @@ export class ManagerLoop {
       if (!state.recent.some((message) => message.id === protectedTailMessageId)) protectedTailMessageId = undefined
       for (const item of envelopes) {
         if (!isHumanWake(item.wake)) continue
-        item.wake.messages.forEach((message, i) => committedIds.add(humanInputKey(item, i, message)))
+        for (const message of item.wake.messages) committedIds.add(message.platform_message_id)
         const images = item.wake.messages.flatMap(collectInboundImages)
         if (images.length === 0 && protectedTailMessageId !== undefined) continue
         const text = this.renderEnvelope(item)
@@ -788,7 +772,7 @@ export class ManagerLoop {
     }
     this.resumeCheckpoint = {
       ...this.resumeCheckpoint,
-      state: { ...nextState, ...storedInputKeys(committedIds), ...(imageRefs.size > 0 ? { imageRefs: [...imageRefs.values()] } : {}) },
+      state: { ...nextState, committedHumanMessageIds: [...committedIds], ...(imageRefs.size > 0 ? { imageRefs: [...imageRefs.values()] } : {}) },
       envelopes: envelopes.map(envelope => isHumanWake(envelope.wake) && envelope.wake.request_inputs ? {
         ...envelope, wake: { ...envelope.wake, request_inputs: envelope.wake.request_inputs.filter(input => this.currentRequestInputs.has(input.source_id)) },
       } : envelope),
@@ -988,7 +972,7 @@ export class ManagerLoop {
     envelope: TimedWakeEnvelope,
     onHumanInputResponse?: (lastRespondedMessageId: string) => Promise<void>,
     onEpisodeSettled?: (result: EpisodeResult) => void,
-  ): boolean {
+  ): void {
     assertTimedWakeEnvelope(envelope)
     if (!this.acceptsWakeDuringEpisode(envelope.wake)) {
       throw new Error('human wake profile does not match the active episode; queue it through wakeUp')
@@ -996,19 +980,19 @@ export class ManagerLoop {
     const newEntries = isHumanWake(envelope.wake)
       ? envelope.wake.messages
           .map((message, index) => ({ message, index }))
-          .filter(({ message, index }) => !this.knownCommittedHumanIds.has(humanInputKey(envelope, index, message)))
+          .filter(({ message }) => !this.knownCommittedHumanIds.has(message.platform_message_id))
       : []
     for (const id of envelope.correlation?.admin_chat_request_ids ?? []) {
       if (!this.adminChatClaims.has(id)) this.adminChatClaims.set(id, 'unclaimed')
     }
-    if (newEntries.length === 0) return false
+    if (newEntries.length === 0) return
     const newMessages = newEntries.map(({ message }) => message)
     if (this.hasDirectHumanInput(envelope.wake, newMessages)) {
       this.episodeHasDirectHumanInput = true
       this.deps.markPendingReply(this.directHumanInputSummaries(envelope.wake, newMessages))
       ;(this.deps.delegationReviewCoordinator ?? this.localDelegationCoordinator)?.resetForDirectHumanInput(this.deps.key)
     }
-    for (const { message, index } of newEntries) this.knownCommittedHumanIds.add(humanInputKey(envelope, index, message))
+    for (const { message } of newEntries) this.knownCommittedHumanIds.add(message.platform_message_id)
     const projected = isHumanWake(envelope.wake)
       ? projectHumanEnvelope(envelope, newEntries)
       : envelope
@@ -1024,7 +1008,6 @@ export class ManagerLoop {
     // currentEpisodeInjected 由 enqueueDuringEpisode 内部统一入账,此处不重复 push
     // (五审:重复 push 会让 max_tokens 兜底重试把同一消息渲染两遍)。
     this.enqueueDuringEpisode(projected, { humanWakePreCommitted: true, onEpisodeSettled })
-    return true
   }
 
   /** Prepare before registry's synchronous active-check/enqueue, or before initial history commit. */
@@ -1314,7 +1297,7 @@ export class ManagerLoop {
         }
       }
       // 已提交人类消息 id 的内存镜像:mid-episode 注入的投影判定用它(同步、无 store I/O)
-      this.knownCommittedHumanIds = committedInputKeys(state)
+      this.knownCommittedHumanIds = new Set(state.committedHumanMessageIds ?? [])
       if (committed.currentHumanEnvelope) {
         this.trackHumanResponse(committed.currentHumanEnvelope, onHumanInputResponse)
         try {
@@ -1909,7 +1892,7 @@ export class ManagerLoop {
     readonly directInputSummaries: ReadonlyArray<PendingReplyInputSummary>
     readonly currentHumanEnvelope?: TimedWakeEnvelope
   }> {
-    const committedIds = committedInputKeys(state)
+    const committedIds = new Set(state.committedHumanMessageIds ?? [])
     const committedMessages: EngineMessage[] = []
     const humanInputEnvelopes: TimedWakeEnvelope[] = []
     const newImageRefs: ManagerImageRef[] = []
@@ -1921,7 +1904,7 @@ export class ManagerLoop {
       if (!isHumanWake(envelope.wake)) continue
       const newEntries = envelope.wake.messages
         .map((message, index) => ({ message, index }))
-        .filter(({ message, index }) => !committedIds.has(humanInputKey(envelope, index, message)))
+        .filter(({ message }) => !committedIds.has(message.platform_message_id))
       if (newEntries.length === 0) continue
 
       await this.prepareHumanWake(envelope)
@@ -1930,7 +1913,7 @@ export class ManagerLoop {
         hasNewDirectHumanMessages = true
         directInputSummaries.push(...this.directHumanInputSummaries(envelope.wake, newMessages))
       }
-      for (const { message, index } of newEntries) committedIds.add(humanInputKey(envelope, index, message))
+      for (const { message } of newEntries) committedIds.add(message.platform_message_id)
       const projected = projectHumanEnvelope(envelope, newEntries)
       if (projected.voice_reply_context) this.currentVoiceReplyContext = projected.voice_reply_context
       const rendered = { ...createUserMessage(this.renderEnvelope(projected)),
@@ -1956,7 +1939,7 @@ export class ManagerLoop {
     const next: ManagerSessionState = {
       ...state,
       recent: [...state.recent, ...committedMessages],
-      ...storedInputKeys(committedIds),
+      committedHumanMessageIds: Array.from(committedIds),
       ...(newImageRefs.length > 0
         ? { imageRefs: [...(state.imageRefs ?? []), ...newImageRefs] }
         : {}),
@@ -2036,16 +2019,15 @@ export class ManagerLoop {
     let state = await this.deps.store.load(this.deps.key)
     let dirty = false
     for (const envelope of pending) {
-      const stillPending = this.mailbox.isPending(envelope)
-      if (recentReplaced && stillPending && !envelope.correlation?.admin_chat_append_to && !envelope.correlation?.system_channel_bound_episode) continue // 普通输入可由下个回合处理。
-      if (recentReplaced && !stillPending) {
+      if (recentReplaced && this.mailbox.isPending(envelope)) continue // 留 mailbox 交自唤醒
+      if (recentReplaced) {
         // 已被 drain 消费且 recent 已替换:文本已进历史,只补去重键;
         // 带图插话同时补记 imageRefs——drain 消息(query-loop 随机 id)按渲染文本里的
         // platform_message_id 属性定位,图引用补齐后下一 episode 才能重新注入。
         const ids = isHumanWake(envelope.wake)
-          ? envelope.wake.messages.map((m, i) => humanInputKey(envelope, i, m))
+          ? envelope.wake.messages.map((m) => m.platform_message_id)
           : []
-        const merged = new Set([...committedInputKeys(state), ...ids])
+        const merged = new Set([...(state.committedHumanMessageIds ?? []), ...ids])
         const newImageRefs: ManagerImageRef[] = []
         if (persistedFinalMessages && isHumanWake(envelope.wake)) {
           const images = envelope.wake.messages.flatMap((m) => collectInboundImages(m))
@@ -2065,7 +2047,7 @@ export class ManagerLoop {
           : state.imageRefs
         state = {
           ...state,
-          ...storedInputKeys(merged),
+          committedHumanMessageIds: Array.from(merged),
           ...(mergedRefs !== state.imageRefs ? { imageRefs: mergedRefs } : {}),
         }
         dirty = dirty || ids.length > 0 || newImageRefs.length > 0
@@ -2088,7 +2070,7 @@ export class ManagerLoop {
     humanInputsCommitted: boolean,
   ): void {
     for (const envelope of envelopes) {
-      if (envelope.correlation?.admin_chat_append_to || envelope.correlation?.system_channel_bound_episode || this.restoredContextEnvelopes.has(envelope)) continue
+      if (this.restoredContextEnvelopes.has(envelope)) continue
       if (envelope.activity_context_receipt) continue
       if (envelope.wake.kind === 'workboard_idle_review') continue
       if (humanInputsCommitted && isHumanWake(envelope.wake)) continue
@@ -2888,7 +2870,6 @@ export class ManagerLoop {
               const next = mergeCompactionMetadata({
                 ...state,
                 committedHumanMessageIds: this.resumeCheckpoint?.state.committedHumanMessageIds ?? state.committedHumanMessageIds,
-                committedSystemChannelReceipts: this.resumeCheckpoint?.state.committedSystemChannelReceipts ?? state.committedSystemChannelReceipts,
                 imageRefs: this.resumeCheckpoint?.state.imageRefs ?? state.imageRefs,
               }, { ...batch.state, history: recent, protectedTail: [] }, state.foldedCount + batch.consumedMessages)
               // 压缩落盘（state.json）同样剥离工具结果图像（PR #259 review 真实风险修复）。
@@ -3068,13 +3049,12 @@ export class ManagerLoop {
       },
     }
 
-    this.receivingHumanEpisode = episodeId
     const result = await runEngine({
       prompt: '', // 被忽略:initialMessages 非空时 runEngine 不使用 prompt(见 query-loop.ts)
       adapter: inferenceAdapter(adapter),
       options,
       initialMessages,
-    }).finally(() => { this.receivingHumanEpisode = undefined })
+    })
     captureExecuted()
     return { result, state, executedMessages: [...executedMessages.values()], hasSummaryMarker,
       admittedContextEnvelopes }
@@ -3551,7 +3531,6 @@ function projectHumanEnvelope(
 ): TimedWakeEnvelope {
   if (!isHumanWake(envelope.wake)) throw new Error('projectHumanEnvelope requires a human wake')
   const messages = entries.map(({ message }) => message)
-  const sources = envelope.correlation?.system_channel_sources
   const first = messages[0]
   const key = first ? `${first.session.channel_id}::${first.session.session_id}` as ManagerKey : undefined
   const humanOccurredAt = envelope.human_occurred_at
@@ -3562,9 +3541,6 @@ function projectHumanEnvelope(
     wake: { ...envelope.wake, messages,
       ...(envelope.wake.request_inputs ? { request_inputs: key ? requestInputsForMessages(key, messages, envelope.wake.request_inputs) : [] } : {}),
     },
-    ...(sources ? { correlation: {
-      ...envelope.correlation, system_channel_sources: entries.map(({ index }) => sources[index]),
-    } } : {}),
     ...(humanOccurredAt ? { human_occurred_at: humanOccurredAt } : {}),
   }
 }

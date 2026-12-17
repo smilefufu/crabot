@@ -167,14 +167,9 @@ export class TelegramClient {
    */
   async downloadFileToLocal(
     fileId: string,
-    mediaDir: string,
-    expectedUniqueId?: string,
+    mediaDir: string
   ): Promise<{ localPath: string; filePath: string }> {
     const fileInfo = await this.getFile(fileId)
-    if (expectedUniqueId !== undefined && (fileInfo.file_unique_id !== expectedUniqueId || !expectedUniqueId
-      || /[\\/]/u.test(expectedUniqueId) || expectedUniqueId === '.' || expectedUniqueId === '..')) {
-      throw new TelegramApiError(0, 'Original Telegram attachment identity changed')
-    }
     if (!fileInfo.file_path) {
       throw new TelegramApiError(0, `File ${fileId} has no file_path`)
     }

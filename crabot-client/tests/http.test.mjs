@@ -86,22 +86,3 @@ test('diagnostics omit body, query, token and transport error; a broken logger c
   assert.equal(events[0].operation, 'POST')
   assert.ok(events[0].request_id)
 })
-
-test('one visible chat intake is read by original ID and any explicit action is checked against that same ID', async () => {
-  const seen = []
-  let reply = { request_id: 'original', state: 'waiting' }
-  const client = new ChatClient(new HttpClient({ endpoint: 'https://example.invalid/api', fetch: async (url, init) => {
-    seen.push([url, init.method, init.body])
-    return Response.json(reply)
-  } }))
-  assert.deepEqual(await client.intake('original'), reply)
-  reply = { request_id: 'original', state: 'received' }
-  assert.deepEqual(await client.changeIntake('original', 'cancel_wait'), reply)
-  reply = { request_id: 'other', state: 'cancelled' }
-  await assert.rejects(client.changeIntake('original', 'cancel_wait'), { kind: 'validation' })
-  assert.deepEqual(seen, [
-    ['https://example.invalid/api/chat/requests/original/intake', 'GET', undefined],
-    ['https://example.invalid/api/chat/requests/original/intake', 'POST', '{"action":"cancel_wait"}'],
-    ['https://example.invalid/api/chat/requests/original/intake', 'POST', '{"action":"cancel_wait"}'],
-  ])
-})

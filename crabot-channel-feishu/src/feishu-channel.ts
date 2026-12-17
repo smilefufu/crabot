@@ -10,8 +10,6 @@
  */
 
 import * as lark from '@larksuiteoapi/node-sdk'
-import type { SystemChannelReceiver } from 'crabot-shared/dist/channel-plugin.js'
-import { systemChannelAttachmentId, type SystemChannelAccount, type SystemChannelOriginal } from 'crabot-shared/dist/system-channel-intake.js'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
@@ -26,13 +24,11 @@ import {
   MediaCleaner,
   MediaFetchManager,
   type FetchMediaResult,
-  type MediaHandleRecord,
 } from 'crabot-shared'
 
 import { FeishuClient, FeishuClientError, type SendReceive } from './feishu-client.js'
 import { FeishuDocReader } from './feishu-doc-reader.js'
 import { parseFeishuDocUrl, extractFeishuDocUrls } from './feishu-url.js'
-import { persistBoundChannelFile } from 'crabot-shared/dist/media-fetch/bound-file.js'
 import { WsSubscriber } from './ws-subscriber.js'
 import { SessionManager } from './session-manager.js'
 import { MessageStore, type StoredMessage } from './message-store.js'
@@ -137,7 +133,6 @@ export class FeishuChannel {
 
   private botOpenId: string | null = null
   private botName: string | null = null
-  private binding?: SystemChannelAccount
 
   /** open_id → 飞书用户昵称缓存。事件 payload 不含 sender 名，需要调 contact API */
   private readonly displayNameCache: Map<string, { name: string; fetchedAt: number }> = new Map()
@@ -160,7 +155,6 @@ export class FeishuChannel {
   constructor(
     private readonly config: FeishuChannelInitConfig,
     private readonly events: { publishEvent(event: Event): Promise<void> },
-    private readonly receiver?: SystemChannelReceiver,
   ) {
     this.config = structuredClone(config)
     this.feishuConfig = this.config.feishu
@@ -177,17 +171,19 @@ export class FeishuChannel {
     })
     this.sessionManager = new SessionManager(config.module_id, config.data_dir)
     this.messageStore = new MessageStore(config.data_dir)
-    this.mediaHandleStore = new MediaHandleStore(config.data_dir, !!receiver)
+    this.mediaHandleStore = new MediaHandleStore(config.data_dir)
     this.mediaCleaner = new MediaCleaner(config.data_dir, 7)
     this.mediaFetch = new MediaFetchManager({
       store: this.mediaHandleStore,
       channelId: this.config.module_id,
-      download: (rec) => {
-        if (rec.credential.file_token) return this.downloadDriveFileToDisk(rec.credential.file_token as string, rec.filename)
-        const boundId = this.receiver ? this.originalFileId(rec) : undefined
-        return this.downloadAndPersistMedia(rec.credential.platform_message_id as string, rec.credential.file_key as string,
-          rec.kind, rec.filename, '', boundId)
-      },
+      download: (rec) => rec.credential.file_token
+        ? this.downloadDriveFileToDisk(rec.credential.file_token as string, rec.filename)
+        : this.downloadAndPersistMedia(
+            rec.credential.platform_message_id as string,
+            rec.credential.file_key as string,
+            rec.kind,
+            rec.filename,
+          ),
       publishEvent: (event) => this.events.publishEvent(event).then(() => undefined),
     })
     this.docReader = new FeishuDocReader(this.client)
@@ -202,31 +198,19 @@ export class FeishuChannel {
   async start(): Promise<void> {
     try {
       const info = await this.client.getBotInfo()
-      if (this.receiver) {
-        if (!info.open_id || (info.app_id && info.app_id !== this.feishuConfig.app_id)) throw new Error('飞书应用或机器人身份与本次认证不符。')
-        this.binding = { platform_account_id: this.feishuConfig.app_id, platform_service_id: this.feishuConfig.domain, platform_bot_id: info.open_id }
-      }
       this.botOpenId = info.open_id || null
       this.botName = info.app_name || null
       console.log(`[FeishuChannel] Bot: ${info.app_name} (open_id=${info.open_id})`)
     } catch (err) {
-      if (this.receiver) throw new Error('无法核实本次飞书应用与机器人的身份。请检查账号配置并重试。')
       console.warn('[FeishuChannel] getBotInfo failed:', err)
     }
 
     await this.mediaHandleStore.init()
-    if (this.receiver) {
-      this.receiver.signal.throwIfAborted()
-      await this.receiver.open(this.binding!)
-      this.receiver.signal.throwIfAborted()
-    }
     this.messageStore.startCleanup()
     this.mediaCleaner.startCleanup()
 
     const dispatcher = new lark.EventDispatcher({}).register({
-      'im.message.receive_v1': (data) => this.receiver
-        ? this.handleMessageReceive(data)
-        : this.safeHandle('message.receive', () => this.handleMessageReceive(data)),
+      'im.message.receive_v1': (data) => this.safeHandle('message.receive', () => this.handleMessageReceive(data)),
       'im.chat.member.bot.added_v1': (data) => this.safeHandle('bot.added', () => this.handleBotAdded(data)),
       'im.chat.member.bot.deleted_v1': (data) => this.safeHandle('bot.deleted', () => this.handleBotDeleted(data)),
       'im.chat.member.user.added_v1': (data) => this.safeHandle('user.added', () => this.handleUsersAdded(data)),
@@ -273,7 +257,6 @@ export class FeishuChannel {
   }
 
   async stop(): Promise<void> {
-    this.binding = undefined
     this.messageStore.stopCleanup()
     this.mediaCleaner.stopCleanup()
     await this.subscriber.close()
@@ -291,18 +274,8 @@ export class FeishuChannel {
   // 事件处理
   // ============================================================================
 
-  private async handleMessageReceive(payload: { app_id?: string; tenant_key?: string; sender?: { sender_id?: { open_id?: string }; sender_type?: string }; message?: { message_id?: string; chat_id?: string; chat_type?: string; message_type?: string; content?: string; create_time?: string; update_time?: string; mentions?: Array<{ key: string; id: { open_id?: string }; name: string }>; root_id?: string; parent_id?: string; thread_id?: string } }): Promise<void> {
+  private async handleMessageReceive(payload: { sender?: { sender_id?: { open_id?: string }; sender_type?: string }; message?: { message_id?: string; chat_id?: string; chat_type?: string; message_type?: string; content?: string; create_time?: string; mentions?: Array<{ key: string; id: { open_id?: string }; name: string }>; root_id?: string; parent_id?: string; thread_id?: string } }): Promise<void> {
     const message = payload.message
-    const receiver = this.receiver
-    if (receiver) {
-      receiver.signal.throwIfAborted()
-      if (!this.binding || payload.app_id !== this.binding.platform_account_id || !payload.tenant_key
-        || !message?.message_id || !/^[a-zA-Z0-9_-]+$/.test(message.message_id) || !message.chat_id
-        || (payload.sender?.sender_type !== 'app' && (!payload.sender?.sender_id?.open_id || payload.sender.sender_type !== 'user'))
-        || !/^\d+$/.test(message.create_time ?? '') || !isoFromMillis(message.create_time)) {
-        throw new Error('无法核实原飞书应用、租户、会话或消息。')
-      }
-    }
     if (!message?.message_id || !message.chat_id) return
     if (payload.sender?.sender_type === 'app') return // 忽略 app 自身/其他 bot
 
@@ -332,17 +305,12 @@ export class FeishuChannel {
 
     const mapped = mapMessageContent(message.message_type ?? 'text', message.content ?? '{}', mentions)
 
-    const keys = mapped.raw?.image_keys ?? [mapped.raw?.image_key || mapped.raw?.file_key].filter((key): key is string => !!key)
-    const ids = receiver ? keys.map(key => systemChannelAttachmentId(this.binding!, payload.tenant_key!, message.chat_id!, message.message_id!, key)) : undefined
-    if (receiver && (mapped.content.type === 'image' || mapped.content.type === 'file') && !ids?.length) {
-      throw new Error('缺少原飞书附件标识。请重发该附件。')
-    }
     // sender 昵称解析（contact API）和媒体下载彼此独立，并行节省 ~100ms
     const [senderName, rawContent] = await Promise.all([
       senderOpenId ? this.resolveDisplayName(senderOpenId) : Promise.resolve(''),
-      receiver && mapped.content.type === 'file' ? Promise.resolve(mapped.content) : this.applyMediaContent(mapped, message.message_id, ids),
+      this.applyMediaContent(mapped, message.message_id),
     ])
-    let content = await this.enrichContentWithDocTitles(rawContent)
+    const content = await this.enrichContentWithDocTitles(rawContent)
 
     const placeholderTitle = isGroup
       ? await this.resolveGroupTitle(message.chat_id)
@@ -357,17 +325,7 @@ export class FeishuChannel {
     if (!isGroup) this.privateChatIds.set(session.id, message.chat_id)
 
     // 文件惰性 handle 在 applyMediaContent（先于此处 session 解析）登记，此处补写 session_id 供慢档事件路由
-    if (receiver && content.type === 'file') {
-      receiver.signal.throwIfAborted()
-      if (!this.binding || !mapped.raw?.file_key || !ids?.length) throw new Error('无法核实原飞书文件。请重发该文件。')
-      const { filename, size } = content
-      const handle = await this.mediaHandleStore.put({
-        kind: 'file', session_id: session.id, ...(filename === undefined ? {} : { filename }), ...(size === undefined ? {} : { size }),
-        credential: { ...this.binding, platform_tenant_id: payload.tenant_key, platform_session_id: message.chat_id,
-          platform_message_id: message.message_id, file_key: mapped.raw.file_key, file_unique_id: ids[0] }
-      })
-      content = { type: 'file', ...(filename === undefined ? {} : { filename }), ...(size === undefined ? {} : { size }), handle, status: 'not_fetched' }
-    } else if (content.type === 'file' && content.handle) {
+    if (content.type === 'file' && content.handle) {
       await this.mediaHandleStore.setSessionId(content.handle, session.id)
     }
 
@@ -388,23 +346,6 @@ export class FeishuChannel {
       platform_timestamp: platformTimestamp,
     }
 
-    if (receiver) {
-      receiver.signal.throwIfAborted()
-      if (!this.binding) throw new Error('原飞书渠道已停止。')
-      const { root_message_id, thread_id, native_channel_id, ...features } = channelMessage.features
-      const original: SystemChannelOriginal = {
-        kind: message.update_time && message.update_time !== message.create_time ? 'edit' : 'original',
-        platform_session_id: message.chat_id, platform_tenant_id: payload.tenant_key,
-        ...(ids?.length ? { attachment_ids: ids } : {}),
-        message: { ...channelMessage, features: { ...features, ...(threadId ? { thread_id: threadId } : {}) } },
-        ...(this.botName ? { crab_display_name: this.botName } : {}),
-        ...(this.botOpenId ? { crab_self_handle: '@' + this.botOpenId } : {})
-      }
-      const receipt = await receiver.submit(original)
-      receiver.signal.throwIfAborted()
-      if (!this.binding) throw new Error('原飞书渠道已停止。')
-      if (receipt.state === 'conflict' || await this.messageStore.findByMessageId(session.id, message.message_id)) return
-    }
     await this.messageStore.append(session.id, {
       direction: 'inbound',
       platform_message_id: channelMessage.platform_message_id,
@@ -414,7 +355,6 @@ export class FeishuChannel {
       platform_timestamp: channelMessage.platform_timestamp,
     })
 
-    if (receiver) return
     const event: Event = {
       id: generateId(),
       type: 'channel.message_received',
@@ -440,7 +380,6 @@ export class FeishuChannel {
   private async applyMediaContent(
     mapped: ReturnType<typeof mapMessageContent>,
     messageId: string,
-    ids?: string[],
   ): Promise<MessageContent> {
     const { content, raw } = mapped
     if (content.type === 'image' && raw?.image_keys?.length) {
@@ -452,7 +391,6 @@ export class FeishuChannel {
           'image',
           undefined,
           `-${index + 1}`,
-          ids?.[index],
         ))
       }
       const media = downloads.flatMap((r) => r ? [{
@@ -462,7 +400,6 @@ export class FeishuChannel {
         size: r.size,
       }] : [])
       const failedCount = downloads.length - media.length
-      if (ids && failedCount) throw new Error('无法核实原飞书消息的全部图片。请重发缺失的图片。')
       const failureNote = failedCount === 0
         ? ''
         : failedCount === downloads.length
@@ -480,8 +417,7 @@ export class FeishuChannel {
       }
     }
     if (content.type === 'image' && raw?.image_key) {
-      const r = await this.downloadAndPersistMedia(messageId, raw.image_key, 'image', undefined, '', ids?.[0])
-      if (!r && ids) throw new Error('无法核实原飞书图片。请重发该图片。')
+      const r = await this.downloadAndPersistMedia(messageId, raw.image_key, 'image')
       if (!r) return { type: 'text', text: '[图片下载失败]' }
       return {
         ...content,
@@ -544,12 +480,9 @@ export class FeishuChannel {
     type: 'image' | 'file',
     filenameHint?: string,
     filenameSuffix = '',
-    boundId?: string,
   ): Promise<{ filePath: string; mimeType?: string; size: number } | null> {
-    const originalBinding = this.binding
     try {
       const buffer = await this.client.downloadResource(messageId, fileKey, type)
-      if (boundId && (!originalBinding || originalBinding !== this.binding || this.receiver?.signal.aborted)) throw new Error()
       let ext: string
       let mimeType: string | undefined
       if (type === 'image') {
@@ -560,12 +493,10 @@ export class FeishuChannel {
         const fromHint = filenameHint ? path.extname(filenameHint) : ''
         ext = fromHint && /^\.[A-Za-z0-9]{1,8}$/.test(fromHint) ? fromHint : '.bin'
       }
-      const dir = path.join(this.dataDir, 'media')
-      const filePath = boundId ? await persistBoundChannelFile(dir, boundId, ext, buffer) : path.join(dir, `${messageId}${filenameSuffix}${ext}`)
-      if (!boundId) await fsp.writeFile(filePath, buffer)
+      const filePath = path.join(this.dataDir, 'media', `${messageId}${filenameSuffix}${ext}`)
+      await fsp.writeFile(filePath, buffer)
       return { filePath, mimeType, size: buffer.length }
     } catch (err) {
-      if (boundId) throw new Error('飞书原附件未能写入或核验，原文件已保留。')
       console.warn(`[FeishuChannel] media download failed for ${messageId} (${type}):`, err)
       return null
     }
@@ -905,43 +836,8 @@ export class FeishuChannel {
     return { added: true }
   }
 
-  private originalFileId(record: MediaHandleRecord): string {
-    const source = record.credential
-    const binding = this.binding
-    if (!binding || this.receiver?.signal.aborted || !record.session_id || source.platform_account_id !== binding.platform_account_id
-      || source.platform_service_id !== binding.platform_service_id || source.platform_bot_id !== binding.platform_bot_id
-      || typeof source.platform_tenant_id !== 'string' || !source.platform_tenant_id
-      || typeof source.platform_session_id !== 'string' || !source.platform_session_id
-      || typeof source.platform_message_id !== 'string' || !source.platform_message_id
-      || typeof source.file_key !== 'string' || !source.file_key) throw new Error()
-    const id = systemChannelAttachmentId(binding, source.platform_tenant_id, source.platform_session_id, source.platform_message_id, source.file_key)
-    if (source.file_unique_id !== id) throw new Error()
-    return id
-  }
-
   private async handleFetchMedia(params: FetchMediaParams): Promise<FetchMediaResult> {
-    const record = this.mediaHandleStore.get(params.handle)
-    if (!this.receiver || !record || record.credential.file_token) return this.mediaFetch.fetch(params.handle)
-    const binding = this.binding
-    try {
-      const id = this.originalFileId(record)
-      if (record.downloaded_file_path) {
-        const file = record.downloaded_file_path
-        if (path.dirname(file) !== path.join(this.dataDir, 'media') || path.parse(file).name !== id) throw new Error()
-        const stat = await fsp.lstat(file).catch(err => {
-          if (err.code !== 'ENOENT') throw err
-          return undefined
-        })
-        if (stat && (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600
-          || stat.nlink !== 1 || await fsp.realpath(file) !== file)) throw new Error()
-      }
-      if (binding !== this.binding || this.receiver.signal.aborted) throw new Error()
-      const result = await this.mediaFetch.fetch(params.handle)
-      if (binding !== this.binding || this.receiver.signal.aborted) throw new Error()
-      return result
-    } catch {
-      return { status: 'failed', error: '无法核实当前飞书账号的原文件。请重发该文件。' }
-    }
+    return this.mediaFetch.fetch(params.handle)
   }
 
   private async handleSendMessage(params: SendMessageParams): Promise<SendMessageResult> {
@@ -1474,7 +1370,6 @@ export class FeishuChannel {
       this.setBoundedMap(this.participatedThreads, cacheKey, participated)
       return participated
     } catch (err) {
-      if (this.receiver) throw new Error('飞书原话题参与状态尚未核实。请重试。')
       console.warn(
         `[FeishuChannel] cold thread participation check failed for ${threadId}:`,
         err instanceof Error ? err.message : String(err),

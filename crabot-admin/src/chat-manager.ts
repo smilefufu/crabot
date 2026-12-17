@@ -3,7 +3,6 @@
  */
 
 import fs from 'node:fs/promises'
-import { constants, existsSync } from 'node:fs'
 import path from 'node:path'
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
@@ -11,19 +10,11 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, type RpcClient, type TaskId,
   EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable } from 'crabot-shared'
 import { createHash } from 'node:crypto'
-import { ChatClientMessageSchema, type ChatIntakeResult, type ChatIntakeState } from 'crabot-client'
-import { isSystemAdminChatIntakeResult, type SystemAdminChatIntakeParams } from 'crabot-shared/dist/system-admin-chat-intake.js'
-import { isDeepStrictEqual } from 'node:util'
+import { ChatClientMessageSchema } from 'crabot-client'
 import { AdminChatAssertions } from './admin-chat-assertions.js'
 import { ChatRequestIndex } from './chat-request-index.js'
 import { ChatDeliveryJournalStore, type ChatDeliveryJournalRecord } from './chat-delivery-journal.js'
 import { MediaStore } from './media-store.js'
-import type { SystemExecutionTurn, SystemExecutionTurnHandle } from './system-execution-turn.js'
-import { computeInboundFingerprintV1 } from './chat-inbound-fingerprint.js'
-import { durableAtomicWriteFile } from './durable-file.js'
-import { SystemChatIntake, chatIntakeError, chatIntakeHttpError, freezeSystemChatText, systemChatLogin,
-  type SystemChatEntry, type SystemChatLogin } from './system-chat-intake.js'
-import type { ChatIntakeAction } from 'crabot-client'
 import type {
   ChatMessage,
   ChatClientMessage,
@@ -49,6 +40,23 @@ const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
 function inferImageMimeType(filenameOrPath: string | undefined): string | undefined {
   if (!filenameOrPath) return undefined
   return IMAGE_MIME_BY_EXT[path.extname(filenameOrPath).toLowerCase()]
+}
+
+/** P6-A §11.1：WS 与 multipart 共用的入站指纹（exact text 不 normalize；附件按请求顺序）。 */
+function computeInboundFingerprintV1(input: {
+  text: string
+  files: Array<{ buffer: Buffer; filename: string; mime_type: string }>
+}): string {
+  return createHash('sha256').update(JSON.stringify({
+    v: 1,
+    text: input.text,
+    attachments: input.files.map((file) => ({
+      sha256: createHash('sha256').update(file.buffer).digest('hex'),
+      size: file.buffer.length,
+      filename: file.filename,
+      mime_type: file.mime_type ? file.mime_type.toLowerCase() : null,
+    })),
+  })).digest('hex')
 }
 
 /** 发给 Agent 的 ChannelMessage（Admin 构造的 exact wire shape，首次生成后固定）。 */
@@ -85,40 +93,6 @@ function assertValidRequestId(requestId: string): void {
   }
 }
 
-async function readOriginalSystemJournal(dataDir: string, file: string): Promise<string> {
-  const dir = path.dirname(file)
-  const root = await fs.realpath(dataDir)
-  const source = await fs.lstat(dir)
-  if (source.uid !== process.getuid?.() || !source.isDirectory() || (source.mode & 0o077) !== 0
-    || await fs.realpath(dir) !== path.join(root, 'chat-inbound-dispatch-journal')) throw new Error('Unverified chat origin')
-  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
-  try {
-    const st = await handle.stat()
-    if (!st.isFile() || st.uid !== source.uid || st.nlink !== 1 || (st.mode & 0o077) !== 0
-      || !Number.isSafeInteger(st.size) || st.size > 8 * 1024 * 1024) throw new Error('Unverified chat origin')
-    // Bound even a file that grows or is replaced while open.
-    const buffer = Buffer.alloc(st.size + 1)
-    let offset = 0
-    while (offset < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
-      if (!bytesRead) break
-      offset += bytesRead
-    }
-    const after = await handle.stat(), current = await fs.lstat(file)
-    if (offset !== st.size || after.size !== st.size || after.ctimeMs !== st.ctimeMs || current.dev !== st.dev
-      || current.ino !== st.ino) throw new Error('Unverified chat origin')
-    return buffer.toString('utf8', 0, offset)
-  } finally { await handle.close() }
-}
-
-interface TextTurn {
-  id: string
-  handle: SystemExecutionTurnHandle
-  ready: boolean
-  expiry: NodeJS.Timeout
-  closing?: Promise<void>
-}
-
 export class ChatManager {
   private messages: Map<string, ChatMessage> = new Map()
   private wsServer: WebSocketServer | null = null
@@ -130,14 +104,6 @@ export class ChatManager {
   private readonly requestIndex: ChatRequestIndex
   /** P6-A §3.4/§11.8：delivery 事务 journal（prepared/committing/committed/rolled_back）。 */
   private readonly deliveryJournal: ChatDeliveryJournalStore
-  private systemTextStore?: SystemChatIntake
-  private systemTextTurns?: SystemExecutionTurn
-  private systemTextPump?: Promise<void>
-  private systemTextWakeRequested = false
-  private systemTextSlot?: TextTurn
-  private systemHistoryReadable = true
-  private historyWrites = Promise.resolve()
-  private readonly legacyTextIntakes = new Map<string, { requestId: string; state: ChatIntakeState }>()
   private readonly inboundDispatches = new Set<string>()
   private readonly inboundAbort = new AbortController()
   private onChatSessionReady: (() => void) | null = null
@@ -150,12 +116,10 @@ export class ChatManager {
     private readonly verifyJwt: (token: string, secret: string, dataDir: string) => Promise<unknown>,
     private readonly mediaStore: MediaStore,
     private readonly verifyExecutionReady?: () => Promise<void>,
-    private readonly managedSystemText = false,
-    private readonly checkWaitingLogin?: (grant: SystemChatLogin) => Promise<boolean>,
   ) {
     this.messagesFilePath = path.join(dataDir, 'chat_messages.json')
     this.assertions = new AdminChatAssertions(dataDir, jwtSecret)
-    this.requestIndex = new ChatRequestIndex(dataDir, managedSystemText)
+    this.requestIndex = new ChatRequestIndex(dataDir)
     this.deliveryJournal = new ChatDeliveryJournalStore(dataDir)
   }
 
@@ -179,7 +143,6 @@ export class ChatManager {
       ]))
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.systemHistoryReadable = false
         console.error('[ChatManager] Failed to load messages:', error)
       }
     }
@@ -196,19 +159,11 @@ export class ChatManager {
 
   async saveData(): Promise<void> {
     try {
-      await this.saveHistory()
+      const data = Array.from(this.messages.values())
+      await this.atomicWriteFile(this.messagesFilePath, JSON.stringify(data, null, 2))
     } catch (error) {
       console.error('[ChatManager] Failed to save messages:', error)
     }
-  }
-
-  private saveHistory(): Promise<void> {
-    const content = JSON.stringify(Array.from(this.messages.values()), null, 2)
-    if (!this.managedSystemText) return this.atomicWriteFile(this.messagesFilePath, content)
-    if (!this.systemHistoryReadable) throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-    const write = this.historyWrites.then(() => durableAtomicWriteFile(this.messagesFilePath, content))
-    this.historyWrites = write.catch(() => {})
-    return write
   }
 
   // ==========================================================================
@@ -340,16 +295,6 @@ export class ChatManager {
       return
     }
 
-    if (this.managedSystemText) {
-      try {
-        const message = await this.admitSystemText(data.request_id, data.content, jwt)
-        this.pushToClient({ type: 'chat_push', message })
-      } catch (error) {
-        this.pushToClient({ type: 'chat_error', request_id: data.request_id, error: chatIntakeHttpError(error)?.error
-          ?? (isExecutionProtectionUnavailable(error) ? EXECUTION_PROTECTION_RETRY_MESSAGE : '无法受理这条文字，请核对原请求和当前登录。') })
-      }
-      return
-    }
     // P6-A §11.2-4：先 fingerprint CAS 判重，再入站事务（message+index+outbox journal）。
     const admission = await this.admitInbound({
       request_id: data.request_id,
@@ -390,10 +335,9 @@ export class ChatManager {
     return path.join(this.dataDir, 'chat-inbound-dispatch-journal', `${requestId}.json`)
   }
 
-  private async readInboundJournal(requestId: string, verifyFile = false): Promise<InboundDispatchJournalRecord | null> {
+  private async readInboundJournal(requestId: string): Promise<InboundDispatchJournalRecord | null> {
     try {
-      const file = this.inboundJournalPath(requestId)
-      const raw = verifyFile ? await readOriginalSystemJournal(this.dataDir, file) : await fs.readFile(file, 'utf-8')
+      const raw = await fs.readFile(this.inboundJournalPath(requestId), 'utf-8')
       return JSON.parse(raw) as InboundDispatchJournalRecord
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
@@ -556,358 +500,8 @@ export class ChatManager {
     }
   }
 
-  /** One dispatcher shares this instance's turn with schedules and channels. Original content stays in this store. */
-  startSystemTextDispatch(turns: SystemExecutionTurn): void {
-    if (!this.managedSystemText || this.inboundAbort.signal.aborted || this.systemTextTurns === turns) return
-    this.systemTextTurns = turns
-    this.wakeSystemText()
-  }
-
-  wakeSystemText(): void {
-    const turns = this.systemTextTurns
-    if (!turns || this.inboundAbort.signal.aborted) return
-    this.systemTextWakeRequested = true
-    if (this.systemTextPump) return
-    this.systemTextPump = Promise.resolve().then(async () => {
-      while (this.systemTextWakeRequested && this.systemTextTurns === turns) {
-        this.systemTextWakeRequested = false
-        const store = this.systemInbox()
-        if (!store) break
-        for (const id of store.waiting(Date.now())) {
-          if (this.systemTextTurns !== turns || !await this.dispatchWaitingText(store, id, turns)) break
-        }
-      }
-    }).catch(() => {
-      console.warn('[Admin] 未能核实本人待发的文字。请检查聊天原件、后台存储和执行保护，再核对原请求。')
-    }).finally(() => {
-      this.systemTextPump = undefined
-      if (this.systemTextWakeRequested && this.systemTextTurns) this.wakeSystemText()
-    })
-  }
-
-  async stopSystemTextDispatch(): Promise<void> {
-    this.systemTextTurns = undefined
-    this.systemTextWakeRequested = false
-    try { if (this.systemTextSlot) await this.finishTextTurn(this.systemTextSlot) }
-    finally { await this.systemTextPump }
-  }
-
-  private async readSystemAgentOutcome(entry: SystemChatEntry, port: number) {
-    const reply = await this.rpcClient.callSensitive(port, 'get_system_admin_chat_intake', {
-      manager_key: 'admin-web::admin-chat', request_id: entry.original.request_id,
-      payload_sha256: sha256CanonicalJson(entry.original.message),
-      ...(entry.phase !== 'waiting' && entry.appendTo ? {append_to:entry.appendTo} : {}),
-    }, 'admin-web', { timeoutMs: 2500 })
-    if (!isSystemAdminChatIntakeResult(reply)) throw new Error('无法核实原 Agent 的文字收件记录。')
-    return reply
-  }
-
-  private async confirmSystemAgentOutcome(store: SystemChatIntake, entry: SystemChatEntry, port?: number): Promise<void> {
-    if (entry.phase !== 'attempted' && entry.phase !== 'received') return
-    try {
-      const current = port ?? await this.resolveAgentPort()
-      if (!current || this.inboundAbort.signal.aborted) return
-      const result = await this.readSystemAgentOutcome(entry, current)
-      if (!this.inboundAbort.signal.aborted && result.state !== 'unconfirmed' && result.state !== 'conflict') {
-        store.confirm(entry, result.state)
-      }
-    } catch { /* An unavailable or incomplete original receipt can never authorize another send. */ }
-  }
-
-  private async dispatchWaitingText(store: SystemChatIntake, id: string, turns: SystemExecutionTurn): Promise<boolean> {
-    const live = () => this.systemTextTurns === turns && !this.inboundAbort.signal.aborted
-    const waiting = async () => {
-      const entry = store.current(id, Date.now())
-      if (entry?.phase !== 'waiting' || !live() || !this.systemHistoryReadable || !this.sameSystemIndex(entry)
-        || (!entry.hidden && !this.sameSystemHistory(entry))) return
-      if (!await this.checkWaitingLogin?.(entry.login)) {
-        if (live() && store.requireAuthorization(entry)) {
-          this.releaseWaitingText(id)
-          this.projectChatState(entry, 'authorization_required')
-        }
-        return
-      }
-      if (live()) return entry
-    }
-    const slot = this.systemTextSlot
-    let keepWaiting = false
-    try {
-      const entry = await this.requestIndex.withMutex(id, waiting)
-      if (!entry || !live()) return true
-      if (!this.verifyExecutionReady) return false
-      await this.verifyExecutionReady()
-      const initialPort = await this.resolveAgentPort()
-      if (!live() || !initialPort) return false
-      const hint = await this.readSystemAgentOutcome(entry, initialPort)
-      if (!live() || hint.state !== 'unconfirmed') return false
-      if (store.current(id, Date.now())?.phase !== 'waiting') return true
-      // 原回合明确未收之后，这条文字只能按新问题领机会。
-      const target = entry.appendTo ? undefined : hint.active_turn
-      const expires = Math.min(store.expiresAt(entry), entry.login.exp * 1000)
-      if (!target && !slot) {
-        this.requestTextTurn(id, turns, expires)
-        return false
-      }
-      if (!target && (slot?.id !== id || !slot.ready)) {
-        keepWaiting = true
-        return false
-      }
-      const allowed = () => live() && Date.now() < expires && (!!target || (slot?.id === id && slot.handle.isCurrent()))
-      const delivery = await this.requestIndex.withMutex(id, async () => {
-        await this.verifyExecutionReady!()
-        const port = await this.resolveAgentPort()
-        const original = await waiting()
-        if (!original || !port || port !== initialPort || !allowed()) return
-        if (!store.begin(original, Date.now(), target) || !allowed()) return
-        const assertion = this.assertions.issue({ requestId:id, payloadSha256:sha256CanonicalJson(original.original.message),
-          ...(target ? {appendTo:target} : {}) })
-        const sent = this.rpcClient.callSensitive(port, 'process_message', {
-          message:original.original.message, source_type:'admin_chat', callback_info:{source_module_id:'admin-web',request_id:id},
-          admin_chat_assertion:assertion, ...(target ? {append_to:target} : {}),
-        }, 'admin-web', { timeoutMs:3000 }).then(
-          reply => target && isDeepStrictEqual(reply, {decision_types:[],append_result:'not_received'}) ? 'declined' : 'lookup',
-          error => isExecutionProtectionUnavailable(error) ? 'blocked' : 'lookup',
-        )
-        return { port, sent }
-      })
-      if (!delivery) return store.get(id)?.phase !== 'waiting'
-      const outcome = await delivery.sent
-      if (!live()) return false
-      const state = await this.requestIndex.withMutex(id, async () => {
-        const attempted = store.get(id)
-        if (!attempted || !live()) return
-        if (outcome === 'declined' && target) {
-          if (store.declineAppend(attempted, target)) this.systemTextWakeRequested = true
-        } else if (outcome === 'blocked') store.confirm(attempted, 'execution_protection_blocked')
-        else await this.confirmSystemAgentOutcome(store, attempted, delivery.port)
-        if (!live()) return
-        const state = await this.systemTextState(store, store.get(id)!)
-        this.projectChatState(attempted, state)
-        return state
-      })
-      return state === 'received' || state === 'delivered' || state === 'execution_protection_blocked'
-    } finally {
-      if (slot?.id === id && !keepWaiting) await this.finishTextTurn(slot)
-    }
-  }
-
-  private requestTextTurn(id: string, turns: SystemExecutionTurn, expires: number): void {
-    const handle = turns.tryStart()
-    if (!handle) return
-    const slot: TextTurn = { id, handle, ready:false, expiry:setTimeout(() => {
-      void this.finishTextTurn(slot).then(() => this.wakeSystemText()).catch(() => {})
-    }, Math.max(0, expires - Date.now())).unref() }
-    this.systemTextSlot = slot
-    void handle.ready.then(async ready => {
-      if (this.systemTextSlot !== slot || slot.closing || this.systemTextTurns !== turns) return
-      if (ready && handle.isCurrent()) {
-        slot.ready = true
-        this.wakeSystemText()
-      } else await this.finishTextTurn(slot)
-    }).catch(() => { void this.finishTextTurn(slot).catch(() => {}) })
-  }
-
-  private finishTextTurn(slot: TextTurn): Promise<void> {
-    clearTimeout(slot.expiry)
-    return slot.closing ??= slot.handle.finish().finally(() => { if (this.systemTextSlot === slot) this.systemTextSlot = undefined })
-  }
-
-  private releaseWaitingText(id: string): void {
-    const slot = this.systemTextSlot
-    if (slot?.id === id) void this.finishTextTurn(slot).then(() => this.wakeSystemText()).catch(() => {})
-    else this.wakeSystemText()
-  }
-
-  private projectChatState(entry: SystemChatEntry, state: ChatIntakeState): void {
-    if (entry.hidden || !this.sameSystemHistory(entry)) return
-    const id = entry.original.request_id, key = entry.original.message.platform_message_id
-    if (this.legacyTextIntakes.get(key)?.state === state) return
-    this.legacyTextIntakes.set(key, {requestId:id, state})
-    this.pushToClient({type:'chat_intake_changed',request_id:id})
-  }
-
-  private systemInbox(create = false): SystemChatIntake | undefined {
-    if (!this.managedSystemText || this.inboundAbort.signal.aborted) return
-    if (this.systemTextStore) return this.systemTextStore
-    if (!create && !existsSync(path.join(this.dataDir, 'system-chat-intake'))) return
-    const instance = process.env.CRABOT_INSTANCE_ID
-    if (!instance) throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-    return this.systemTextStore = new SystemChatIntake(path.resolve(this.dataDir), instance, {
-      records: 4096, bytes: 8 * 1024 * 1024, lifetimeMs: 24 * 60 * 60 * 1000,
-    })
-  }
-
-  private async verifiedSystemLogin(jwt: string): Promise<SystemChatLogin> {
-    const value = await this.verifyJwt(jwt, this.jwtSecret, this.dataDir)
-    const grant = systemChatLogin(process.env.CRABOT_INSTANCE_ID, value, Date.now())
-    if (!grant || !await this.checkWaitingLogin?.(grant)) throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
-    return grant
-  }
-
-  private sameSystemHistory(entry: SystemChatEntry): boolean {
-    const { request_id, message } = entry.original
-    const visible = this.messages.get(message.platform_message_id)
-    return visible?.role === 'user' && visible.request_id === request_id && visible.timestamp === message.platform_timestamp
-      && isDeepStrictEqual(visible.content, message.content)
-  }
-  private sameSystemIndex(entry: SystemChatEntry): boolean {
-    const { request_id, message, fingerprint } = entry.original, index = this.requestIndex.get(request_id)
-    return index?.session_id === 'admin-chat' && index.user_message_id === message.platform_message_id && index.fingerprint === fingerprint
-  }
-
-  /** A missing history item after presentation began is uncertain. Only a never-presented original can create it. */
-  private async completeSystemText(store: SystemChatIntake, entry: SystemChatEntry): Promise<void> {
-    const { request_id, message, fingerprint } = entry.original
-    if (entry.hidden || !this.systemHistoryReadable || this.inboundAbort.signal.aborted) return
-    if (entry.phase === 'prepared') {
-      if (this.messages.has(message.platform_message_id) || this.requestIndex.get(request_id) || !store.present(entry)) return
-      const visible: ChatMessage = { message_id: message.platform_message_id, role: 'user', request_id,
-        timestamp: message.platform_timestamp, content: message.content }
-      this.messages.set(visible.message_id, visible)
-      try { await this.saveHistory() }
-      catch (error) {
-        if (this.messages.get(visible.message_id) === visible) this.messages.delete(visible.message_id)
-        throw error
-      }
-      entry = store.get(request_id)!
-    }
-    if (entry.phase !== 'presenting' || entry.hidden || !this.sameSystemHistory(entry) || this.inboundAbort.signal.aborted) return
-    if (!this.requestIndex.get(request_id)) await this.requestIndex.recordAdmission({
-      request_id, session_id:'admin-chat', fingerprint, user_message_id:message.platform_message_id,
-    })
-    if (!this.inboundAbort.signal.aborted && this.sameSystemHistory(entry) && this.sameSystemIndex(entry)) store.publish(entry)
-  }
-
-  private async admitSystemText(id: string, text: string, jwt: string): Promise<ChatMessage> {
-    assertValidRequestId(id)
-    try {
-      return await this.requestIndex.withMutex(id, async () => {
-        const login = await this.verifiedSystemLogin(jwt)
-        const store = this.systemInbox(true)
-        if (!store || !this.systemHistoryReadable) throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-        let entry = store.get(id)
-        const fingerprint = computeInboundFingerprintV1({text, files:[]})
-        if (entry && entry.original.fingerprint !== fingerprint) throw chatIntakeError('ADMIN_CHAT_REQUEST_CONFLICT')
-        if (!entry) {
-          const existing = await this.requestIndex.check({request_id:id, session_id:'admin-chat', fingerprint})
-          if (existing.kind === 'duplicate') {
-            const old = this.messages.get(existing.entry.user_message_id ?? '')
-            if (old?.role === 'user' && old.request_id === id && isDeepStrictEqual(old.content,{type:'text',text})) return old
-            throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-          }
-          if (await this.readInboundJournal(id, true)) throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-          await this.verifyNewInboundReady(jwt)
-          const now = Date.now()
-          entry = store.prepare(freezeSystemChatText(id, generateId(), text, new Date(now).toISOString()), login, now)
-        }
-        await this.completeSystemText(store, entry)
-        entry = store.get(id)!
-        if (!entry || entry.hidden || entry.phase === 'prepared' || entry.phase === 'presenting' || !this.sameSystemHistory(entry)
-          || !this.sameSystemIndex(entry) || this.inboundAbort.signal.aborted) throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-        const state = await this.systemTextState(store, entry)
-        const key = entry.original.message.platform_message_id
-        this.legacyTextIntakes.set(key, {requestId:id, state})
-        if (state === 'waiting') this.wakeSystemText()
-        return {...this.messages.get(key)!, intake:{request_id:id,state}}
-      })
-    } catch (error) {
-      if (error instanceof RpcError || chatIntakeHttpError(error) || (error as {code?:unknown})?.code === 'ADMIN_CHAT_REQUEST_CONFLICT') throw error
-      throw chatIntakeError('ADMIN_CHAT_INTAKE_UNAVAILABLE')
-    }
-  }
-
-  private async systemTextState(store: SystemChatIntake, entry: SystemChatEntry): Promise<ChatIntakeState> {
-    if (!this.sameSystemIndex(entry) || (!entry.hidden && !this.sameSystemHistory(entry))) return 'needs_review'
-    if (entry.phase === 'waiting' && (!await this.checkWaitingLogin?.(entry.login) || entry.login.exp * 1000 <= Date.now())) {
-      if (store.requireAuthorization(entry)) this.releaseWaitingText(entry.original.request_id)
-    }
-    const phase = store.current(entry.original.request_id,Date.now())?.phase
-    return !phase || phase === 'prepared' || phase === 'presenting' || phase === 'attempted' ? 'needs_review' : phase
-  }
-
-  /** An old outbox may identify the original input, but cannot grant a new dispatch. */
-  async getSystemTextIntake(requestId: string, action?: ChatIntakeAction, jwt?: string): Promise<ChatIntakeResult | undefined> {
-    assertValidRequestId(requestId)
-    if (!this.managedSystemText) return
-    return this.requestIndex.withMutex(requestId, async () => {
-      const inbox = this.systemInbox(), fresh = inbox?.get(requestId)
-      if (inbox && fresh) {
-        if (fresh.hidden || !this.sameSystemHistory(fresh)) return
-        await this.confirmSystemAgentOutcome(inbox, fresh)
-        let state = await this.systemTextState(inbox, fresh)
-        if (action && jwt && this.sameSystemIndex(fresh)) {
-          const grant = await this.verifiedSystemLogin(jwt)
-          const current = inbox.get(requestId)!
-          if (action === 'cancel_wait' && inbox.cancel(requestId, Date.now()) === 'cancelled') {
-            this.releaseWaitingText(requestId)
-          }
-          if (action === 'reauthorize' && state === 'authorization_required' && inbox.renew(current, grant, Date.now())) this.wakeSystemText()
-          state = await this.systemTextState(inbox, inbox.get(requestId)!)
-        }
-        if (this.inboundAbort.signal.aborted || !this.sameSystemHistory(fresh)) return
-        this.projectChatState(fresh, state)
-        return {request_id:requestId,state}
-      }
-      const index = this.requestIndex.get(requestId)
-      let record: InboundDispatchJournalRecord | null | undefined
-      try { record = await this.readInboundJournal(requestId, true) } catch { /* Unknown differs from an absent old outbox. */ }
-      const visible = this.messages.get(index?.user_message_id ?? record?.message?.platform_message_id ?? '')
-      if (this.inboundAbort.signal.aborted || visible?.role !== 'user' || visible.request_id !== requestId
-        || visible.content.type !== 'text' || typeof visible.content.text !== 'string'
-        || !isDeepStrictEqual(visible.content, { type: 'text', text: visible.content.text })) return
-      let state: ChatIntakeState = 'needs_review'
-      const fingerprint = computeInboundFingerprintV1({ text: visible.content.text, files: [] })
-      const original = {
-        platform_message_id: visible.message_id, session: { session_id: 'admin-chat', channel_id: 'admin-web', type: 'private' },
-        sender: { friend_id: 'master', platform_user_id: 'master', platform_display_name: 'Master' },
-        content: visible.content, features: { is_mention_crab: false }, platform_timestamp: visible.timestamp,
-      }
-      if (index?.request_id === requestId && index.session_id === 'admin-chat' && index.user_message_id === visible.message_id
-        && index.fingerprint === fingerprint && (record === null || (record?.kind === 'admin_chat_inbound_dispatch'
-          && record.request_id === requestId && record.fingerprint === fingerprint && isDeepStrictEqual(record.message, original)))) {
-        if (record?.status === 'execution_protection_blocked') state = record.status
-        else {
-          try {
-            const port = await this.resolveAgentPort()
-            if (port && !this.inboundAbort.signal.aborted) {
-              const reply = await this.rpcClient.callSensitive(port, 'get_system_admin_chat_intake', {
-                manager_key: 'admin-web::admin-chat', request_id: requestId, payload_sha256: sha256CanonicalJson(original),
-              }, 'admin-web', { timeoutMs: 2500 })
-              if (isSystemAdminChatIntakeResult(reply) && reply.state !== 'unconfirmed' && reply.state !== 'conflict') state = reply.state
-            }
-          } catch { /* Receipt lookup never authorizes an unknown handoff. */ }
-        }
-      }
-      const current = this.messages.get(visible.message_id)
-      if (this.inboundAbort.signal.aborted || current?.role !== 'user' || current.request_id !== requestId
-        || current.timestamp !== visible.timestamp || !isDeepStrictEqual(current.content, visible.content)) return
-      if (this.legacyTextIntakes.has(visible.message_id) || this.legacyTextIntakes.size < 4096) {
-        this.legacyTextIntakes.set(visible.message_id, { requestId, state })
-      }
-      return { request_id: requestId, state }
-    })
-  }
-
   /** startup：开放 chat ingress 前恢复 pending_dispatch 的入站 outbox。 */
   async reconcileInboundDispatches(): Promise<void> {
-    if (this.managedSystemText) {
-      try {
-        const inbox = this.systemInbox()
-        if (inbox) {
-          inbox.waiting(Date.now())
-          for (const id of inbox.ids()) {
-            await this.requestIndex.withMutex(id, async () => {
-              const entry = inbox.get(id)!
-              await this.completeSystemText(inbox, entry)
-              if (!entry.hidden && this.sameSystemHistory(entry)) {
-                this.legacyTextIntakes.set(entry.original.message.platform_message_id, {requestId:id,
-                  state:await this.systemTextState(inbox,inbox.get(id)!)})
-              }
-            })
-          }
-        }
-      } catch { console.warn('[ChatManager] 暂时无法核实本人的后台文字记录。请检查存储和当前登录。') }
-    }
     let entries: string[]
     try {
       entries = await fs.readdir(path.join(this.dataDir, 'chat-inbound-dispatch-journal'))
@@ -919,17 +513,7 @@ export class ChatManager {
       if (!entry.endsWith('.json')) continue
       try {
         const record = await this.readInboundJournal(entry.slice(0, -'.json'.length))
-        if (!record) continue
-        if (this.managedSystemText && record.message?.content?.type !== 'file' && record.message?.content?.type !== 'image') {
-          // A pre-intake outbox has no durable proof that it never crossed the old RPC boundary.
-          if (record.request_id === entry.slice(0, -5) && record.message?.content?.type === 'text'
-            && this.messages.get(record.message.platform_message_id)?.request_id === record.request_id
-            && this.legacyTextIntakes.size < 4096) {
-            this.legacyTextIntakes.set(record.message.platform_message_id, { requestId: record.request_id, state: 'needs_review' })
-          }
-          continue
-        }
-        if (record.status !== 'pending_dispatch') continue
+        if (!record || record.status !== 'pending_dispatch') continue
         // 崩在 journal 与 recordAdmission 之间：重放前先把 index 补上（journal 自持
         // fingerprint），否则 Agent 回答回来会被 pending 前置校验永久拒收。
         const existing = this.requestIndex.get(record.request_id)
@@ -963,7 +547,6 @@ export class ChatManager {
     if (!text.trim() && params.files.length === 0) {
       throw new Error('Empty message')
     }
-    if (this.managedSystemText && params.files.length === 0) return {message:await this.admitSystemText(params.request_id, text, jwt)}
 
     // P6-A §11.1-3：fingerprint 在任何 MediaStore promotion/chat 写入之前计算；
     // exact duplicate 返回既有状态（不二次 promote、不新 journal）。
@@ -1055,7 +638,7 @@ export class ChatManager {
 
   async consumeAdminChatAssertion(params: {
     assertion: string
-    expected: SystemAdminChatIntakeParams
+    expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string }
   }): Promise<{ consumed: true; expires_at: string }> {
     return this.assertions.consume(params.assertion, params.expected)
   }
@@ -1442,65 +1025,20 @@ export class ChatManager {
     }
 
     // 限制数量
-    const page = messages.slice(0, limit)
-    if (!this.managedSystemText) return page
-    return page.map(message => {
-      const { intake: _oldProjection, ...original } = message
-      const seen = message.role === 'user' ? this.legacyTextIntakes.get(message.message_id) : undefined
-      return seen && seen.requestId === message.request_id
-        ? { ...original, intake: { request_id: seen.requestId, state: seen.state } } : original
-    })
-  }
-
-  /** A reopened page checks its visible originals against the current local login epoch. */
-  async visibleSystemHistory(limit: number, before?: string): Promise<ChatMessage[]> {
-    const page = this.getMessages(limit, before)
-    if (!this.managedSystemText) return page
-    for (const message of page) {
-      if (message.role !== 'user' || !message.intake || message.request_id !== message.intake.request_id) continue
-      const requestId = message.intake.request_id
-      await this.requestIndex.withMutex(requestId, async () => {
-        const current = this.messages.get(message.message_id)
-        if (current?.role !== 'user' || current.request_id !== requestId) return
-        let state: ChatIntakeState
-        try {
-          const store = this.systemInbox(), entry = store?.get(requestId)
-          if (!store || !entry) return // Old journals use explicit per-request evidence lookup.
-          if (entry.hidden || !this.sameSystemHistory(entry)) return
-          const index = this.requestIndex.get(requestId)
-          const response = index?.assistant_message_id && this.messages.get(index.assistant_message_id)
-          if (this.sameSystemIndex(entry) && index?.status === 'settled' && response && response.role === 'assistant'
-            && response.delivery_id && response.request_ids?.includes(requestId)) {
-            await this.confirmSystemAgentOutcome(store, entry)
-          }
-          state = await this.systemTextState(store, entry)
-        } catch { state = 'needs_review' }
-        if (!this.inboundAbort.signal.aborted && this.messages.get(message.message_id) === current) {
-          this.legacyTextIntakes.set(message.message_id, {requestId, state})
-        }
-      })
-    }
-    return this.getMessages(limit, before)
+    return messages.slice(0, limit)
   }
 
   /** 删除单条消息并广播（返回是否命中） */
   async deleteMessage(messageId: string): Promise<boolean> {
     if (!this.messages.has(messageId)) return false
-    const original = this.messages.get(messageId)
-    if (original?.role === 'user' && original.request_id) this.systemTextStore?.forgetVisible(original.request_id)
     this.messages.delete(messageId)
-    this.legacyTextIntakes.delete(messageId)
     await this.saveData()
     this.pushToClient({ type: 'chat_message_deleted', message_id: messageId })
     return true
   }
 
   async clearMessages(): Promise<void> {
-    if (this.systemTextStore) for (const message of this.messages.values()) {
-      if (message.role === 'user' && message.request_id) this.systemTextStore.forgetVisible(message.request_id)
-    }
     this.messages.clear()
-    this.legacyTextIntakes.clear()
     await this.saveData()
   }
 
@@ -1509,7 +1047,6 @@ export class ChatManager {
   // ==========================================================================
 
   close(): void {
-    this.systemTextStore?.close()
     this.inboundAbort.abort()
     if (this.activeClient) {
       this.activeClient.close(1000, 'Server shutting down')
