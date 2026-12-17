@@ -2,11 +2,12 @@ import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import type { McpServerLiveStatus } from 'crabot-shared'
 import type { McpToolSchema } from './builtin-mcp-catalog.js'
 import { ManagedMcpCallError } from './managed-mcp-calls.js'
-import type { ManagedMcpTransport } from './managed-mcp-transport.js'
+import { ManagedMcpTransport } from './managed-mcp-transport.js'
+import type { PersonalMcpTransport } from './personal-mcp-transport.js'
 
 export interface ManagedMcpConnection {
   client: Client
-  transport: ManagedMcpTransport
+  transport: ManagedMcpTransport | PersonalMcpTransport
 }
 
 const maximumUsers = 10
@@ -36,12 +37,12 @@ export class ManagedMcpOnDemand {
   constructor(readonly name: string, readonly tools: readonly McpToolSchema[],
     private readonly open: (signal: AbortSignal, toolsChanged: () => void, requireIdle?: true) => Promise<ManagedMcpConnection>) {}
 
-  get transport(): ManagedMcpTransport | undefined { return this.connection?.transport }
+  get transport(): ManagedMcpConnection['transport'] | undefined { return this.connection?.transport }
   get client(): Client | undefined { return this.connection?.client }
   get catalogueValid(): boolean { return this.lastError?.code !== 'catalog_changed' }
 
   get status(): McpServerLiveStatus {
-    const error = this.transport?.pausedCalls ?? this.lastError?.message
+    const error = (this.transport instanceof ManagedMcpTransport ? this.transport.pausedCalls : undefined) ?? this.lastError?.message
     let status: McpServerLiveStatus['status'] = 'on_demand'
     if (this.connection) status = 'connected'
     if (this.stopping || this.retired) status = 'disconnected'

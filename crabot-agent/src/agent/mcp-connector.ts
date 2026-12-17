@@ -19,6 +19,7 @@ import { isManagedComputerUse } from './computer-use-owner.js'
 import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 import { ManagedMcpCallError, managedMcpParallelRead } from './managed-mcp-calls.js'
 import { ManagedMcpTransport } from './managed-mcp-transport.js'
+import { PersonalMcpTransport } from './personal-mcp-transport.js'
 import { mcpCatalogueDigest, type BuiltinMcpCatalogue, type McpToolSchema } from './builtin-mcp-catalog.js'
 import { ManagedMcpOnDemand } from './managed-mcp-on-demand.js'
 
@@ -55,7 +56,7 @@ const MAX_IMAGE_BASE64_LENGTH = Math.ceil(MAX_IMAGE_BYTES / 3) * 4
 const MCP_CALL_TIMEOUT_MS = 120_000
 const stdioUnavailable = () => new Error('MCP stdio执行通道尚未就绪，请检查本实例执行保护并重试连接。')
 
-interface McpStdioTransportContext { signal: AbortSignal; requireIdle?: true }
+interface McpStdioTransportContext { signal: AbortSignal; requireIdle?: true; builtin?: true }
 
 /** Trusted runtime wiring only; never loaded from MCPServerConfig or model input. */
 export type McpStdioTransportFactory = (config: MCPServerConfig, context: McpStdioTransportContext) => Promise<Transport>
@@ -356,15 +357,18 @@ export class McpConnector {
     assertMcpName(config.name, 'MCP server name')
     if (isManagedComputerUse(config)) this.standardDesktopServers.add(config.name)
     const signal = this.connectionEpoch.signal
-    const fixedTools = this.builtinCatalogue?.(config)
-    if (fixedTools) {
+    const lookup = this.builtinCatalogue?.(config)
+    if (lookup) {
       const digest = configDigest(config)
-      if (!digest) throw new ManagedMcpCallError('catalog_changed')
+      const fixedTools = await lookup
+      if (signal.aborted) throw new ManagedMcpCallError('cancelled')
+      if (!digest || configDigest(config) !== digest) throw new ManagedMcpCallError('catalog_changed')
       const catalogueDigest = mcpCatalogueDigest(fixedTools)
       const connection = new ManagedMcpOnDemand(config.name, fixedTools, async (signal, toolsChanged, requireIdle) => {
-        const client = await this.openClient(config, requireIdle ? { signal, requireIdle } : { signal }, toolsChanged)
+        if (configDigest(config) !== digest) throw new ManagedMcpCallError('catalog_changed')
+        const client = await this.openClient(config, { signal, requireIdle, builtin: true }, toolsChanged)
         const transport = client.transport
-        if (!(transport instanceof ManagedMcpTransport)) {
+        if (!(transport instanceof ManagedMcpTransport || transport instanceof PersonalMcpTransport)) {
           await client.close()
           throw new ManagedMcpCallError('not_ready')
         }
@@ -679,6 +683,12 @@ export class McpConnector {
                     assertCurrent()
                     result = await client.use(controller.signal, async connection => {
                       assertCurrent()
+                      if (connection.transport instanceof PersonalMcpTransport) {
+                        await authorize()
+                        assertCurrent()
+                        if (controller.signal.aborted) throw new ManagedMcpCallError('cancelled')
+                        return invoke(connection.client)
+                      }
                       return connection.transport.runToolCall(mcpTool.name, controller, assertCurrent, () => invoke(connection.client), authorize)
                     })
                   } else {
@@ -867,7 +877,8 @@ export class McpConnector {
       if (!(connection instanceof ManagedMcpOnDemand)) return [tool]
       if (!connection.catalogueValid) return []
       const name = tool.traceMetadata?.mcp_tool
-      const readOnly = typeof name === 'string' && connection.transport?.allowsParallelRead(name) === true
+      const readOnly = typeof name === 'string' && connection.transport instanceof ManagedMcpTransport
+        && connection.transport.allowsParallelRead(name)
       return [{ ...tool, isReadOnly: readOnly, [managedMcpParallelRead]: readOnly }]
     })
   }

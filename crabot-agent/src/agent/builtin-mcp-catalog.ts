@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs'
 import path from 'node:path'
 import { ListToolsResultSchema, type Tool } from '@modelcontextprotocol/sdk/types.js'
 import { sha256CanonicalJson } from 'crabot-shared'
@@ -6,14 +7,17 @@ import type { MCPServerConfig } from '../types.js'
 import { ManagedMcpCallError } from './managed-mcp-calls.js'
 
 const servers = ['lsp', 'scrapling'] as const
+const filename = 'builtin-mcp-catalog.json'
 type BuiltinServer = typeof servers[number]
+type Catalogue = Record<BuiltinServer, Tool[]>
+type Entry = { type: string; size: number; sha256: string }
 export type McpToolSchema = {
   name: string
   description?: string
   inputSchema?: unknown
   outputSchema?: unknown
 }
-export type BuiltinMcpCatalogue = (config: MCPServerConfig) => readonly McpToolSchema[] | undefined
+export type BuiltinMcpCatalogue = (config: MCPServerConfig) => readonly McpToolSchema[] | Promise<readonly McpToolSchema[]> | undefined
 
 export function mcpCatalogueDigest(tools: readonly McpToolSchema[]): string {
   return sha256CanonicalJson(tools.map(({ name, description = '', inputSchema, outputSchema }) => ({
@@ -21,12 +25,26 @@ export function mcpCatalogueDigest(tools: readonly McpToolSchema[]): string {
   })).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
-function readCatalogue(root: string): Record<BuiltinServer, Tool[]> {
-  const file = openSync(path.join(root, 'builtin-mcp-catalog.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+function readCatalogue(root: string, expected?: Entry): Catalogue {
+  const target = path.join(root, filename)
+  const file = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
-    const info = fstatSync(file)
-    if (!info.isFile() || info.size === 0 || info.size > 256 * 1024 || info.mode & 0o022) throw new Error('Invalid MCP catalogue file')
-    const catalogue = JSON.parse(readFileSync(file, 'utf8'))
+    const info = fstatSync(file, { bigint: true })
+    if (!info.isFile() || info.size === 0n || info.size > 256n * 1024n
+      || (process.platform === 'win32' ? !require('../../../scripts/lib/process-identity.cjs').isOwnedFile(target) : info.mode & 0o022n)) {
+      throw new Error('Invalid MCP catalogue file')
+    }
+    const size = Number(info.size), bytes = Buffer.alloc(size + 1)
+    if (readSync(file, bytes) !== size) throw new Error('Incomplete MCP catalogue')
+    const current = lstatSync(target, { bigint: true })
+    if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size) {
+      throw new Error('MCP catalogue changed')
+    }
+    if (expected && (current.nlink !== 1n || expected.type !== 'file' || expected.size !== size
+      || expected.sha256 !== createHash('sha256').update(bytes.subarray(0, size)).digest('hex'))) {
+      throw new Error('MCP catalogue does not match the selected installation')
+    }
+    const catalogue = JSON.parse(bytes.toString('utf8', 0, size))
     if (catalogue?.schema_version !== 1 || Object.keys(catalogue.servers ?? {}).sort().join(',') !== servers.join(',')) {
       throw new Error('Invalid fixed MCP catalogue')
     }
@@ -42,9 +60,22 @@ function readCatalogue(root: string): Record<BuiltinServer, Tool[]> {
   }
 }
 
-// The managed Agent uses the release catalogue to discover tools without starting a work domain.
+async function readPersonalCatalogue(root: string, dataDir: string): Promise<Catalogue> {
+  const { readInstalledCoreInventory } = require('../../../scripts/lib/core-release.mjs')
+  const { metadata, files } = await readInstalledCoreInventory(root)
+  const { selectedHostInstallation } = require('../../../scripts/lib/system-host-execution.cjs')
+  const selected = selectedHostInstallation(root, dataDir)
+  if (!selected || (selected.id && selected.id !== metadata.inventory_sha256) || !files[filename]) {
+    throw new Error('Missing MCP catalogue in the selected installation')
+  }
+  return readCatalogue(root, files[filename])
+}
+
+// Discovery uses the release catalogue and never starts a server.
 export function createBuiltinMcpCatalogue(root: string, dataDir: string): BuiltinMcpCatalogue {
-  let catalogue: Record<BuiltinServer, Tool[]> | undefined
+  let managed: Catalogue | undefined
+  let reading: Promise<Catalogue> | undefined
+  const unavailable = (): never => { throw new ManagedMcpCallError('catalog_unavailable') }
   return config => {
     if (config.transport !== 'stdio' || config.url !== undefined || config.headers !== undefined) return
     const { name } = config
@@ -52,21 +83,30 @@ export function createBuiltinMcpCatalogue(root: string, dataDir: string): Builti
       if (config.command !== 'node' || config.args?.length !== 1 || config.args[0] !== path.join(root, 'crabot-mcp-tools', 'dist', name, 'main.js')
         || Object.keys(config.env ?? {}).length !== 0) return
     } else if (name === 'scrapling') {
-      if (config.args?.length !== 3 || config.args[0] !== '-I' || config.args[1] !== '-B') return
+      if (config.args?.length !== 3 || config.args[0] !== '-I' || config.args[1] !== '-B'
+        || !config.args[2]?.startsWith(path.join(root, '.scrapling-runtime-')) || path.basename(config.args[2]) !== 'server.py') return
       const { resolveScraplingConfig } = require(path.join(root, 'scripts/lib/scrapling-runtime.cjs'))
       const standard = { is_builtin: true, name, transport: 'stdio', command: 'scrapling', args: ['mcp'] } as const
       const expected = resolveScraplingConfig(root, dataDir, standard, standard) as MCPServerConfig
       if (config.command !== expected.command || config.args[2] !== expected.args![2]
-        || sha256CanonicalJson(config.env ?? {}) !== sha256CanonicalJson(expected.env)
-        || expected.env?.CRABOT_SCRAPLING_SYSTEM !== '1') return
+        || sha256CanonicalJson(config.env ?? {}) !== sha256CanonicalJson(expected.env)) return
     } else {
       return
     }
     try {
-      catalogue ??= readCatalogue(root)
-      return catalogue[name]
+      const host = require('../../../scripts/lib/system-host-execution.cjs')
+      const system = host.requiresManagedWork(root)
+      if (name === 'scrapling' && config.env?.CRABOT_SCRAPLING_SYSTEM !== (system ? '1' : '0')) return unavailable()
+      if (system) {
+        managed ??= readCatalogue(root)
+        return managed[name]
+      }
+      if (!host.selectedHostInstallation(root, dataDir)) return unavailable()
+      // Share only concurrent reads. A later refresh must see replacement or removal.
+      reading ??= readPersonalCatalogue(root, dataDir).finally(() => { reading = undefined })
+      return reading.then(catalogue => catalogue[name], unavailable)
     } catch {
-      throw new ManagedMcpCallError('catalog_unavailable')
+      return unavailable()
     }
   }
 }
