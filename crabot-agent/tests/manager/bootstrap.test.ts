@@ -238,6 +238,13 @@ describe('manager bootstrap（P5 Task 1）', () => {
       expect(owner).toBeDefined()
       expect(deps.getPersonalWorkerPresences!()).toBe(owner)
       expect(deps.getPersonalExternalWorker?.()).toBeUndefined()
+      const originalTerminal = vi.spyOn(owner, 'verifiedTerminal').mockResolvedValue(null)
+      for (const impl of ['codex', 'claude-code'] as const) {
+        const { tmux } = stack.adapters.get(impl)! as unknown as { tmux: import('../../src/workers/tmux/driver.js').TmuxDriver }
+        expect(await tmux.isAlive('crabot-w-original-1')).toBe(false)
+        expect(originalTerminal).toHaveBeenCalledWith('crabot-w-original-1')
+        originalTerminal.mockClear()
+      }
       const key = 'wechat::sess-boot' as ManagerKey
       const worker = makeLedgerWorker({ workerId: 'w-original', impl: 'codex', spawnedBySession: key })
       await stack.ledger.upsertWorker(key, worker.worker_id, () => ({ ...worker, incarnations: [] }))

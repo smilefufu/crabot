@@ -513,7 +513,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     } }))
   } : undefined
   // Selection is lazy: constructing the stack must not probe an installation or an external tool.
-  const tmux = new TmuxDriver()
+  const tmux = new TmuxDriver({ original: async name => getPersonalWorkerPresences()?.verifiedTerminal(name) })
   let personalOwner: PersonalWorkerPresences | undefined
   function getPersonalWorkerPresences(): PersonalWorkerPresences | undefined {
     const selected = !requiresManagedSystemExecution() && installedPersonalExecutionPlatform()
