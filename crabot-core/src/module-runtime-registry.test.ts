@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import {
+  areOnlyConsoleHostChildren,
   ModuleRuntimeRegistry,
   probeProcessStartIdentity,
   probeRuntimeIdentity,
@@ -849,5 +850,30 @@ describe('ModuleRuntimeRegistry', () => {
       expect(confirm).toHaveBeenCalledOnce()
       expect(await registry.listRecords()).toEqual([])
     }
+  })
+})
+
+describe('Job proof child scope', () => {
+  const inspector = (values: Record<number, string | Error | null>) => (pid: number) => {
+    const value = values[pid]
+    if (value instanceof Error) throw value
+    return typeof value === 'string' ? { executable: value } : null
+  }
+
+  it('accepts no children and console hosts only', () => {
+    expect(areOnlyConsoleHostChildren([], inspector({}))).toBe(true)
+    expect(areOnlyConsoleHostChildren([70001, 70002], inspector({
+      70001: String.raw`C:\Windows\System32\conhost.exe`,
+      70002: String.raw`C:\WINDOWS\system32\CONHOST.EXE`,
+    }))).toBe(true)
+  })
+
+  it('rejects real early children, unreadable identities and malformed lists', () => {
+    expect(areOnlyConsoleHostChildren([70003], inspector({
+      70003: String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+    }))).toBe(false)
+    expect(areOnlyConsoleHostChildren([70004], inspector({ 70004: new Error('gone') }))).toBe(false)
+    expect(areOnlyConsoleHostChildren([70005], inspector({ 70005: null }))).toBe(false)
+    expect(areOnlyConsoleHostChildren(undefined, inspector({}))).toBe(false)
   })
 })

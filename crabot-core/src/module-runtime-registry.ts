@@ -111,6 +111,23 @@ export async function probeProcessStartIdentity(pid: number): Promise<string | n
   return probeModuleStartIdentity(pid)
 }
 
+// The OS console host is not a module-spawned child; only everything else keeps
+// the spawn-to-assign window unproven. Unreadable identities fail closed.
+export function areOnlyConsoleHostChildren(
+  children: unknown,
+  inspect: (pid: number) => { executable?: unknown } | null | undefined,
+): boolean {
+  return Array.isArray(children) && children.every(pid => {
+    if (!Number.isInteger(pid)) return false
+    try {
+      const executable = inspect(pid as number)?.executable
+      return typeof executable === 'string' && path.win32.basename(executable).toLowerCase() === 'conhost.exe'
+    } catch {
+      return false
+    }
+  })
+}
+
 function windowsTimestamp(value: string): number {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z$/.test(value)) return NaN
   const time = Date.parse(value)

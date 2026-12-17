@@ -87,6 +87,14 @@ describe('actual MM managed IPC integration', () => {
     } finally { rpc.close(); connection.close() }
   })
 
+  it.skipIf(process.platform !== 'win32')('records the Job ownership proof despite the console host child', async () => {
+    const mm = await start()
+    const record = (await mm.runtimeRegistry.listRecords()).find((item: any) => item.module_id === 'fixture-a')
+    expect(record?.windows_job_bound).toBe(true)
+    expect(record?.owner_pid).toBe(process.pid)
+    expect(typeof record?.owner_process_start_identity).toBe('string')
+  })
+
   it('starts, registers, routes between children and checks real health with no internal HTTP', async () => {
     const mm = await start()
     const a = mm.modules.get('fixture-a')
