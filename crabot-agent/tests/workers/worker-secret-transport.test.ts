@@ -5,6 +5,7 @@ import path from 'node:path'
 import { admitWorkerConnection } from '../../src/workers/connections/admission.js'
 import { ActivationRegistry } from '../../src/workers/activation-registry.js'
 import type { WorkerAdapter, WorkerImplementationRuntimeConfig } from '../../src/workers/types.js'
+import { expectPrivateRuntimeFile } from './private-runtime-file.js'
 
 let dir: string
 beforeEach(async () => { dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-admission-'))) })
@@ -92,7 +93,7 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
     }
   })
 
-  it.each(['policy', 'changed', 'missing', 'replaced'] as const)('refuses a %s connection binding before publishing the CLI home', async scenario => {
+  it.each(['policy', 'changed', 'missing', 'replaced', 'permissions'] as const)('refuses a %s connection binding before publishing the CLI home', async scenario => {
     const registry = new ActivationRegistry(dir)
     registry.setAdapters(new Map([['codex', fakeAdapter('0.146.0')]]))
     await registry.applyRuntimeConfig(desiredWithAdminProvider(scenario === 'missing' ? '' : 'rev-A'))
@@ -101,8 +102,12 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
     await fs.mkdir(outside, { mode: 0o700 })
     if (scenario === 'replaced') {
       await fs.mkdir(runtimeRoot, { mode: 0o700 })
-      await fs.symlink(outside, home, 'dir')
+      await fs.symlink(outside, home, process.platform === 'win32' ? 'junction' : 'dir')
+    } else if (scenario === 'permissions') {
+      await fs.mkdir(runtimeRoot, { mode: 0o700 })
+      await fs.mkdir(home, { mode: 0o500 })
     }
+    const original = scenario === 'permissions' ? await fs.stat(home, { bigint: true }) : undefined
     await expect(admitWorkerConnection(registry, 'codex', {
       runtimeRoot, operationLabel: 'original',
       resolveAdminProviderConnection: async () => {
@@ -115,6 +120,10 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
     })).rejects.toThrow(/revision changed|cannot verify/)
     expect(await fs.readdir(outside)).toEqual([])
     await expect(fs.stat(path.join(home, 'config.toml'))).rejects.toMatchObject({ code: 'ENOENT' })
+    if (original) {
+      expect(await fs.stat(home, { bigint: true })).toMatchObject({ ino: original.ino, mode: original.mode })
+      if (process.platform === 'win32') expect(require('../../../scripts/lib/process-identity.cjs').isPrivateDirectory(home)).toBe(false)
+    }
   })
 
   it('binds two reversed replies independently and rechecks the original version at launch', async () => {
@@ -141,6 +150,9 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
       expect(await fs.readFile(path.join(value.env.CODEX_HOME, 'config.toml'), 'utf8')).not.toContain('test-')
       value.assertCurrent!()
     }
+    await expectPrivateRuntimeFile(path.join(b.env.CODEX_HOME, 'config.toml'), b.env.CODEX_HOME)
+    expect((await resolve('b')).env.CODEX_HOME).toBe(b.env.CODEX_HOME)
+    b.assertCurrent!()
     await fs.rename(a.env.CODEX_HOME, a.env.CODEX_HOME + '-moved')
     await fs.mkdir(a.env.CODEX_HOME, { mode: 0o700 })
     expect(() => a.assertCurrent!()).toThrow(/cannot verify/)

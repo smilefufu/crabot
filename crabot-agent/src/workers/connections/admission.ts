@@ -73,7 +73,15 @@ export async function admitWorkerConnection(
         if (!path.isAbsolute(home) || path.dirname(home) !== deps.runtimeRoot || path.basename(home) !== deps.operationLabel) {
           throw new Error('cannot verify worker runtime path')
         }
-        await fs.mkdir(home, { recursive: true, mode: 0o700 })
+        if (process.platform === 'win32') {
+          await fs.mkdir(deps.runtimeRoot, { recursive: true })
+          if (realpathSync(deps.runtimeRoot) !== deps.runtimeRoot) throw new Error('cannot verify worker runtime path')
+          if (!lstatSync(home, { throwIfNoEntry: false })) {
+            require('../../../../scripts/lib/process-identity.cjs').createPrivateDirectory(home)
+          }
+        } else {
+          await fs.mkdir(home, { recursive: true, mode: 0o700 })
+        }
         const original = lstatSync(home, { bigint: true })
         const assertHome = () => {
           assertCurrent()
