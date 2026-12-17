@@ -314,6 +314,112 @@ describe('request spawn binds before any carrier side effect', () => {
     } finally { await dispose() }
   }, 30000)
 
+  describe('withdraws exactly the original personal capacity wait', () => {
+    let active: ReturnType<typeof nativeWorkers>
+    let held: Awaited<ReturnType<typeof waitForCapacity>>
+
+    async function waitForCapacity() {
+      const paramsForTool = { ...params, impl: 'codex' as const }
+      for (const title of ['first', 'second', 'third']) {
+        await harness.spawnRequestWorker({ ...paramsForTool, title }, caller)
+      }
+      const retry = () => harness.spawnRequestWorker(paramsForTool, caller)
+      await expect(retry()).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+      const original = await ledger.listAllWorkers()
+      const waiting = original.find(entry => entry.worker.capacity_wait)!.worker
+      const worker_id = waiting.worker_id
+      const stop = buildWorkerTools({
+        harness, requestGuard: guard, requestControl: { scope: 'request', authority: async () => caller },
+        context: () => ({ managerKey: key, reportTo: waiting.report_to, principalPermissions: friend?.resolved }),
+      }).find(tool => tool.name === 'request_worker_stop')!
+      const withdraw = () => stop.call({ worker_id }, {} as never)
+      const releaseOne = async () => {
+        const first = active.children[0]
+        const exited = once(first, 'exit')
+        first.kill()
+        await exited
+      }
+      const read = async () => (await new LedgerStore(path.join(root, 'ledgers')).findWorker(worker_id))!.worker
+      const assertClosed = async () => {
+        const persisted = await read()
+        expect(persisted.task).toMatchObject({ status: 'closed', closed: { by: 'manager_stop' } })
+        expect(persisted.incarnations).toEqual([])
+        expect(persisted.capacity_wait).toBeUndefined()
+        expect(await new InputDeliveryStore(path.join(root, 'workers')).list(worker_id)).toEqual([])
+        const peers = original.filter(entry => entry.worker.worker_id !== worker_id)
+        expect((await ledger.listAllWorkers()).filter(entry => entry.worker.worker_id !== worker_id)).toEqual(peers)
+        harness = new WorkerHarness({ ...active.deps, ledger: new LedgerStore(path.join(root, 'ledgers')) })
+        await expect(retry()).rejects.toThrow('REQUEST_SPAWN_RECOVERY_REQUIRED')
+        expect(active.native).toHaveBeenCalledTimes(3)
+      }
+      return { worker_id, original, retry, withdraw, read, releaseOne, assertClosed, runtimeStop: vi.spyOn(harness, 'requestWorkerStop') }
+    }
+
+    beforeEach(async () => {
+      active = nativeWorkers()
+      held = await waitForCapacity()
+    })
+    afterEach(async () => {
+      await active.dispose()
+      expect(held.runtimeStop).not.toHaveBeenCalled()
+    })
+
+    it('consumes one proof once and cannot restart a withdrawn request', async () => {
+      const pair = await Promise.all([held.withdraw(), held.withdraw()])
+      expect(pair.filter(result => !result.isError)).toHaveLength(1)
+      expect(JSON.parse(pair.find(result => !result.isError)!.output)).toEqual({ withdrawn: true, worker_id: held.worker_id })
+      await held.assertClosed()
+    })
+
+    it('does not stop the process if a concurrent retry won', async () => {
+      await held.releaseOne()
+      const check = guard.authorizeLoadedControl.bind(guard)
+      vi.spyOn(guard, 'authorizeLoadedControl').mockImplementationOnce(async (...args) => {
+        await check(...args)
+        await held.retry()
+      })
+      expect((await held.withdraw()).isError).toBe(true)
+      expect((await held.read()).task.status).toBe('running')
+      expect(active.native).toHaveBeenCalledTimes(4)
+    })
+
+    it('does not dispatch a concurrent retry if withdrawal won', async () => {
+      await held.releaseOne()
+      connection.mockImplementationOnce(async () => {
+        expect(JSON.parse((await held.withdraw()).output)).toEqual({ withdrawn: true, worker_id: held.worker_id })
+        return { env: {}, dispose: async () => {} }
+      })
+      await expect(held.retry()).rejects.toThrow('REQUEST_SPAWN_RECOVERY_REQUIRED')
+      await held.assertClosed()
+    })
+
+    it.each(['revoked', 'revoked during verification', 'owner gone', 'write failed'] as const)('keeps the proof on %s', async scenario => {
+      if (scenario === 'revoked') friend = null
+      if (scenario === 'revoked during verification') {
+        const verify = active.owner.verifyNoPresence.bind(active.owner)
+        vi.spyOn(active.owner, 'verifyNoPresence').mockImplementationOnce(async id => {
+          await verify(id)
+          friend = null
+        })
+      }
+      if (scenario === 'owner gone') active.deps.getPersonalWorkerPresences = () => undefined
+      if (scenario === 'write failed') vi.spyOn(ledger, 'upsertWorker').mockRejectedValueOnce(new Error('disk unavailable'))
+      expect((await held.withdraw()).isError).toBe(true)
+      expect(await ledger.listAllWorkers()).toEqual(held.original)
+      expect(active.native).toHaveBeenCalledTimes(3)
+    })
+
+    it('does not acknowledge an uncertain write or replay after reopening', async () => {
+      const upsert = ledger.upsertWorker.bind(ledger)
+      vi.spyOn(ledger, 'upsertWorker').mockImplementationOnce(async (...args) => {
+        await upsert(...args)
+        throw new Error('missing confirmation')
+      })
+      expect((await held.withdraw()).isError).toBe(true)
+      await held.assertClosed()
+    })
+  })
+
   it('uses one original native delivery across a full personal instance, contention, and a freed slot', async () => {
     const { children, native, dispose } = nativeWorkers()
     const receipts = new InputDeliveryStore(path.join(root, 'workers'))
@@ -330,6 +436,9 @@ describe('request spawn binds before any carrier side effect', () => {
       const exited = once(children[0], 'exit')
       children[0].kill()
       await exited
+      // Observing a full ledger must never reclaim even a now-exited slot.
+      expect(await harness.personalExternalWorkersFull()).toBe(true)
+      expect((await ledger.listAllWorkers()).flatMap(entry => entry.worker.external_presences ?? [])).toHaveLength(3)
       const attempts = await Promise.all([harness.spawnRequestWorker(p, caller), harness.spawnRequestWorker(p, caller)])
       expect(attempts.map(result => result.status).sort()).toEqual(['existing', 'spawned'])
       expect(native).toHaveBeenCalledTimes(4)

@@ -50,6 +50,39 @@ describe('execution capability evidence', () => {
     expect(deps.describeExecutionTools).not.toHaveBeenCalled()
   })
 
+  it('reports occupied personal slots only for eligible new work without changing a plan or worker history', async () => {
+    const { current, deps } = setup()
+    const plan = executionObservation({ role: 'worker', impl: 'codex', source: 'execution_plan', constraints: ['prior'] })
+    const occupied = vi.fn(async () => true)
+    const tool = createExecutionCapabilitiesTool({
+      ...deps, harness: { personalExternalWorkersFull: occupied },
+      workerContext: () => ({ managerKey: 'm::s', principalPermissions: { ...current, storage: { scope: 'all', access: 'readwrite' } } }),
+      workerImplSnapshot: () => ({ statuses: [{ impl: 'codex', ready: true }, { impl: 'claude-code', ready: false }] }),
+      describeExecutionTools: () => plan,
+    } as never)
+    const entries = (await query(tool, {})).execution.implementations
+    expect(entries.map((item: { observation: typeof plan }) => item.observation.constraints)).toEqual([
+      ['prior'], ['prior'], ['prior', expect.stringMatching(/三个.*已满/)],
+    ])
+    expect(entries[2]).toMatchObject({ ready: true, admission: { status: 'allowed' } })
+    expect(occupied).toHaveBeenCalledOnce()
+    expect(plan.constraints).toEqual(['prior'])
+    await query(tool, { worker_id: 'old-worker' })
+    await query(tool, { impl: 'builtin' })
+    await query(tool, { impl: 'claude-code' })
+    current.tool_access.shell = false
+    await query(tool, { impl: 'codex' })
+    expect(occupied).toHaveBeenCalledOnce()
+    current.tool_access.shell = true
+    occupied.mockResolvedValueOnce(false)
+    const available = await query(tool, { impl: 'codex' })
+    expect(available.execution.implementations[0].observation.constraints).toEqual(['prior'])
+    occupied.mockRejectedValueOnce(new Error('other-session-private-identifier'))
+    const uncertain = await query(tool, { impl: 'codex' })
+    expect(uncertain.execution.implementations[0].observation.constraints).toEqual(['prior'])
+    expect(JSON.stringify(uncertain)).not.toContain('other-session-private-identifier')
+  })
+
   it('separates dispatch permission from ready/worker capability', async () => {
     const { current, tool } = setup(); current.tool_access.task = false
     const result = await query(tool, { impl: 'builtin' })

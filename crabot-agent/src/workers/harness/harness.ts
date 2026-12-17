@@ -1444,6 +1444,10 @@ export class WorkerHarness {
     return this.deps.personalTasks?.run(workerId, action, accepted) ?? action()
   }
 
+  async personalExternalWorkersFull(): Promise<boolean> {
+    return await this.deps.getPersonalWorkerPresences?.()?.isFull() ?? false
+  }
+
   async spawnWorker(p: SpawnWorkerParams): Promise<LedgerWorker> {
     if (p.origin.request) throw new Error('REQUEST_SPAWN_REQUIRES_BOUND_ADMISSION')
     const workerId = `w-${randomUUID()}`
@@ -7273,6 +7277,37 @@ export class WorkerHarness {
 
   async requestWorkerInterrupt(workerId: string): Promise<WorkerControlOperation> {
     return this.requestWorkerControlOperation(workerId, 'interrupt')
+  }
+
+  // Pin the exact refusal seen by the caller. A concurrent retry must never turn a
+  // withdrawal of unstarted work into a stop of a newly running incarnation.
+  async withdrawWaitingWorker(expected: LedgerWorker, caller: ConversationRequestAuthority): Promise<void> {
+    const workerId = expected.worker_id
+    const uncertain = () => new RuntimeRpcError('OUTCOME_UNKNOWN', '无法核实原任务仍未派发，请查看原任务状态。')
+    return this.trackExecutionAdmission(() => this.withLock(workerId, async () => {
+      const owner = this.deps.getPersonalWorkerPresences?.()
+      const guard = this.deps.requestGuard?.()
+      const proof = expected.capacity_wait
+      if (!owner || !guard || !proof?.initial || expected.task.status !== 'queued' || expected.incarnations.length
+        || expected.external_presences || (await this.inputDeliveryStore.list(workerId)).length
+        || (await this.controlOperationStore.list(workerId)).length) throw uncertain()
+      await owner.verifyNoPresence(workerId)
+      const found = await this.deps.ledger.findWorker(workerId)
+      if (!found || !isDeepStrictEqual(found.worker, expected)) throw uncertain()
+      const bound = await guard.loadForWorker(found)
+      if (!bound || bound.request.status !== 'open') throw uncertain()
+      await guard.authorizeLoadedControl(found, bound, caller, async () => allowed)
+      const now = this.deps.now()
+      const stored = await this.deps.ledger.upsertWorker(found.managerKey, workerId, previous => {
+        this.deps.assertExecutionAdmission?.()
+        if (!previous || !isDeepStrictEqual(previous, expected) || this.deps.getPersonalWorkerPresences?.() !== owner) throw uncertain()
+        const { capacity_wait: _consumed, ...worker } = previous
+        const task = applyStatusTransition(worker.task, 'closed', { now, closed: { by: 'manager_stop' } })
+        return { ...worker, task, updated_at: now }
+      })
+      if (!stored) throw uncertain()
+      this.capacitySamples.delete(proof.incarnation_id)
+    }))
   }
 
   async requestWorkerStop(workerId: string): Promise<WorkerControlOperation> {

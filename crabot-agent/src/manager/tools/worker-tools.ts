@@ -830,7 +830,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
   const requestWorkerStop = defineTool({
     name: 'request_worker_stop',
-    description: '请求停止执行器主线、已登记 fork 与 Harness 可核验的执行器自有执行。返回持久化 control operation；受理不等于已停止，只有核验成功后任务才会转为 closed，无法证明完整停止时停止结果为 unknown。',
+    description: '撤回指定且确未派发的等待任务，返回 withdrawn 与 worker_id。已启动时停止主线、已登记 fork 和可核实的自有执行，返回 operation；受理不等于已停止，核实后才关闭，存疑为 unknown。',
     inputSchema: {
       type: 'object',
       properties: { worker_id: { type: 'string', description: '目标执行器 id' } },
@@ -841,7 +841,13 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       const workerId = (input as { worker_id?: string }).worker_id
       if (!workerId || typeof workerId !== 'string') return invalid('request_worker_stop: worker_id 必填且为字符串')
       try {
-        await authorizeWorker(workerId, callContext)
+        const worker = await authorizeWorker(workerId, callContext)
+        if (worker.capacity_wait) {
+          const caller = workerRequestCaller(callContext)
+          if (!caller) return invalid(ACCESS_DENIED)
+          await harness.withdrawWaitingWorker(worker, caller)
+          return ok({ withdrawn: true, worker_id: workerId })
+        }
         return ok({ operation: await harness.requestWorkerStop(workerId) })
       } catch (error) {
         return mapError(`request_worker_stop(${workerId})`, error)

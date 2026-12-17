@@ -163,6 +163,23 @@ export class PersonalWorkerPresences {
     return this.entries.size + this.unverified >= 3
   }
 
+  // A capacity hint must not collect exits, start work or make a reservation.
+  async isFull(): Promise<boolean> {
+    return this.mutex.run(async () => {
+      await this.load()
+      await this.verify()
+      return this.full
+    })
+  }
+
+  async verifyNoPresence(workerId: string): Promise<void> {
+    await this.mutex.run(async () => {
+      await this.load()
+      await this.verify()
+      for (const entry of this.entries.values()) if (entry.worker === workerId) throw unknown()
+    })
+  }
+
   private async recheckExits(): Promise<void> {
     for (const original of this.entries.values()) await this.reclaim(original)
   }
