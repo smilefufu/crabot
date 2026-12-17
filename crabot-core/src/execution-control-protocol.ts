@@ -29,7 +29,9 @@ export const profileUsesPrivateWorkerRuntime = (profile: unknown): boolean =>
   profile === 'worker-terminal-v1' || profile === 'worker-codex-v1'
 
 export const profileUsesTaskWorkspace = (profile: unknown): boolean =>
-  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profileUsesPrivateWorkerRuntime(profile)
+  profile === 'builtin-shell-v1' || profile === 'builtin-file-v1' || profile === 'workspace-git-v1' || profileUsesPrivateWorkerRuntime(profile)
+
+export const workspaceGitExecutionPrefix = 'workspace-git-'
 
 export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalid()
@@ -47,6 +49,10 @@ export function parseExecutionDomainCreation(value: unknown): DomainCreation {
   if (Object.keys(request).sort().join(',') !== expected.join(',') || !controlId(request.execution_id) || !controlId(request.profile_id)
     || (request.workspace_id !== 'default' && !controlUuid(request.workspace_id))) return invalid()
   if (task && (request.workspace_id !== 'default' || !isExecutionTaskWorkspaceBinding(request.task_workspace))) return invalid()
+  if (request.profile_id === 'workspace-git-v1') {
+    const attempt = request.execution_id.slice(workspaceGitExecutionPrefix.length)
+    if (!request.execution_id.startsWith(workspaceGitExecutionPrefix) || !controlUuid(attempt) || attempt !== attempt.toLowerCase()) return invalid()
+  } else if (request.execution_id.startsWith(workspaceGitExecutionPrefix)) return invalid()
   if (worker && !isExecutionWorkerRuntimeBinding(request.worker_runtime)) return invalid()
   if (codex) {
     if (!isExecutionTaskWorkspaceBinding(request.task_workspace) || !isManagedCodexId(request.task_workspace.worker_id.slice(2))) return invalid()

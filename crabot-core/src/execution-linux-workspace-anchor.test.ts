@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
+import { systemReadOnlyWorkspaceBind } from './execution-linux-workspace-bind.js'
 import { observeLinuxExecutionTaskWorkspaceForCleanup, observeLinuxExecutionWorkspaceAnchorMount, observeLinuxExecutionWorkspaceAnchor, prepareLinuxExecutionWorkspaceAnchor,
   verifyLinuxExecutionWorkspaceSource } from './execution-linux-workspace-anchor.js'
 
@@ -82,6 +83,21 @@ it.each(['rw,nodev', 'rw,nosuid', 'ro,nodev,nosuid'])('system distrusts successf
   expect(observeLinuxExecutionWorkspaceAnchor(binding, () => {})).toBe(false)
   expect(spawn).toHaveBeenCalledOnce()
 })
+
+it.each(['ro,nodev,nosuid', 'rw,nodev,nosuid', 'ro,rw,nodev,nosuid', 'ro,nosuid'])(
+  'publishes a single read-only task bind and verifies the requested options %s', async options => {
+    const f = kernelFixture(0o40700, options), task = { ...binding, readOnly: true }
+    const operation = prepareLinuxExecutionWorkspaceAnchor(task, () => {}, 'system')
+    f.mounted()
+    children[0].emit('exit', 0, null)
+    const ok = options === 'ro,nodev,nosuid'
+    if (ok) await expect(operation).resolves.toBeUndefined()
+    else await expect(operation).rejects.toHaveProperty('code', 'OUTCOME_UNKNOWN')
+    expect(observeLinuxExecutionWorkspaceAnchor(task, () => {})).toBe(ok)
+    expect(spawn).toHaveBeenCalledOnce()
+    expect(vi.mocked(spawn).mock.calls[0][1]).toEqual(['-ISB', '-c', systemReadOnlyWorkspaceBind])
+    expect(f.fds.size).toBe(0)
+  })
 
 it('system never falls back to a host bind if the restricted helper fails', async () => {
   const f = kernelFixture(), original = f.prepare('system')

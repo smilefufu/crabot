@@ -115,6 +115,37 @@ const providerDomain = (request: ExecutionControlCreateRequest): ExecutionContro
 })
 
 describe('Linux preparation producer settlement', () => {
+  it.each(['workspace-git-v1', 'builtin-file-v1'])('keeps the original task, mount policy and no egress for %s', async profile_id => {
+    const resolveProvider = vi.fn(async () => ['1.1.1.1'])
+    const f = fixture(resolveProvider, true, undefined, isInstalledDomainCreationProfile)
+    const verify = vi.spyOn(workspaceAnchors, 'verifyLinuxExecutionWorkspaceSource').mockImplementation(() => {})
+    const git = profile_id === 'workspace-git-v1'
+    const execution_id = (git ? 'workspace-git-' : 'builtin-file-') + f.request.generation
+    const task_workspace = providerDomain(f.request).task_workspace!
+    const request = { ...f.request, profile_id, execution_id, task_workspace }
+    f.record.execution_id = execution_id
+    const prepared = await f.resources.prepare(f.context, request)
+    f.admit()
+    request.profile_id = git ? 'builtin-file-v1' : 'workspace-git-v1'
+    request.task_workspace.inode = '10'
+    const plan = prepared.plan(f.record), body = JSON.parse(plan.request_json)
+    expect(body.networkPolicy).toEqual({ defaultAction: 'deny', egress: [] })
+    expect(resolveProvider).not.toHaveBeenCalled()
+    expect(body.volumes[0]).toEqual({ name: 'workspace', mountPath: '/workspace', readOnly: git,
+      host: { path: expect.stringContaining('/task-workspace.default_task.' + task_workspace.worker_id + '.3.9') } })
+    expect(verify.mock.calls[0][0].readOnly ?? false).toBe(git)
+    const mounts = () => Reflect.get(f.resources, 'mounts').call(f.resources, f.record,
+      { ...plan, request_json: JSON.stringify(body) }, 'work')
+    expect(mounts()[0]).toEqual({ source: body.volumes[0].host.path, destination: '/workspace', writable: !git })
+    body.volumes[0].readOnly = !git
+    expect(mounts).toThrow('NOT_READY')
+    if (git) {
+      body.volumes[0].readOnly = true
+      body.volumes[0].host.path = '/volume/work'
+      expect(mounts).toThrow('NOT_READY')
+    }
+    prepared.releasePreparation()
+  })
   it.each(['worker-terminal-v1', 'worker-codex-v1'])('the installed control service refuses new %s before provider or resource preparation', async profile_id => {
     const resolveProvider = vi.fn(async () => ['1.1.1.1'])
     const f = fixture(resolveProvider, false, undefined, isInstalledDomainCreationProfile)

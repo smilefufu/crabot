@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
-import { BUILTIN_FILE_DOMAIN_CALLS } from 'crabot-shared'
+import { BUILTIN_FILE_DOMAIN_CALLS, WORKSPACE_GIT_OUTPUT_BYTES } from 'crabot-shared'
 import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 
@@ -38,6 +38,84 @@ function fixture() {
 }
 
 afterEach(() => vi.restoreAllMocks())
+
+function gitCall(line = '{}\n') {
+  return {
+    prepare: { ...prepare, inspection: 'workspace_git', stdin_bytes: Buffer.byteLength(line),
+      input_sha256: createHash('sha256').update(line).digest('hex') },
+    start: { ...start, input_json: line },
+  }
+}
+
+it('opens only the single-use Git helper for the original workspace and separately confirms its exit', async () => {
+  const f = fixture(), git = gitCall(JSON.stringify({ head: 'a'.repeat(40) }) + '\n')
+  await expect(f.call({ ...git.prepare, incarnation_id })).rejects.toHaveProperty('code', 'INVALID_PARAMS')
+  expect(f.open).not.toHaveBeenCalled()
+  expect(await f.call(git.prepare)).toEqual({ prepared: true })
+  expect(f.open.mock.calls[0][2]).toEqual({ execution_id: 'workspace-git-' + attempt_id, profile_id: 'workspace-git-v1',
+    workspace_id: 'default', task_workspace })
+  expect(f.open.mock.calls[0][3]).toEqual({ version: 2, cwd: '/workspace', env: {}, stdin_bytes: git.prepare.stdin_bytes,
+    argv: ['/opt/crabot-runtime/bin/node', '/opt/crabot-runtime/crabot-agent/dist/workers/harness/workspace-git-helper.js'] })
+  await expect(f.broker.call({}, git.start, f.current, f.allowed)).rejects.toHaveProperty('code', 'FORBIDDEN')
+  expect(await f.call(git.start)).toEqual({ started: true })
+  expect(f.channel.stdin.read()).toEqual(Buffer.from(git.start.input_json))
+  await expect(f.call(git.start)).rejects.toHaveProperty('code', 'NOT_READY')
+  const reply = Buffer.from('{"head":null}\n')
+  f.channel.exitCode = 0
+  f.channel.stdout.end(reply)
+  f.channel.stderr.end()
+  const read = { operation: 'read', attempt_id, offset: 0 }
+  expect(await f.call(read)).toMatchObject({ output: { data_base64: reply.toString('base64') } })
+  await vi.waitFor(async () => expect(await f.call({ ...read, offset: reply.length })).toMatchObject({
+    output: { outcome: 'exited', exit_code: 0, cleanup: 'complete' },
+  }))
+  expect(f.channel.close).toHaveBeenCalledOnce()
+})
+
+it.each(['{"head":"HEAD"}\n', '{"path":"."}\n', input_json])('rejects non-canonical Git input even with matching digest %#', async line => {
+  const f = fixture(), git = gitCall(line)
+  await f.call(git.prepare)
+  await expect(f.call(git.start)).rejects.toHaveProperty('code', 'INVALID_PARAMS')
+  await vi.waitFor(() => expect(f.channel.close).toHaveBeenCalledOnce())
+  expect(f.channel.stdin.read()).toBeNull()
+})
+
+it('limits the Git check itself to five seconds without claiming uncertain cleanup', async () => {
+  vi.useFakeTimers()
+  try {
+    const f = fixture(), git = gitCall()
+    f.channel.close.mockRejectedValueOnce(new Error('unconfirmed'))
+    await f.call(git.prepare)
+    await vi.advanceTimersByTimeAsync(1000)
+    await f.call(git.start)
+    await vi.advanceTimersByTimeAsync(4999)
+    expect(f.channel.close).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.channel.close).toHaveBeenCalledOnce()
+    expect(await f.call({ operation: 'read', attempt_id, offset: 0 })).toMatchObject({
+      output: { outcome: 'outcome_unknown', cleanup: 'unknown', exit_code: null },
+    })
+  } finally { vi.useRealTimers() }
+})
+
+it('bounds Git stdout separately from ordinary file tools', async () => {
+  const f = fixture(), git = gitCall()
+  await f.call(git.prepare)
+  await f.call(git.start)
+  const chunk = Buffer.alloc(32768)
+  for (let offset = 0; offset < WORKSPACE_GIT_OUTPUT_BYTES; offset += chunk.length) {
+    f.channel.stdout.write(chunk)
+    expect(await f.call({ operation: 'read', attempt_id, offset })).toMatchObject({
+      output: { outcome: 'running', next_offset: offset + chunk.length },
+    })
+  }
+  f.channel.stdout.write('x')
+  expect(await f.call({ operation: 'read', attempt_id, offset: WORKSPACE_GIT_OUTPUT_BYTES })).toMatchObject({
+    output: { outcome: 'outcome_unknown', next_offset: WORKSPACE_GIT_OUTPUT_BYTES, data_base64: '' },
+  })
+  await f.broker.drain()
+  expect(f.channel.close).toHaveBeenCalledOnce()
+})
 
 it('runs the fixed helper on the original mount and returns only bounded stdout', async () => {
   const f = fixture()

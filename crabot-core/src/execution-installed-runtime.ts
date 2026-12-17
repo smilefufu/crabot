@@ -73,7 +73,7 @@ async function digest(file: string): Promise<string> {
 }
 
 export function isInstalledDomainCreationProfile(id: string): boolean {
-  return ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1'].includes(id)
+  return ['mcp-stdio-v1', 'schedule-script-v1', 'builtin-shell-v1', 'builtin-file-v1', 'workspace-git-v1'].includes(id)
 }
 
 /** Actual installed Root composition, called only under the two-surface listener's original OS lock. */

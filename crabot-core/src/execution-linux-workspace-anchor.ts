@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { ExecutionControlError } from './execution-control-protocol.js'
-import { systemWorkspaceBind, systemWorkspacePython } from './execution-linux-workspace-bind.js'
+import { matchesLinuxBindOptions, systemReadOnlyWorkspaceBind, systemWorkspaceBind, systemWorkspacePython } from './execution-linux-workspace-bind.js'
 
 interface WorkspaceAnchor {
   source: string
@@ -11,6 +11,7 @@ interface WorkspaceAnchor {
   gid: number
   identity?: { device: string; inode: string }
   requirePrivateMode?: true
+  readOnly?: boolean
 }
 const preparing = new Set<string>(), producers = new Map<string, Set<ChildProcess>>()
 const failure = (stage: string): never => { throw Object.assign(new ExecutionControlError('NOT_READY'), { stage }) }
@@ -115,7 +116,7 @@ function verifyAnchor(value: WorkspaceAnchor, assertCurrent: () => void): boolea
   try {
     const original = fs.fstatSync(fd, { bigint: true }), actual = fs.lstatSync(value.target, { bigint: true }), mounted = mount(value.target)
     if (!actual.isDirectory() || actual.isSymbolicLink() || !same(original, actual) || !mounted
-      || !['rw', 'nodev', 'nosuid'].every(option => mounted.options.includes(option))) return false
+      || !matchesLinuxBindOptions(mounted.options, value.readOnly)) return false
     assertCurrent()
     return same(original, fs.fstatSync(fd, { bigint: true })) && same(original, fs.lstatSync(value.target, { bigint: true }))
   } finally { fs.closeSync(fd) }
@@ -150,7 +151,7 @@ async function command(target: string, file: string, args: string[], ...descript
 /** Effect for the original persisted workspace preparation. The caller owns its operation record. */
 export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAnchor, assertCurrent: () => void, mode: 'system' | 'user'): Promise<void> {
   root(value);assertCurrent();protectedParent(value.target)
-  if (mode !== 'system' && mode !== 'user') failure('workspace_binding')
+  if (mode !== 'system' && (mode !== 'user' || value.readOnly)) failure('workspace_binding')
   if (preparing.has(value.target) || producers.has(value.target)) throw new ExecutionControlError('OUTCOME_UNKNOWN')
   if (new Set([...preparing, ...producers.keys()]).size >= 200) throw new ExecutionControlError('CAPACITY_WAIT')
   preparing.add(value.target)
@@ -168,7 +169,7 @@ export async function prepareLinuxExecutionWorkspaceAnchor(value: WorkspaceAncho
       try {
         if (!same(target, fs.fstatSync(out, { bigint: true })) || mount(value.target)) failure('workspace_anchor')
         assertCurrent()
-        await command(value.target, python, ['-ISB', '-c', systemWorkspaceBind], fd, out)
+        await command(value.target, python, ['-ISB', '-c', value.readOnly ? systemReadOnlyWorkspaceBind : systemWorkspaceBind], fd, out)
       } finally { fs.closeSync(out) }
     } else {
       await command(value.target, '/usr/bin/mount', ['--internal-only', '--no-mtab', '--no-canonicalize', '--bind', '/proc/self/fd/3', value.target], fd)

@@ -89,6 +89,23 @@ it.each(['absent', 'shared', 'root', 'device', 'nodev', 'nosuid', 'noexec', 'rea
     if (fault === 'malformed') m.push('not mountinfo')
     expect(f.check).toThrow()
   })
+it('requires both views of the read-only task to retain the original mode through cleanup', () => {
+  const f = fixture(), target = domain + '/task-workspace.default_task.w-original.51.108'
+  for (const prefix of ['', engine]) f.stats.set(prefix + target, f.stats.get(prefix + workspace))
+  const task = [{ source: target, destination: '/workspace', writable: false }, ...mounts.slice(1)]
+  const check = () => f.view().active(domain, task, 17, 19, 1048576)
+  for (const rows of [f.host, f.other]) rows[2] = rows[2].replace(workspace, target).replace('rw,', 'ro,')
+  check()
+  f.view().workspace(target, true)
+  expect(() => f.view().workspace(target)).toThrow('NOT_READY')
+  f.other[2] = f.other[2].replace('ro,', 'rw,')
+  expect(check).toThrow('NOT_READY')
+  f.host[2] = f.host[2].replace('ro,', 'rw,')
+  expect(check).toThrow('NOT_READY')
+  expect(() => f.view().workspace(target, true)).toThrow('NOT_READY')
+  f.view().workspace(target)
+})
+
 it('rejects both views losing a restriction together', () => {
   const f = fixture()
   for (const m of [f.host, f.other]) m[3] = m[3].replace(',noexec', '')

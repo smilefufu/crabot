@@ -1,10 +1,11 @@
 import { isExecutionControlStatus } from './execution-control-status.js'
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { BUILTIN_FILE_DOMAIN_CALLS, BUILTIN_FILE_OUTPUT_BYTES, parseAgentBuiltinFileRequest, type AgentBuiltinFileOutput,
+import { BUILTIN_FILE_DOMAIN_CALLS, BUILTIN_FILE_OUTPUT_BYTES, WORKSPACE_GIT_OUTPUT_BYTES,
+  parseAgentBuiltinFileRequest, parseWorkspaceGitInput, type AgentBuiltinFileOutput,
   type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from 'crabot-shared'
 import type { connectExecutionControl } from './execution-control-client.js'
-import { controlUuid } from './execution-control-protocol.js'
+import { controlUuid, workspaceGitExecutionPrefix } from './execution-control-protocol.js'
 import { ExecutionDomainChannel } from './execution-domain-channel.js'
 import type { ExecutionResourceOwner } from './execution-resource-types.js'
 
@@ -12,6 +13,7 @@ type Client = Awaited<ReturnType<typeof connectExecutionControl>>
 type Prepare = Extract<AgentBuiltinFileRequest, { operation: 'prepare' }>
 type Outcome = AgentBuiltinFileOutput['outcome']
 const helper = '/opt/crabot-runtime/crabot-agent/dist/engine/tools/local-host-helper.js'
+const gitHelper = '/opt/crabot-runtime/crabot-agent/dist/workers/harness/workspace-git-helper.js'
 const capacityWindowMs = 1000
 const idleMs = 6000
 const reuseMs = 50000
@@ -78,7 +80,13 @@ export class ExecutionAgentBuiltinFileBroker {
       void this.close(domain)
       return unavailable('INVALID_PARAMS')
     }
-    if (entry.request.incarnation_id) {
+    const git = entry.request.inspection === 'workspace_git'
+    if (git) {
+      try { parseWorkspaceGitInput(request.input_json) } catch {
+        void this.close(domain)
+        return unavailable('INVALID_PARAMS')
+      }
+    } else if (entry.request.incarnation_id) {
       let callId: unknown
       try { callId = JSON.parse(request.input_json)?.call_id } catch { /* Invalid input below. */ }
       if (!controlUuid(callId)) {
@@ -88,7 +96,7 @@ export class ExecutionAgentBuiltinFileBroker {
       entry.responsePrefix = Buffer.from('{"protocol_version":1,"call_id":' + JSON.stringify(callId) + ',"ok":true,')
     }
     entry.started = true
-    this.deadline(entry, 130000)
+    this.deadline(entry, git ? 5000 : 130000)
     try {
       await channel.assertCurrent()
       current()
@@ -146,7 +154,8 @@ export class ExecutionAgentBuiltinFileBroker {
 
   private open(owner: object, request: Prepare, current: () => void, workAllowed: () => void): FileDomain {
     const abort = new AbortController()
-    const executionId = 'builtin-file-' + request.attempt_id
+    const git = request.inspection === 'workspace_git'
+    const executionId = (git ? workspaceGitExecutionPrefix : 'builtin-file-') + request.attempt_id
     const limits = { inputBytes: 65536, outputBytes: 65536, checks: 8, pollMs: 100, openMs: 45000, closeMs: 45000 }
     const opened = Promise.resolve().then(async () => {
       const client = await this.connect()
@@ -158,10 +167,12 @@ export class ExecutionAgentBuiltinFileBroker {
         client.close()
         throw error
       }
-      const argv = ['/opt/crabot-runtime/bin/node', helper, request.incarnation_id ? '--task-workspace-stream' : '--task-workspace']
+      const argv = git ? ['/opt/crabot-runtime/bin/node', gitHelper]
+        : ['/opt/crabot-runtime/bin/node', helper, request.incarnation_id ? '--task-workspace-stream' : '--task-workspace']
       const program = { argv, cwd: '/workspace', env: {} }
       const channel = await ExecutionDomainChannel.open(client, this.owner, {
-        execution_id: executionId, profile_id: 'builtin-file-v1', workspace_id: 'default', task_workspace: request.task_workspace,
+        execution_id: executionId, profile_id: git ? 'workspace-git-v1' : 'builtin-file-v1',
+        workspace_id: 'default', task_workspace: request.task_workspace,
       }, request.incarnation_id ? { version: 1, ...program } : { version: 2, ...program, stdin_bytes: request.stdin_bytes }, limits, abort.signal)
       domain.channel = channel
       domain.admitUntil = performance.now() + reuseMs
@@ -203,7 +214,8 @@ export class ExecutionAgentBuiltinFileBroker {
           const newline = prefix ? bytes.indexOf(10) : -1
           const invalidPrefix = prefix && missing > 0 && !bytes.subarray(0, missing).equals(prefix.subarray(entry.offset, end))
           const invalidEnd = newline >= 0 && (newline !== bytes.length - 1 || stream.readableLength !== 0)
-          if (end > BUILTIN_FILE_OUTPUT_BYTES || invalidPrefix || invalidEnd) {
+          const limit = entry.request.inspection === 'workspace_git' ? WORKSPACE_GIT_OUTPUT_BYTES : BUILTIN_FILE_OUTPUT_BYTES
+          if (end > limit || invalidPrefix || invalidEnd) {
             void this.close(domain)
           } else {
             entry.offset = end

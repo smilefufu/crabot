@@ -122,6 +122,17 @@ describe('restricted execution protocol',()=>{
   ])('rejects forged or unbounded fields without echoing data %#',input=>{
     expect(()=>parseExecutionControlRequest({...base,...input})).toThrow('INVALID_REQUEST')
   })
+  it('binds workspace Git to a dedicated execution ID and an original task without a Provider', () => {
+    const request = { ...base, method: 'create_domain', profile_id: 'workspace-git-v1', workspace_id: 'default',
+      execution_id: 'workspace-git-' + generation,
+      task_workspace: { layout: 'default_task', worker_id: 'w-' + generation, device: '8', inode: '15' } }
+    expect(parseExecutionControlRequest(request)).toEqual(request)
+    for (const change of [
+      { profile_id: 'builtin-file-v1' }, { execution_id: 'builtin-file-' + generation }, { execution_id: 'workspace-git-other' },
+      { workspace_id: generation }, { task_workspace: undefined }, { worker_runtime: { device: '8', inode: '16' } },
+      { provider_hostname: 'api.example.com' },
+    ]) expect(() => parseExecutionControlRequest({ ...request, ...change })).toThrow('INVALID_REQUEST')
+  })
   it('binds Codex execution IDs and private paths before admitting an authorized Provider', () => {
     const worker = 'w-' + generation
     const request = { ...base, method: 'create_domain', profile_id: 'worker-codex-v1', workspace_id: 'default',

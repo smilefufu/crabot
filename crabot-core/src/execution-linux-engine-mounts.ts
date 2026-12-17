@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { ExecutionControlError } from './execution-control-protocol.js'
+import { matchesLinuxBindOptions } from './execution-linux-workspace-bind.js'
 import type { LinuxExecutionMount } from './execution-linux-observer.js'
 
 const roots = ['/run/crabot-execution-workspaces', '/run/crabot-execution-domains', '/run/crabot-execution-engine']
@@ -67,15 +68,15 @@ export class LinuxExecutionEngineMounts {
     }
   }
 
-  private writableMount(target: string) {
+  private checkedMount(target: string, readOnly = false) {
     this.restrict(target, new Set([target]))
     const mount = this.match(target, true)!
-    if (!['rw', 'nodev', 'nosuid'].every(flag => mount.options.includes(flag)) || mount.options.includes('ro')) return invalid()
+    if (!matchesLinuxBindOptions(mount.options, readOnly)) return invalid()
     return mount
   }
 
-  workspace(target: string) {
-    this.writableMount(target)
+  workspace(target: string, readOnly = false) {
+    this.checkedMount(target, readOnly)
     return paired(this.root, target, 'workspace')
   }
 
@@ -93,7 +94,7 @@ export class LinuxExecutionEngineMounts {
   }
 
   volume(target: string, bytes: number, inodes: number, noexec: boolean): void {
-    const mount = this.writableMount(target)
+    const mount = this.checkedMount(target)
     if (mount.root !== '/' || mount.type !== 'tmpfs' || noexec && !mount.options.includes('noexec')) return invalid()
     paired(this.root, target, 'protected')
     const host = fs.statfsSync(target, { bigint: true }), engine = fs.statfsSync(this.root + target, { bigint: true })
@@ -110,11 +111,12 @@ export class LinuxExecutionEngineMounts {
     this.volume(directory + '/runtime', runtimeBytes, 2048, false)
     for (const { source, destination, writable } of mounts) {
       const input = ['/etc/passwd', '/etc/group', '/etc/hosts'].includes(destination)
-      if (writable === input || path.resolve(source) !== source) return invalid()
+      const readOnlyTask = !writable && destination === '/workspace' && source.startsWith(directory + '/task-workspace.')
+      if (path.resolve(source) !== source || !readOnlyTask && writable === input) return invalid()
       if (input) paired(this.root, source, 'input')
       else if (destination !== '/opt/opensandbox') {
         const bridge = destination === '/run/crabot-bridge'
-        const owner = bridge ? paired(this.root, source, 'workspace') : this.workspace(source)
+        const owner = bridge ? paired(this.root, source, 'workspace') : this.workspace(source, readOnlyTask)
         if (owner.uid !== BigInt(uid) || owner.gid !== BigInt(gid)) return invalid()
         if (bridge) continue
         if (path.dirname(source) === directory) allowed.add(source)
