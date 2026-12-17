@@ -11,12 +11,7 @@ import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
 import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
   type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import type { ConversationRequestAuthority, RequestOperationFrame } from '../../manager/conversation-request-authority.js'
-import { isPersonalExternalWorkerOpenAtCapacity, personalSpawnCapacity } from '../personal-external-client.js'
-import { PersonalExternalWorkerSources } from '../personal-external-source.js'
-import { PersonalExternalInputFailure, sendPersonalExternalInput } from '../personal-external-input.js'
-import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
-import { requestSourceFor } from '../../manager/conversation-request-store.js'
-import { openPersonalExternalSpawn, type PersonalExternalWorkerTransport } from '../personal-external-spawn.js'
+import { isPersonalExternalWorkerOpenAtCapacity, openPersonalExternalSpawn, personalSpawnCapacity } from '../personal-external-spawn.js'
 import type { RequestPermissionSource } from '../../manager/request-permission-sources.js'
 import { workerRequestSource, type WorkerRequestGuard } from './request-guard.js'
 import { boundedRequestPermissions } from './request-permissions.js'
@@ -739,7 +734,6 @@ function launchConnection(admission?: WorkerConnectionAdmission) {
 
 export interface HarnessDeps {
   getPersonalWorkerPresences?(): PersonalWorkerPresences | undefined
-  getPersonalExternalWorker?(): PersonalExternalWorkerTransport | undefined
   readonly resolvePermissions?: (worker: LedgerWorker, context: WorkerContext) => Promise<ResolvedPermissions | null>
   readonly requestGuard?: () => WorkerRequestGuard
   /**
@@ -1054,26 +1048,7 @@ function wrapLedgerForWorkerTaskClosed(deps: HarnessDeps): HarnessDeps {
   }
 }
 
-interface PersonalWorkerSession {
-  sessionId: string
-  handle: IncarnationHandle
-  permissionKind: RequestPermissionSource['kind']
-  transport: PersonalExternalWorkerTransport
-  request: LedgerWorker['origin']['request']
-  reportTo: LedgerWorker['report_to']
-  workspace: string
-}
-
 export class WorkerHarness {
-  private readonly personalInputCallers = new WeakMap<NonNullable<InboxItem['personalInput']>, ConversationRequestAuthority>()
-  private readonly personalSources = new PersonalExternalWorkerSources()
-  private readonly personalSessions = new Map<string, PersonalWorkerSession>()
-
-  verifyPersonalExternalSource(params: unknown) { return this.personalSources.verify(params) }
-  revokePersonalExternalSources(): void {
-    this.personalSources.close()
-    this.personalSessions.clear()
-  }
   // Only a hint for reconstructing original bytes. Losing one cannot grant a dispatch.
   private readonly capacitySamples = new Map<string, { capturedAt: string; workspace: string; threadFileSha256?: string }>()
   private readonly executionAdmissions = new ExecutionAdmissions()
@@ -1174,7 +1149,7 @@ export class WorkerHarness {
   }
 
   private isPersonalExternal(impl: WorkerImplId): boolean {
-    return impl !== 'builtin' && !!(this.deps.getPersonalWorkerPresences?.() || this.deps.getPersonalExternalWorker?.())
+    return impl !== 'builtin' && !!this.deps.getPersonalWorkerPresences?.()
   }
 
   private async executionEnv(
@@ -1506,7 +1481,7 @@ export class WorkerHarness {
             if (existing.worker.incarnations.some(item => isExecutableIncarnation(item) && item.session_ref)) return { status: 'existing' as const, worker: existing.worker }
             const proof = existing.worker.capacity_wait
             if (!proof || choices.get(frame.current.kind) !== proof.impl
-              || (!this.deps.getPersonalWorkerPresences?.() && !this.deps.getPersonalExternalWorker?.() && !this.deps.openPersonalExternalSpawn)) {
+              || (!this.deps.getPersonalWorkerPresences?.() && !this.deps.openPersonalExternalSpawn)) {
               throw new Error(`REQUEST_SPAWN_RECOVERY_REQUIRED: ${workerId}`)
             }
             retry = { worker: existing.worker, proof }
@@ -1517,7 +1492,7 @@ export class WorkerHarness {
             if (source.kind !== frame.current.kind) return denied('PERMISSION_DENIED', '派发来源已变化')
             return checkSpawn(source)
           }, async latest => {
-            if ((retry || (choices.get(frame.current.kind) !== 'builtin' && (this.deps.getPersonalWorkerPresences?.() || this.deps.getPersonalExternalWorker?.())))
+            if ((retry || (choices.get(frame.current.kind) !== 'builtin' && this.deps.getPersonalWorkerPresences?.()))
               && !isDeepStrictEqual(latest.current, frame.current)) throw new Error('PERMISSION_DENIED: 原派工权限已变化')
           })
           // A refused request must not bind a Worker ID that was never launched.
@@ -1565,9 +1540,7 @@ export class WorkerHarness {
       : (p.impl ?? this.deps.defaultImpl)
     this.deps.assertExecutionPolicy?.(impl, p.principal_permissions, true)
     const owner = impl === 'builtin' ? undefined : this.deps.getPersonalWorkerPresences?.()
-    const personal = impl === 'builtin' || owner ? undefined : this.deps.getPersonalExternalWorker?.()
     if (owner) await (frame ? owner.restore() : owner.checkDirectSpawn())
-    if (personal && (!frame || !beforeProvision)) throw new RuntimeRpcError('FORBIDDEN', '本次外部派工缺少可核实的原来源。')
     // 选择器未注入的旧测试路径保留显式 gate。
     if (!this.deps.selectWorkerImpl && p.impl !== undefined) await this.deps.assertWorkerImplReady?.(p.impl)
     // P6-B §6.5：operation admission——当前调用内实时解析连接。
@@ -1605,7 +1578,7 @@ export class WorkerHarness {
       if (retry) {
         const originalRoot = p.workspace ?? originalSample?.workspace
         if (!originalRoot || !retry.worker.workspace_id || !frame || impl !== retry.proof.impl) throw recoveryRequired()
-        if ((personal || owner) && (!retry.proof.initial || await this.inputDeliveryStore.get(workerId, retry.proof.initial.delivery_id))) throw recoveryRequired()
+        if (owner && (!retry.proof.initial || await this.inputDeliveryStore.get(workerId, retry.proof.initial.delivery_id))) throw recoveryRequired()
         workspace = await this.deps.workspaces.resolveExisting(workerId, originalRoot, retry.worker.workspace_id)
         if (capacityRequestDigest(p, frame, workspace, impl, retry.proof.initial) !== retry.proof.request_sha256) throw recoveryRequired()
       } else {
@@ -1749,13 +1722,8 @@ export class WorkerHarness {
           : EMPTY_CAPABILITY_BUNDLE
         if (beforeProvision) await beforeProvision()
         await this.assertExecutionProtectionReady()
-        if (personal) {
-          if (!adapter.preflightProvision) throw new RuntimeRpcError('NOT_READY', '本机外部工具的配置尚未核实。')
-          await adapter.preflightProvision(workspace, caps, admission?.env, admission?.connectionMode)
-        } else {
-          await adapter.provision(workspace, caps, admission?.connectionMode)
-          await this.recordCliProvision(workerId, incarnationId, impl, caps, context.principal_permissions)
-        }
+        await adapter.provision(workspace, caps, admission?.connectionMode)
+        await this.recordCliProvision(workerId, incarnationId, impl, caps, context.principal_permissions)
         // builtin 注入:调用方显式传了就用它;没传(manager 的 spawn_worker 工具就不可能传——
         // LLMAdapter / tools 是运行时对象,不可能来自 LLM 入参)则回退到装配层注入的工厂,
         // 与 handoffIncarnation 走同一个工厂。目标实现不是 builtin 时不调工厂:CLI adapter
@@ -1801,22 +1769,18 @@ export class WorkerHarness {
             if (owner) currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
             return adapter.spawn(spec)
           }
-          if ((personal || owner) && frame && beforeProvision && (impl === 'codex' || impl === 'claude-code')) {
+          if (owner && frame && beforeProvision && (impl === 'codex' || impl === 'claude-code')) {
             const guard = this.deps.requestGuard?.()
             if (!guard) throw new RuntimeRpcError('FORBIDDEN', '无法核实原派工。')
-            const route = owner ? { owner, start } : personal!
-            const session = await openPersonalExternalSpawn(route, this.personalSources, this.inputDeliveryStore, {
+            returnedHandle = await openPersonalExternalSpawn({ owner, start }, this.inputDeliveryStore, {
               spec, impl, frame, worker: initial, guard, now: this.deps.now,
               deadline: Date.parse(startedAt) + INPUT_DELIVERY_TIMEOUT_MS, originalDelivery: retry?.proof.initial?.delivery_id,
               recheck: async () => {
                 await beforeProvision()
                 await this.assertExecutionProtectionReady()
-                if (owner ? this.deps.getPersonalWorkerPresences?.() !== owner : this.deps.getPersonalExternalWorker?.() !== personal) throw new RuntimeRpcError('FORBIDDEN', '原个人安装已不能核实。')
+                if (this.deps.getPersonalWorkerPresences?.() !== owner) throw new RuntimeRpcError('FORBIDDEN', '原个人安装已不能核实。')
               },
             })
-            if (personal && session.sessionId) this.personalSessions.set(incarnationId, { handle: session.handle, sessionId: session.sessionId, permissionKind: frame.current.kind, transport: personal,
-              request: structuredClone(initial.origin.request), reportTo: structuredClone(initial.report_to), workspace: spec.workspace.root })
-            returnedHandle = session.handle
           } else if (owner && impl !== 'builtin') {
             returnedHandle = await owner.run({ worker_id: workerId, incarnation_id: incarnationId, impl },
               () => this.assertWorkerExecutionPolicy(workerId, impl), start)
@@ -1837,7 +1801,7 @@ export class WorkerHarness {
         await this.deps.reportWorkerOutcome?.(impl, null)
       } catch (err) {
         releaseFence()
-        if ((owner || personal) && preparedPrompt !== undefined && (err as { code?: string } | null)?.code === 'OUTCOME_UNKNOWN') {
+        if (owner && preparedPrompt !== undefined && (err as { code?: string } | null)?.code === 'OUTCOME_UNKNOWN') {
           // Preserve the one original attempt. An empty session reference cannot prove that no process was started.
           if (admission) {
             this.connectionDisposers.set(`${workerId}:1`, admission.dispose)
@@ -1947,7 +1911,7 @@ export class WorkerHarness {
       const inbox = this.getInbox(workerId)
       inbox.release()
       if (initialState !== 'exited' && initialInput?.disposition === 'not_pasted') {
-        if (!personal) inbox.enqueueFront({ text: assembledPrompt, raw: false, enqueued_at: now })
+        inbox.enqueueFront({ text: assembledPrompt, raw: false, enqueued_at: now })
         inbox.hold('waiting_action')
       } else if (initialState !== 'exited' && initialInput?.disposition === 'pending_in_ui') {
         inbox.hold('input_pending')
@@ -2094,9 +2058,7 @@ export class WorkerHarness {
       if (opts?.rejectStoppedParent && mainline.ended_reason === 'killed') throw new TaskCancelledError(workerId)
       this.assertWorkerThreadMatch(found.worker, requestedThreadOpt, enforceThreadMatch)
       await preparedContinuation?.writeContextFile?.()
-      const personal = isExecutableIncarnation(mainline) && this.usesPersonalCarrier(mainline)
       if (
-        !personal &&
         opts?.immediate_redirect === true &&
         isExecutableIncarnation(mainline) &&
         mainline.impl !== 'builtin' &&
@@ -2173,7 +2135,6 @@ export class WorkerHarness {
         raw: opts?.raw ?? false,
         enqueued_at: this.deps.now(),
         allow_terminal_continuation: true,
-        ...(personal ? { personalInput: this.personalInboxInput(mainline, effectiveText, durableReceipt, opts) } : {}),
         ...(opts?.authorize ? { authorize: opts.authorize } : {}),
         ...(opts?.rejectStoppedParent ? { reject_stopped_parent: true } : {}),
         ...(opts?.immediate_redirect === true ? { immediate_redirect: true } : {}),
@@ -2720,150 +2681,6 @@ export class WorkerHarness {
     if (restriction) throw new WorkerProtectionRefusal(new Error('EXECUTION_POLICY_UNSUPPORTED'), restriction)
   }
 
-  private usesPersonalCarrier(handle: Pick<IncarnationHandle, 'impl' | 'incarnation_id'>): boolean {
-    if (handle.impl === 'builtin') return false
-    if (handle.incarnation_id && this.personalSessions.has(handle.incarnation_id)) return true
-    return !!this.deps.getPersonalExternalWorker?.()
-  }
-
-  private matchesPersonalSession(session: PersonalWorkerSession, worker: LedgerWorker, incarnation: Incarnation | undefined): boolean {
-    const handle = session.handle
-    return !!handle.incarnation_id && !!incarnation && incarnation.incarnation_id === handle.incarnation_id
-      && incarnation.impl === handle.impl && incarnation.seq === handle.seq && incarnation.session_ref === handle.session_ref
-      && incarnation.workspace === session.workspace && worker.worker_id === handle.worker_id
-      && isDeepStrictEqual(worker.origin.request, session.request) && isDeepStrictEqual(worker.report_to, session.reportTo)
-      && this.personalSessions.get(handle.incarnation_id) === session && this.deps.getPersonalExternalWorker?.() === session.transport
-  }
-
-  private async openPersonalContinuation(
-    request: Extract<PersonalExternalWorkerRequest, { operation: 'open' }>,
-    transport: PersonalExternalWorkerTransport | undefined,
-    original: {
-      worker: LedgerWorker
-      parent: IncarnationRef
-      git: WorkerWorkspaceGitContext
-      workspace: { root: string; runtime_root?: string; workspace_id?: string }
-      deadline: number
-      caller?: ConversationRequestAuthority
-      authorize?: () => Promise<void>
-      receiptIsCurrent(): Promise<boolean>
-      entered?(): void
-    },
-  ): Promise<IncarnationHandle> {
-    const fork = request.source.kind === 'fork'
-    const fail = (attempted: boolean, full = false) => {
-      const capacityReason = '本实例三个外部 Worker 名额均在使用，本次申请尚未启动。'
-      if (!fork) {
-        const error = new PersonalExternalInputFailure(attempted ? 'unknown' : 'not_delivered')
-        if (full) error.message = capacityReason
-        return error
-      }
-      const reason = attempted ? '本次侧问是否已经开始尚未核实，请查看原任务。' : '无法核实原任务、父会话、侧问收据或当前权限。'
-      return new ForkEstablishmentError('fork_create', full ? capacityReason : reason, attempted ? 'unknown' : 'not_started')
-    }
-    const { worker, parent, git, workspace, caller, authorize, deadline } = original
-    const guard = this.deps.requestGuard?.()
-    if (!transport || !caller || !authorize || !guard || !parent.incarnation_id
-      || request.source.kind === 'spawn' || request.source.parent_incarnation_id !== parent.incarnation_id
-      || !Number.isSafeInteger(deadline)) throw fail(false)
-    const originalSession = this.personalSessions.get(parent.incarnation_id)
-    const selected = () => this.deps.getPersonalExternalWorker?.() === transport
-    const verify = () => caller.run(async source => (!originalSession || originalSession.permissionKind === source.kind)
-      && executionAdmission(request.impl, workerRequestSource(source).resolved).status === 'allowed'
-      ? { allowed: true } : { allowed: false, reason: '原请求的当前权限不足。' }, async frame => {
-      await authorize()
-      const bound = await guard.load(request.worker_id)
-      const main = bound && mainlineIncarnation(bound.worker)
-      if (!bound || !main || main.impl !== request.impl || main.incarnation_id !== parent.incarnation_id
-        || main.seq !== parent.seq || main.session_ref !== parent.session_ref || main.workspace !== workspace.root
-        || bound.worker.workspace_id !== workspace.workspace_id || (fork ? main.state === 'exited' : main.state !== 'exited')
-        || bound.request.status !== 'open' || bound.request.request_id !== frame.request.request_id
-        || bound.worker.manager_key !== frame.request.manager_key || !isDeepStrictEqual(bound.source, frame.source)
-        || !isDeepStrictEqual(bound.worker.origin.request, worker.origin.request) || !isDeepStrictEqual(bound.worker.report_to, worker.report_to)
-        || bound.worker.task.status === 'closed' || bound.worker.task.halt?.stop_unverified
-        || (originalSession && !this.matchesPersonalSession(originalSession, bound.worker, main))
-        || !await original.receiptIsCurrent() || !selected() || Date.now() >= deadline) throw fail(false)
-      return frame
-    })
-    let sent = false, denied = false, claimed = false
-    try {
-      const frame = await verify()
-      const root = dirname(dirname(this.deps.workersDir))
-      if (join(root, 'agent', 'workers') !== this.deps.workersDir) throw fail(false)
-      const { PersonalExternalWorkerOriginals } = await import('../personal-external-originals.js')
-      const reader = new PersonalExternalWorkerOriginals(() => root)
-      const readSequence = await reader.prepareContinuation(request.impl, parent, git, workspace)
-      const result = await this.personalSources.during(request, deadline, async (challenge, action) => {
-        try {
-          const current = await verify()
-          if (!isDeepStrictEqual(current.current, frame.current)) throw fail(false)
-          const reply = await transport.permission({ kind: frame.current.kind, source: requestSourceFor(frame.source) }, challenge, deadline)
-          if (!isDeepStrictEqual(reply.source, frame.current) || !isDeepStrictEqual((await verify()).current, frame.current)) throw fail(false)
-          if (action === 'claim') {
-            await transport.connection(request.impl, challenge, deadline)
-            if (!isDeepStrictEqual((await verify()).current, frame.current)) throw fail(false)
-            claimed = true
-            original.entered?.()
-          }
-        } catch (error) { denied = true; throw error }
-      }, () => { sent = true; return transport.call(request, deadline) })
-      if (!('session_id' in result) || result.session_id === originalSession?.sessionId) throw fail(true)
-      try {
-        if (!result.initial_input || (fork ? result.session_ref === parent.session_ref : result.session_ref !== parent.session_ref)
-          || (fork && result.initial_input.disposition !== 'accepted')) throw fail(true)
-        const seq = await readSequence(result.session_ref)
-        await verify()
-        const handle: IncarnationHandle = {
-          worker_id: request.worker_id, incarnation_id: request.incarnation_id, impl: request.impl, seq,
-          session_ref: result.session_ref, initial_input: result.initial_input,
-          ...(request.source.kind === 'fork' ? { query_id: request.source.query_id } : {}),
-        }
-        this.personalSessions.set(request.incarnation_id, {
-          sessionId: result.session_id, handle, permissionKind: frame.current.kind, transport,
-          request: structuredClone(worker.origin.request), reportTo: structuredClone(worker.report_to), workspace: workspace.root,
-        })
-        return handle
-      } catch (error) {
-        // A new session exists. Only its own Core can establish that it has stopped.
-        await transport.call({ operation: 'close', session_id: result.session_id }, Date.now() + 70_000)
-        throw error
-      }
-    } catch (error) {
-      const full = isPersonalExternalWorkerOpenAtCapacity(error)
-      throw fail(claimed || (sent && !denied && !full), full)
-    }
-  }
-
-  private personalInboxInput(mainline: ExecutableIncarnation, text: string,
-    receipt?: WorkerInputDeliveryReceipt, opts?: HarnessSendToWorkerOptions): NonNullable<InboxItem['personalInput']> {
-    const incarnationId = mainline.incarnation_id
-    const session = incarnationId && this.personalSessions.get(incarnationId)
-    const caller = opts?.requestCaller, authorize = opts?.authorize
-    const guard = this.deps.requestGuard?.()
-    const send = async (entered: () => void) => {
-      if (!session || !caller || !authorize || !guard || !receipt || opts?.raw || opts?.immediate_redirect) {
-        throw new PersonalExternalInputFailure('not_delivered')
-      }
-      return sendPersonalExternalInput(session.transport, this.personalSources, this.inputDeliveryStore, {
-        sessionId: session.sessionId, impl: mainline.impl, permissionKind: session.permissionKind, caller, receipt, text, guard,
-        authorize: async () => {
-          await authorize()
-          await this.assertWorkerExecutionPolicy(receipt.worker_id, mainline.impl)
-        },
-        currentSession: current => {
-          const live = mainlineIncarnation(current)
-          return !!live && live.state !== 'exited' && this.matchesPersonalSession(session, current, live)
-            && this.inputDeliveryControllers.get(receipt.delivery_id)?.signal.aborted === false
-        },
-      }, entered)
-    }
-    // A requeued item can observe its own result, but cannot make a second submission.
-    let attempt: ReturnType<typeof send> | undefined
-    const input: NonNullable<InboxItem['personalInput']> = { incarnationId, send: entered => attempt ??= send(entered) }
-    if (caller) this.personalInputCallers.set(input, caller)
-    return input
-  }
-
   private async attemptInput(...args: Parameters<WorkerHarness['attemptInputAdmitted']>): Promise<InputAttempt> {
     return this.trackExecutionAdmission(() => this.attemptInputAdmitted(...args))
   }
@@ -2876,23 +2693,15 @@ export class WorkerHarness {
     delivery?: Pick<SendInputOptions, 'immediate_redirect' | 'delivery_id' | 'deadline_at' | 'signal'>,
     authorize?: () => Promise<void>,
     onDispatch?: InboxItem['onDispatch'],
-    personalInput?: InboxItem['personalInput'],
   ): Promise<InputAttempt> {
     const revisionKey = `${handle.worker_id}#${handle.impl}#${handle.seq}`
     const stateChangeRevision = this.stateChangeRevisions.get(revisionKey) ?? 0
     const inputOwnershipRevision = this.inputOwnershipRevision(handle.worker_id)
     try {
-      if (personalInput) {
-        const outcome = await personalInput.send(() => onDispatch?.('entered'))
-        if (outcome.disposition !== 'accepted') throw new CliInputStallError(outcome.disposition, outcome.control_state)
-        onDispatch?.('accepted')
-        return { kind: 'delivered', handle, acceptedState: outcome.control_state, expectedStateChangeRevision: stateChangeRevision }
-      }
       if (authorize) await authorize()
       await this.assertWorkerExecutionPolicy(handle.worker_id, handle.impl)
       await this.requireOriginalCarrier(handle)
       this.assertSynchronousInputDeadline(delivery?.deadline_at ? Date.parse(delivery.deadline_at) : undefined, delivery?.delivery_id)
-      if (this.usesPersonalCarrier(handle)) throw new PersonalExternalInputFailure('not_delivered')
       onDispatch?.('entered')
       await adapter.sendInput(handle, text, { raw, ...delivery })
       onDispatch?.('accepted')
@@ -3015,14 +2824,6 @@ export class WorkerHarness {
         const expired = this.expiredInboxDelivery(item, incarnation.seq)
         if (expired) return expired
 
-        if (item.personalInput || (isExecutableIncarnation(incarnation) && this.usesPersonalCarrier(incarnation))) {
-          if (!item.personalInput || !incarnation.incarnation_id || item.personalInput.incarnationId !== incarnation.incarnation_id
-            || found.worker.task.status === 'closed'
-            || (incarnation.state === 'exited' && (!this.personalInputCallers.has(item.personalInput) || item.raw || item.immediate_redirect))) {
-            throw new PersonalExternalInputFailure('not_delivered')
-          }
-        }
-
         if (isLegacyIncarnation(incarnation)) {
           if (item.allow_terminal_continuation === false) return 'delivered'
           if (item.delivery_id) {
@@ -3081,7 +2882,7 @@ export class WorkerHarness {
         const attempt = await this.attemptInput(adapter, handle, item.text, item.raw, {
           ...deliveryOptions,
           ...(item.immediate_redirect ? { immediate_redirect: true } : {}),
-        }, item.authorize, item.onDispatch, item.personalInput)
+        }, item.authorize, item.onDispatch)
         if (attempt.kind === 'exited') {
           if (item.allow_terminal_continuation === false) return 'delivered'
           if (item.delivery_id) {
@@ -3099,10 +2900,6 @@ export class WorkerHarness {
         }
         return this.settleInputAttempt(workerId, item.text, item.raw, attempt, item)
       }, true)).catch(error => {
-        if (error instanceof PersonalExternalInputFailure) {
-          return { action: 'settled' as const, settlement: 'dead_letter' as const,
-            detail: { reason: 'delivery_attempt_failed', failureReason: error.message, certainty: error.certainty } }
-        }
         if (!(error instanceof WorkerProtectionRefusal)) throw error
         refused ??= error
         if (accepted) return { action: 'settled' as const, settlement: 'delivered' as const }
@@ -3709,9 +3506,6 @@ export class WorkerHarness {
         }
         assertWorkerCarrierProtection(mainline.impl)
 
-        if (item?.personalInput && (mainline.incarnation_id !== item.personalInput.incarnationId
-          || mainline.seq !== sourceSeq || mainline.impl !== sourceImpl)) throw new PersonalExternalInputFailure('not_delivered')
-
         if (mainline.seq !== curSeq || mainline.impl !== curImpl) {
           // 并发窗口:拿锁之前,该 worker 已经被另一次并发触发的接续/切换抢先完成——主线已经
           // 前进到更新的化身(按 (impl, seq) 判定,不能只比 seq,见上面方法注释)。
@@ -3773,7 +3567,6 @@ export class WorkerHarness {
         }
 
         const canResume = adapter.capabilities().revive
-        if (item?.personalInput && !canResume) throw new PersonalExternalInputFailure('not_delivered')
         if (canResume) {
           const expiredBeforeRevive = this.expiredInboxDelivery(item, mainline.seq)
           if (expiredBeforeRevive) return expiredBeforeRevive
@@ -3869,13 +3662,6 @@ export class WorkerHarness {
     item?: InboxItem,
   ): Promise<ContinuationDelivery> {
     this.deps.assertExecutionAdmission?.()
-    const personal = this.usesPersonalCarrier(mainline)
-    const originalTransport = personal ? this.deps.getPersonalExternalWorker?.() : undefined
-    const caller = item?.personalInput && this.personalInputCallers.get(item.personalInput)
-    if (personal && (!caller || !originalTransport || !item?.delivery_id || !item.deadline_at || !item.authorize
-      || item.raw || item.immediate_redirect || item.personalInput?.incarnationId !== mainline.incarnation_id)) {
-      throw new PersonalExternalInputFailure('not_delivered')
-    }
     // P6-B：resume 重验 ready（「已有 running incarnation 不杀，新 resume/handoff 重验」）。
     if (item?.authorize) await item.authorize()
     await this.deps.assertWorkerImplReady?.(mainline.impl)
@@ -3901,7 +3687,7 @@ export class WorkerHarness {
     const expiredAfterInstructions = this.expiredInboxDelivery(item, mainline.seq)
     if (expiredAfterInstructions) return expiredAfterInstructions
     // P6-B §6.5：resume 同样 operation-time 解析连接（revision 变化即拒绝）。
-    const admission = personal ? undefined : await this.deps.admitWorkerConnection?.(mainline.impl, worker.worker_id)
+    const admission = await this.deps.admitWorkerConnection?.(mainline.impl, worker.worker_id)
     const expiredAfterAdmission = this.expiredInboxDelivery(item, mainline.seq)
     if (expiredAfterAdmission) {
       if (admission) void admission.dispose().catch(() => {})
@@ -3912,7 +3698,7 @@ export class WorkerHarness {
     // resume 成功之后再补一次 adapter.sendInput。
     let sourceActivityBaseline: number | undefined
     try {
-      if (!personal) sourceActivityBaseline = await this.establishCliResumeActivityBaseline(worker.worker_id, mainline, adapter)
+      sourceActivityBaseline = await this.establishCliResumeActivityBaseline(worker.worker_id, mainline, adapter)
     } catch (error) {
       // 原生 session 不可读时不伪造 activity；接续本身仍可继续，后续读取再按既有降级处理。
       console.error(`[WorkerHarness] failed to establish native activity baseline for revived worker ${worker.worker_id}#${mainline.seq}:`, error)
@@ -3924,7 +3710,7 @@ export class WorkerHarness {
     }
     let newHandle: IncarnationHandle
     try {
-      if (!personal && mainline.impl !== 'builtin') {
+      if (mainline.impl !== 'builtin') {
         const permissions = await this.currentWorkerPermissions(worker.worker_id, mainline.impl)
         const caps = this.deps.capabilityBundle ? await this.deps.capabilityBundle({ worker_id: worker.worker_id, impl: mainline.impl,
           principal_permissions: permissions ?? undefined }) : EMPTY_CAPABILITY_BUNDLE
@@ -3934,45 +3720,24 @@ export class WorkerHarness {
       }
       if (item?.authorize) await item.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, mainline.impl)
-      let returnedHandle: IncarnationHandle
-      if (personal) {
-        if (!item?.delivery_id || !item.deadline_at || !mainline.incarnation_id || mainline.impl === 'builtin') {
-          throw new PersonalExternalInputFailure('not_delivered')
-        }
-        const { delivery_id, deadline_at } = item
-        returnedHandle = await this.openPersonalContinuation({
-          operation: 'open', impl: mainline.impl, worker_id: worker.worker_id, incarnation_id: incarnationId,
-          source: { kind: 'resume', parent_incarnation_id: mainline.incarnation_id },
-          initial: { kind: 'delivery', delivery_id, text: appendWorkspaceGitObservation(text, workspaceGit) },
-        }, originalTransport, {
-          worker, parent: prevRef, git: gitContext, workspace: boundWorkspace,
-          caller, authorize: item.authorize, deadline: Date.parse(deadline_at), entered: () => item.onDispatch?.('entered'),
-          receiptIsCurrent: async () => {
-            const receipt = await this.inputDeliveryStore.get(worker.worker_id, delivery_id)
-            return receipt?.manager_key === managerKey && receipt.state === 'pending' && receipt.phase === 'continuing'
-              && !receipt.raw && receipt.deadline_at === deadline_at && this.inputDeliveryControllers.get(delivery_id)?.signal.aborted === false
-          },
-        })
-      } else {
-        const resumeOptions: ResumeOptions = {
-          ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
-          workspace_git: gitContext,
-          ...(admission ? { connection_env: admission.env } : {}),
-          ...(admission?.connectionMode ? { connection_mode: admission.connectionMode } : {}),
-          ...await this.executionEnv(mainline.impl, workerContext ?? {}, {
-            kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
-          }),
-          incarnation_id: incarnationId,
-          ...(mainline.impl === 'builtin' ? { workspace_instructions: instructions } : {}),
-        }
-        await this.recheckContinuation(worker.worker_id, mainline.impl, item)
-        returnedHandle = await this.withPersonalLaunch(worker.worker_id, mainline.impl, incarnationId,
-          () => this.recheckContinuation(worker.worker_id, mainline.impl, item), () => {
-            currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
-            item?.onDispatch?.('entered')
-            return adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
-          })
+      const resumeOptions: ResumeOptions = {
+        ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
+        workspace_git: gitContext,
+        ...(admission ? { connection_env: admission.env } : {}),
+        ...(admission?.connectionMode ? { connection_mode: admission.connectionMode } : {}),
+        ...await this.executionEnv(mainline.impl, workerContext ?? {}, {
+          kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
+        }),
+        incarnation_id: incarnationId,
+        ...(mainline.impl === 'builtin' ? { workspace_instructions: instructions } : {}),
       }
+      await this.recheckContinuation(worker.worker_id, mainline.impl, item)
+      const returnedHandle = await this.withPersonalLaunch(worker.worker_id, mainline.impl, incarnationId,
+        () => this.recheckContinuation(worker.worker_id, mainline.impl, item), () => {
+          currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
+          item?.onDispatch?.('entered')
+          return adapter.resume(prevRef, appendWorkspaceGitObservation(text, workspaceGit), resumeOptions)
+        })
       if (returnedHandle.incarnation_id !== undefined && returnedHandle.incarnation_id !== incarnationId) {
         throw new Error(`WorkerHarness.reviveIncarnation: adapter returned mismatched incarnation_id for ${worker.worker_id}`)
       }
@@ -4045,7 +3810,7 @@ export class WorkerHarness {
     })
 
     try {
-      if (!personal) await this.inheritCliNativeActivityCursor(mainline, newHandle, sourceActivityBaseline)
+      await this.inheritCliNativeActivityCursor(mainline, newHandle, sourceActivityBaseline)
     } catch (error) {
       // activity 观测是对已接受接续的补充；缓存暂不可读时仍让新化身继续运行。
       console.error(`[WorkerHarness] failed to inherit native activity cursor for revived worker ${worker.worker_id}#${newHandle.seq}:`, error)
@@ -4067,14 +3832,6 @@ export class WorkerHarness {
         ...uiSnapshotDetail(uiSnapshot),
         ...(turnOutcome ? { turn_id: turnOutcome.turn.turn_id, turn_pending: true } : {}),
       }, revived?.task.status)
-    }
-    if (personal && initialInput?.disposition === 'not_pasted') {
-      return { action: 'settled', settlement: 'dead_letter',
-        detail: { certainty: 'not_delivered', reason: 'delivery_attempt_failed', failureReason: '执行器确认本次接续输入未贴入。' } }
-    }
-    if (personal && initialState === 'exited' && initialInput?.disposition !== 'accepted') {
-      return { action: 'settled', settlement: 'dead_letter',
-        detail: { certainty: 'unknown', reason: 'delivery_attempt_failed', failureReason: '原接续已退出，输入是否送达尚未核实。' } }
     }
     return continuationDelivery(initialInput, initialState, newHandle, replayedConsumed)
   }
@@ -4453,24 +4210,6 @@ export class WorkerHarness {
     }
     if (isLegacyIncarnation(incarnation)) {
       return { kind: 'unavailable', unavailable_reason: 'legacy_without_terminal_snapshot' }
-    }
-    const incarnationId = incarnation.incarnation_id
-    const session = incarnationId && this.personalSessions.get(incarnationId)
-    const authorize = opts?.authorize
-    if (session && authorize) {
-      // Only the original Manager tool carries its live authorization. The history RPC keeps its existing reader.
-      const verify = async () => {
-        const current = await authorize()
-        const selected = opts?.seq === undefined ? mainlineIncarnation(current) : findIncarnationBySeq(current, opts.seq)
-        if (!this.matchesPersonalSession(session, current, selected)) {
-          throw new RuntimeRpcError('NOT_READY', '无法核实原外部 Worker 的当前会话。')
-        }
-      }
-      await verify()
-      const result = await session.transport.call({ operation: 'observe', session_id: session.sessionId }, Date.now() + 5_000)
-      await verify()
-      if (!('terminal' in result)) throw new RuntimeRpcError('NOT_READY', '无法读取原外部 Worker 的当前状态。')
-      return result.terminal
     }
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) {
@@ -7426,27 +7165,8 @@ export class WorkerHarness {
     return this.executeControlOperationLocked(managerKey, worker, source, 'stop', { handoffSupersede: true })
   }
 
-  private async stopOriginalCarrier(handle: IncarnationHandle, adapter: WorkerAdapter, confirmed: Set<string>): Promise<void> {
-    const session = handle.incarnation_id && this.personalSessions.get(handle.incarnation_id)
-    // Keep the original adapter's exact native-handle cleanup for legacy and system installations.
-    const restricted = !session && !!externalExecutionRestriction(handle.impl)
-    let transport: PersonalExternalWorkerTransport | undefined
-    if (handle.impl !== 'builtin' && !restricted) {
-      try { transport = this.deps.getPersonalExternalWorker?.() }
-      catch { throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原个人安装已不能核实，Worker 的退出尚未确认。') }
-    }
-    if (!session && !transport) {
-      await (adapter.stop?.bind(adapter) ?? adapter.kill.bind(adapter))(handle)
-      return
-    }
-    if (!session || !transport || !handle.incarnation_id || handle.impl !== session.handle.impl
-      || handle.worker_id !== session.handle.worker_id || handle.seq !== session.handle.seq || handle.session_ref !== session.handle.session_ref) {
-      throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原外部 Worker 的运行身份无法核实。')
-    }
-    const result = await transport.call({operation:'close',session_id:session.sessionId}, Date.now()+70_000)
-    if (!('stopped' in result) || result.stopped !== true) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原外部 Worker 的整树退出和额度尚未结清。')
-    this.personalSessions.delete(handle.incarnation_id)
-    confirmed.add(handle.incarnation_id)
+  private async stopOriginalCarrier(handle: IncarnationHandle, adapter: WorkerAdapter, _confirmed: Set<string>): Promise<void> {
+    await (adapter.stop?.bind(adapter) ?? adapter.kill.bind(adapter))(handle)
   }
 
   private async executeControlOperationLocked(
@@ -7498,8 +7218,7 @@ export class WorkerHarness {
       } else {
         await this.stopOriginalCarrier(handle, adapter, confirmed)
         for (const fork of worker.incarnations) {
-          if (fork.forked_from === undefined || !isExecutableIncarnation(fork)
-            || (fork.state === 'exited' && (!fork.incarnation_id || !this.personalSessions.has(fork.incarnation_id)))) continue
+          if (fork.forked_from === undefined || !isExecutableIncarnation(fork) || fork.state === 'exited') continue
           const forkAdapter = this.deps.adapters.get(fork.impl)
           if (!forkAdapter) throw new Error(`fork adapter unavailable: ${fork.impl}`)
           try {
@@ -7654,9 +7373,6 @@ export class WorkerHarness {
       for (const fork of found.worker.incarnations) {
         if (fork.forked_from === undefined || !isExecutableIncarnation(fork)) continue
         if (fork.incarnation_id && confirmed?.has(fork.incarnation_id)) continue
-        if (fork.incarnation_id && this.personalSessions.has(fork.incarnation_id)) {
-          return this.settleControlOperation(current, 'unknown', '原外部侧问的进程树退出尚未核实。')
-        }
         if (fork.state === 'exited') continue
         const forkAdapter = this.deps.adapters.get(fork.impl)
         if (!forkAdapter) return this.settleControlOperation(current, 'unknown', `fork adapter unavailable: ${fork.impl}`)
@@ -7914,8 +7630,6 @@ export class WorkerHarness {
     this.deps.assertExecutionAdmission?.()
     interface QueryPrep {
       readonly adapter: WorkerAdapter
-      readonly personal: boolean
-      readonly transport?: PersonalExternalWorkerTransport
       readonly worker: LedgerWorker
       readonly implId: WorkerImplId
       readonly ref: IncarnationRef
@@ -7970,10 +7684,8 @@ export class WorkerHarness {
           'not_started',
         )
       }
-      const personal = this.usesPersonalCarrier(incarnation)
       return {
-        adapter: adapter!, personal, worker: found.worker,
-        transport: personal ? this.deps.getPersonalExternalWorker?.() : undefined,
+        adapter: adapter!, worker: found.worker,
         implId: incarnation.impl,
         ref: {
           worker_id: workerId,
@@ -7991,9 +7703,7 @@ export class WorkerHarness {
     let admission: Awaited<ReturnType<NonNullable<HarnessDeps['admitWorkerConnection']>>> | undefined
     let forkHandle: IncarnationHandle | undefined
     let forkDispatched = false
-    const forkOwner: Pick<WorkerAdapter, 'kill'> = prep.personal
-      ? { kill: handle => this.stopOriginalCarrier(handle, prep.adapter, new Set()) }
-      : prep.adapter
+    const forkOwner: Pick<WorkerAdapter, 'kill'> = prep.adapter
     let forkInstructions: Awaited<ReturnType<typeof captureWorkspaceInstructions>> | undefined
     let forkGit: WorkspaceGitObservation | undefined
     const forkIncarnationId = randomUUID()
@@ -8021,7 +7731,7 @@ export class WorkerHarness {
         capturedAt: this.deps.now(),
         authorize: (file, write) => this.assertWorkerFileAccess(workerId, file, write),
       }, permissions)
-      if (!prep.personal) admission = await this.deps.admitWorkerConnection?.(prep.implId, workerId)
+      admission = await this.deps.admitWorkerConnection?.(prep.implId, workerId)
       const forkOptions: ForkOptions = {
         ...(prep.workspaceId ? { workspace: await this.deps.workspaces.resolveExisting(workerId, prep.workspace, prep.workspaceId) } : {}),
         workspace_git: { worker_id: workerId, incarnation_id: forkIncarnationId, workspace_root: prep.workspace, baseline: forkGit },
@@ -8030,9 +7740,9 @@ export class WorkerHarness {
         establishment_deadline_at: prep.receipt.establishment_deadline_at,
         ...(prep.implId === 'builtin' ? { workspace_instructions: forkInstructions } : {}),
         ...launchConnection(admission),
-        ...(!prep.personal ? await this.executionEnv(prep.implId, workerContext ?? {}, {
+        ...await this.executionEnv(prep.implId, workerContext ?? {}, {
           kind: 'worker', worker_id: workerId, incarnation_id: forkIncarnationId,
-        }) : {}),
+        }),
       }
       if (opts?.authorize) await opts.authorize()
       await this.assertWorkerExecutionPolicy(workerId, prep.implId)
@@ -8045,37 +7755,19 @@ export class WorkerHarness {
         )
       }
       const text = appendWorkspaceGitObservation(question, forkGit)
-      if (prep.personal) {
-        if (prep.implId === 'builtin' || !prep.ref.incarnation_id || !forkOptions.workspace || !forkOptions.workspace_git) {
-          throw new ForkEstablishmentError('fork_create', '无法核实原外部 Worker 的父会话。', 'not_started')
+      const starting = this.withPersonalLaunch(workerId, prep.implId, forkIncarnationId, async () => {
+        await opts?.authorize?.()
+        await this.assertWorkerExecutionPolicy(workerId, prep.implId)
+        if (!isDeepStrictEqual(await this.queryReceiptStore.get(workerId, prep.receipt.query_id), prep.receipt)
+          || Date.parse(this.deps.now()) >= Date.parse(prep.receipt.establishment_deadline_at)) {
+          throw new ForkEstablishmentError('timeout', '侧问已过期或原收据已变化。', 'not_started')
         }
-        const query = prep.receipt.query_id
-        const session = this.openPersonalContinuation({
-          operation: 'open', impl: prep.implId, worker_id: workerId, incarnation_id: forkIncarnationId,
-          source: { kind: 'fork', parent_incarnation_id: prep.ref.incarnation_id, query_id: query },
-          initial: { kind: 'query', query_id: query, text },
-        }, prep.transport, {
-          worker: prep.worker, parent: prep.ref, git: forkOptions.workspace_git, workspace: forkOptions.workspace,
-          deadline: Date.parse(prep.receipt.establishment_deadline_at), caller: opts?.requestCaller, authorize: opts?.authorize,
-          receiptIsCurrent: async () => isDeepStrictEqual(await this.queryReceiptStore.get(workerId, query), prep.receipt),
-          entered: () => { forkDispatched = true },
-        })
-        forkHandle = await this.awaitForkEstablishment(session, forkOwner, remainingMs)
-      } else {
-        const starting = this.withPersonalLaunch(workerId, prep.implId, forkIncarnationId, async () => {
-          await opts?.authorize?.()
-          await this.assertWorkerExecutionPolicy(workerId, prep.implId)
-          if (!isDeepStrictEqual(await this.queryReceiptStore.get(workerId, prep.receipt.query_id), prep.receipt)
-            || Date.parse(this.deps.now()) >= Date.parse(prep.receipt.establishment_deadline_at)) {
-            throw new ForkEstablishmentError('timeout', '侧问已过期或原收据已变化。', 'not_started')
-          }
-        }, () => {
-          currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
-          forkDispatched = true
-          return prep.adapter.fork(prep.ref, text, forkOptions)
-        })
-        forkHandle = await this.awaitForkEstablishment(starting, forkOwner, remainingMs)
-      }
+      }, () => {
+        currentWorkerLaunch()?.bindConnection(admission?.assertCurrent)
+        forkDispatched = true
+        return prep.adapter.fork(prep.ref, text, forkOptions)
+      })
+      forkHandle = await this.awaitForkEstablishment(starting, forkOwner, remainingMs)
       if (forkHandle.incarnation_id !== undefined && forkHandle.incarnation_id !== forkIncarnationId) {
         throw new Error('adapter returned a fork handle with a mismatched incarnation_id')
       }

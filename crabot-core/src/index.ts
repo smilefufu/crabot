@@ -8,9 +8,6 @@
 
 import { spawn, ChildProcess } from 'node:child_process'
 import crypto from 'node:crypto'
-import { parsePersonalExternalWorkerRequest, parsePersonalExternalWorkerResult } from 'crabot-shared/dist/personal-external-worker.js'
-import type { UserExternalWorkerControl } from './user-external-worker-control.js'
-import { PersonalExternalWorkerSourceChecks, type VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
 import type { AdminManagedCodexApprovalResult, VerifyManagedCodexHumanResult,
   VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
 import http from 'node:http'
@@ -253,7 +250,6 @@ export interface ModuleManagerOptions {
   agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
   agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
-  agentUserExternalWorker?: UserExternalWorkerControl
   agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
   agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
   confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
@@ -509,8 +505,6 @@ export class ModuleManager {
   private readonly agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
   private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
   private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
-  private readonly agentUserExternalWorker?: UserExternalWorkerControl
-  private readonly personalWorkerSources = new PersonalExternalWorkerSourceChecks()
   private readonly agentWorkerTerminalBroker?: import('./execution-agent-worker-terminal-broker.js').ExecutionAgentWorkerTerminalBroker
   private readonly agentManagedCodexBroker?: import('./execution-agent-managed-codex-broker.js').ExecutionAgentManagedCodexBroker
 
@@ -535,9 +529,6 @@ export class ModuleManager {
     this.agentScheduleBroker = options.agentScheduleBroker
     this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
     this.agentBuiltinFileBroker = options.agentBuiltinFileBroker
-    if (this.useIpc && this.observeUserSandboxProtection && !this.observeExecutionProtection) {
-      this.agentUserExternalWorker = options.agentUserExternalWorker
-    }
     this.agentWorkerTerminalBroker = options.agentWorkerTerminalBroker
     this.agentManagedCodexBroker = options.agentManagedCodexBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
@@ -593,7 +584,6 @@ export class ModuleManager {
     this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
     this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
     this.registerMethod('agent_builtin_file', this.handleAgentBuiltinFile.bind(this))
-    this.registerMethod('agent_user_external_worker', this.handleAgentUserExternalWorker.bind(this))
     this.registerMethod('agent_worker_terminal', this.handleAgentWorkerTerminal.bind(this))
     this.registerMethod('agent_managed_codex_session', this.handleAgentManagedCodexSession.bind(this))
     this.registerMethod('admin_managed_codex_approval', this.handleAdminManagedCodexApproval.bind(this))
@@ -739,17 +729,12 @@ export class ModuleManager {
     this.startAutoStartModules().catch(console.error)
   }
 
-  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, envelopeId?: string): Promise<unknown> {
-    const originalPermissionRead = this.personalWorkerSources.read(envelopeId, runtimeChild, call)
-    if (originalPermissionRead) return originalPermissionRead
-    if (call.method === 'agent_user_external_worker' && call.target !== this.config.port) {
-      throw new RuntimeRpcError('FORBIDDEN', '个人外部 Worker 只接受原 Agent 到 Core 的直接请求。')
-    }
+  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, _envelopeId?: string): Promise<unknown> {
     if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
       throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
     }
     if (call.method === 'verify_managed_codex_human' || call.method === 'verify_managed_codex_worker'
-      || call.method === 'verify_user_sandbox_human' || call.method === 'verify_user_external_worker_source') {
+      || call.method === 'verify_user_sandbox_human') {
       throw new RuntimeRpcError('FORBIDDEN', '固定 Core 连接的核验入口不可由模块转发。')
     }
     if (call.method === 'get_local_user_sandbox_status') {
@@ -761,7 +746,7 @@ export class ModuleManager {
       return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'agent_worker_terminal' || call.method === 'get_execution_protection_status'
-          || call.method === 'agent_user_external_worker' || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
+          || call.method === 'agent_managed_codex_session' || call.method === 'admin_managed_codex_approval' || call.method === 'verify_admin_chat_execution_ready'
           || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting') ? { runtimeChild } : {}),
       })
     }
@@ -865,7 +850,7 @@ export class ModuleManager {
       )),
     )
     await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain(), this.agentBuiltinShellBroker?.drain(),
-      this.agentBuiltinFileBroker?.drain(), this.agentWorkerTerminalBroker?.drain(), this.agentManagedCodexBroker?.drain(), this.agentUserExternalWorker?.drain()])
+      this.agentBuiltinFileBroker?.drain(), this.agentWorkerTerminalBroker?.drain(), this.agentManagedCodexBroker?.drain()])
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -1074,53 +1059,6 @@ export class ModuleManager {
     if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
     const { state, current, workAllowed } = this.agentExecutionCaller(context)
     return broker.call(state, params, current, workAllowed)
-  }
-
-  private async handleAgentUserExternalWorker(params: unknown, context?: RpcHandlerContext) {
-    if (!this.observeUserSandboxProtection || this.observeExecutionProtection) {
-      throw new RuntimeRpcError('FORBIDDEN', '此安装不提供个人外部 Worker 执行入口。')
-    }
-    const { state, current, workAllowed } = this.agentExecutionCaller(context, true)
-    const request = parsePersonalExternalWorkerRequest(params)
-    const control = this.agentUserExternalWorker
-    if (!control) throw new RuntimeRpcError('NOT_READY', '尚未核实本机外部 Worker 的工具沙盒、进程树资源保护和退出回收。请查看管理后台的执行保护状态。')
-    if (request.operation === 'open' || request.operation === 'input') workAllowed()
-    const sessionId = request.operation === 'open' ? crypto.randomUUID() : request.session_id
-    const verifySource = request.operation === 'open' || request.operation === 'input'
-      ? this.originalWorkerSource(request, state.child, context!.authorizationBearer!, current) : undefined
-    const result = await control.call(state, request, current, workAllowed, sessionId, verifySource)
-    try { current() } catch (error) {
-      if (request.operation === 'observe') throw error
-      throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原 Agent 已更换，无法向原会话确认这次操作的结果。')
-    }
-    const reply = parsePersonalExternalWorkerResult(request, result)
-    if ('session_id' in reply && reply.session_id !== sessionId) {
-      throw new RuntimeRpcError('OUTCOME_UNKNOWN', '执行设施未返回原会话的结果，请从原任务查看状态。')
-    }
-    return reply
-  }
-
-  private originalWorkerSource(request: ReturnType<typeof parsePersonalExternalWorkerRequest>, child: ChildProcess, bearer: string,
-    current: () => void): VerifyPersonalWorkerSource {
-    const agent = this.modules.get('crabot-agent'), peer = this.runtimePeers.get(child)
-    const admin = this.modules.get('admin-web'), adminChild = this.processes.get('admin-web')
-    const adminPeer = adminChild && this.runtimePeers.get(adminChild)
-    return async (action, permission, signal, presence) => {
-      if (!agent || !peer || !admin || !adminChild || !adminPeer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
-      const verifyAdmin = this.protectedChildRuntime('admin-web', adminChild).assertCurrent
-      const assertPeers = () => {
-        current()
-        verifyAdmin()
-        if (!adminChild.connected || this.modules.get('crabot-agent') !== agent || this.runtimePeers.get(child) !== peer
-          || this.modules.get('admin-web') !== admin || this.runtimePeers.get(adminChild) !== adminPeer) {
-          throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台已经换代。')
-        }
-      }
-      return this.personalWorkerSources.verify(request, action, permission, { child, bearer, adminPort: admin.port, current: assertPeers,
-        readAdmin: (call, timeout) => adminPeer.call(call, timeout),
-        askAgent: (params, timeout) => peer.call({ target: agent.port, source: 'module-manager', method: 'verify_user_external_worker_source', params }, timeout),
-      }, signal, presence)
-    }
   }
 
   private async handleAgentWorkerTerminal(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared/dist/agent-worker-terminal.js').AgentWorkerTerminalResult> {
@@ -5623,13 +5561,7 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
-    if (ipc && moduleId === 'crabot-agent' && this.agentUserExternalWorker) {
-      const revoke = () => this.agentUserExternalWorker?.revokeOwner(childState)
-      if (proc.connected) proc.once('disconnect', revoke)
-      else revoke()
-    }
     if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
-      || (this.agentUserExternalWorker && moduleId === 'admin-web' && runtime.module_type === 'admin' && !runtime.is_installed)
       || ((this.agentWorkerTerminalBroker || this.agentManagedCodexBroker || this.observeUserSandboxProtection) && moduleId === 'crabot-agent')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
@@ -5973,7 +5905,6 @@ export class ModuleManager {
       this.agentBuiltinFileBroker?.revokeOwner(state)
       this.agentWorkerTerminalBroker?.revokeOwner(state)
       this.agentManagedCodexBroker?.revokeOwner(state)
-      this.agentUserExternalWorker?.revokeOwner(state)
     }
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true
@@ -6434,6 +6365,27 @@ export function filterChannelInheritedEnv(env: NodeJS.ProcessEnv): Record<string
     }
   }
   return filtered
+}
+
+/** Resolves the personal/development execution readiness check used by Core's verify_execution_ready handler. */
+export function resolvePersonalExecutionReadyCheck(
+  crabotRoot: string,
+  dataDir: string,
+  deps: {
+    selectedHostInstallation?: (root: string, dir: string) => unknown
+    isDevelopmentTree?: (root: string) => boolean
+  } = {},
+): (() => Promise<void>) | undefined {
+  const isSelected = deps.selectedHostInstallation
+    ?? ((root: string, dir: string) => require('../../scripts/lib/system-host-execution.cjs').selectedHostInstallation(root, dir))
+  const isDev = deps.isDevelopmentTree
+    ?? ((root: string) => require('../../scripts/lib/development-environment.mjs').isDevelopmentTree(root))
+  if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) return undefined
+  return async () => {
+    if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) {
+      throw new Error('当前个人安装无法核验。')
+    }
+  }
 }
 
 // 默认导出

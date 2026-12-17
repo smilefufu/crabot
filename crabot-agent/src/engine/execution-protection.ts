@@ -16,9 +16,16 @@ export function requiresManagedWork(): boolean {
   return require('../../../scripts/lib/system-host-execution.cjs').requiresManagedWork(coreRoot)
 }
 
-export function installedPersonalExecutionPlatform(): NodeJS.Platform | undefined {
+export function isSelectedPersonalRelease(): boolean {
   const { selectedHostInstallation } = require('../../../scripts/lib/system-host-execution.cjs')
-  if (selectedHostInstallation(coreRoot)) return process.platform
+  return !!selectedHostInstallation(coreRoot)
+}
+
+export function installedPersonalExecutionPlatform(): NodeJS.Platform | undefined {
+  const { isDevelopmentTree } = require('../../../scripts/lib/development-environment.mjs')
+  if (isSelectedPersonalRelease() || (!requiresManagedSystemExecution() && isDevelopmentTree(coreRoot))) {
+    return process.platform
+  }
 }
 
 /** Local refusal; never a Provider outage or a reason for lossy context recovery. */

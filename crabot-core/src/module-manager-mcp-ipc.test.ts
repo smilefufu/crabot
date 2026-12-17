@@ -11,19 +11,6 @@ it.each([
     params: { operation: 'cancel', preparation_id: 'a0000000-0000-4000-8000-000000000001' }, result: { cancelled: true } },
   { method: 'agent_worker_terminal', brokerOption: 'agentWorkerTerminalBroker',
     params: { operation: 'close', terminal_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
-  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker',
-    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
-  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'system',
-    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { failed: true, code: 'FORBIDDEN' } },
-  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'no-native-facility',
-    params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' },
-    result: { failed: true, code: 'NOT_READY', message: expect.stringContaining('进程树资源保护和退出回收。请查看管理后台的执行保护状态。') } },
-  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'new-handle',
-    params: { operation: 'open', worker_id: 'original-worker', incarnation_id: 'b0000000-0000-4000-8000-000000000001', impl: 'codex', source: { kind: 'spawn' } },
-    result: { session_ref: 'fixed-provider-ref' } },
-  { method: 'agent_user_external_worker', brokerOption: 'agentUserExternalWorker', scenario: 'wrong-handle',
-    params: { operation: 'open', worker_id: 'original-worker', incarnation_id: 'b0000000-0000-4000-8000-000000000001', impl: 'codex', source: { kind: 'spawn' } },
-    result: { failed: true, code: 'OUTCOME_UNKNOWN' } },
   { method: 'agent_managed_codex_session', brokerOption: 'agentManagedCodexBroker',
     params: { operation: 'close', session_id: 'a0000000-0000-4000-8000-000000000001' }, result: { stopped: true } },
 ])('binds $method to the original native Agent child and rejects old authorization after stop', async exchange => {
@@ -56,8 +43,7 @@ it.each([
   }), revokeDesktopPreparation: vi.fn(), revokeOwner: vi.fn(), drain: vi.fn(async () => {}) }
   const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.2 }, data,
     { transport: 'ipc', [exchange.brokerOption]: exchange.scenario === 'no-native-facility' ? undefined : broker,
-      ...(exchange.scenario === 'system' ? { observeExecutionProtection: vi.fn(), agentWorkerTerminalBroker: broker }
-        : exchange.method === 'agent_user_external_worker' ? { observeUserSandboxProtection: vi.fn() } : {}) }) as any
+      ...(exchange.scenario === 'system' ? { observeExecutionProtection: vi.fn(), agentWorkerTerminalBroker: broker } : {}) }) as any
   mm.modules.set('crabot-agent', { module_id: 'crabot-agent', module_type: 'agent',
     entry: `"${process.execPath}" "${childEntry}"`, cwd: data, env: {}, port: 19998,
     auto_start: false, auto_restart: false, skip_health_check: false, start_priority: 1, status: 'stopped' })
@@ -93,25 +79,3 @@ it.each([
     await mm.stop();await fs.rm(data, { recursive: true, force: true })
   }
 }, 10000)
-
-it('keeps the personal external Worker control private to the original personal Core even with a facility injected', async () => {
-  const data = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-personal-control-mode-'))
-  const facility = { call: vi.fn(), revokeOwner: vi.fn(), drain: vi.fn(async () => {}) }
-  try {
-    for (const observeExecutionProtection of [undefined, vi.fn()]) {
-      const mm = new ModuleManager({ port: 19999, modules: [], shutdown_timeout: 0.2 }, data,
-        { transport: 'ipc', agentUserExternalWorker: facility, observeUserSandboxProtection: vi.fn(), observeExecutionProtection }) as any
-      try {
-        const params = { operation: 'observe', session_id: 'a0000000-0000-4000-8000-000000000001' }
-        await expect(mm.dispatchRuntimeCall({ target: 20001, method: 'agent_user_external_worker', source: 'crabot-agent', params }))
-          .rejects.toHaveProperty('code', 'FORBIDDEN')
-        await expect(mm.dispatchRuntimeCall({ target: 20001, method: 'verify_user_external_worker_source', source: 'module-manager', params: {} }))
-          .rejects.toHaveProperty('code', 'FORBIDDEN')
-        const fake = { moduleId: 'crabot-agent', pid: process.pid }
-        await expect(mm.dispatchRuntimeCall({ target: 19999, method: 'agent_user_external_worker', source: 'crabot-agent',
-          metadata: { authorizationBearer: 'test-only' }, params }, undefined, fake)).rejects.toHaveProperty('code', 'FORBIDDEN')
-        expect(facility.call).not.toHaveBeenCalled()
-      } finally { await mm.stop() }
-    }
-  } finally { await fs.rm(data, { recursive: true, force: true }) }
-})

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import ModuleManager from './index.js'
+import ModuleManager, { resolvePersonalExecutionReadyCheck } from './index.js'
 
 const fixtures: Array<{ mm: any; directory: string }> = []
 afterEach(async () => {
@@ -78,5 +78,34 @@ describe('Core Agent current execution-protection proof',()=>{
   it('does not clear an existing management-only cutover gate',async()=>{
     const f=fixture();f.mm.managementOnly=true
     await expect(f.call()).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'});expect(f.verify).not.toHaveBeenCalled()
+  })
+  it('enables verify_execution_ready in development tree mode and rechecks if development mode disappears', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-dev-execution-proof-'))
+    let dev = false
+    const disabled = resolvePersonalExecutionReadyCheck('/repo', directory, {
+      selectedHostInstallation: () => null,
+      isDevelopmentTree: () => dev,
+    })
+    expect(disabled).toBeUndefined()
+    dev = true
+    const assertExecutionReady = resolvePersonalExecutionReadyCheck('/repo', directory, {
+      selectedHostInstallation: () => null,
+      isDevelopmentTree: () => dev,
+    })
+    const mm = new ModuleManager({ modules: [], shutdown_timeout: 0.1 }, directory, { assertExecutionReady }) as any
+    const child = { exitCode: null as number | null, signalCode: null as string | null }
+    const record = { token: 'dev-agent-token', child, revoked: false }
+    mm.runtimeBearers.set('crabot-agent', record)
+    mm.processes.set('crabot-agent', child)
+    const handler = mm.methodHandlers.get('verify_execution_ready')
+    try {
+      await expect(handler({}, { authorizationBearer: record.token })).resolves.toEqual({ ready: true })
+      dev = false
+      await expect(handler({}, { authorizationBearer: record.token })).rejects.toMatchObject({ code: 'SERVICE_UNAVAILABLE' })
+    } finally {
+      mm.processes.clear(); mm.runtimeBearers.clear()
+      await mm.stop()
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
   })
 })

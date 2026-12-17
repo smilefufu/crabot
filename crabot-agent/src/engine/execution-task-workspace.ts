@@ -10,7 +10,9 @@ export async function bindExecutionTaskWorkspace(cwd: string, worker_id?: string
   const invalid = () => new Error('TASK_WORKSPACE_UNVERIFIED')
   if (!worker_id) throw invalid()
   const data = getDataRootDir()
-  const installedMac = process.platform === 'darwin' && installedPersonalExecutionPlatform() === 'darwin'
+  const coreRoot = path.resolve(__dirname, '../../..')
+  const { isDevelopmentTree } = require('../../../scripts/lib/development-environment.mjs')
+  const installedMac = process.platform === 'darwin' && installedPersonalExecutionPlatform() === 'darwin' && !isDevelopmentTree(coreRoot)
   let root = path.join(data, 'workspaces')
   if (installedMac) {
     if (path.basename(cwd) !== worker_id) throw invalid()

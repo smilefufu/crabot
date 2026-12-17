@@ -237,7 +237,6 @@ describe('manager bootstrap（P5 Task 1）', () => {
       const owner = deps.getPersonalWorkerPresences!()!
       expect(owner).toBeDefined()
       expect(deps.getPersonalWorkerPresences!()).toBe(owner)
-      expect(deps.getPersonalExternalWorker?.()).toBeUndefined()
       const originalTerminal = vi.spyOn(owner, 'verifiedTerminal').mockResolvedValue(null)
       for (const impl of ['codex', 'claude-code'] as const) {
         const { tmux } = stack.adapters.get(impl)! as unknown as { tmux: import('../../src/workers/tmux/driver.js').TmuxDriver }
@@ -265,6 +264,25 @@ describe('manager bootstrap（P5 Task 1）', () => {
       expect(start).not.toHaveBeenCalled()
       expect(await read()).toBeUndefined()
     } finally { await stack.dispose() }
+  })
+
+  it('uses development tree mode for installedPersonalExecutionPlatform and PersonalWorkerPresences when product requirement is absent', async () => {
+    vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    vi.spyOn(executionProtection, 'isSelectedPersonalRelease').mockReturnValue(false)
+    vi.stubEnv('CRABOT_DEV', 'true')
+    vi.stubEnv('CRABOT_PRODUCT_REQUIRED', '')
+    expect(executionProtection.installedPersonalExecutionPlatform()).toBe(process.platform)
+    const stack = buildManagerStack(makeDeps({ assertExecutionAdmission: vi.fn(), assertExecutionProtectionReady: vi.fn(async () => {}),
+      coreRuntimeBearer: () => 'dev-agent' }))
+    try {
+      const deps = (stack.harness as unknown as { deps: HarnessDeps }).deps
+      expect(deps.getPersonalWorkerPresences?.()).toBeDefined()
+      vi.stubEnv('CRABOT_PRODUCT_REQUIRED', '1')
+      expect(executionProtection.installedPersonalExecutionPlatform()).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+      await stack.dispose()
+    }
   })
 
   it('keeps the group Memory fallback when refreshing an unchanged Worker authority', async () => {

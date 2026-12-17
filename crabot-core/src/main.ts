@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
  * Module Manager 入口文件
  */
 
-import ModuleManager from './index.js'
+import ModuleManager, { resolvePersonalExecutionReadyCheck } from './index.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { homedir } from 'node:os'
@@ -34,7 +34,7 @@ async function main(): Promise<void> {
   const DATA_DIR = process.env.DATA_DIR
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
   const host = require('../../scripts/lib/system-host-execution.cjs')
-  const personal = !managedSystem && host.selectedHostInstallation(CRABOT_ROOT, DATA_DIR)
+  const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const managedGeneration = process.env.CRABOT_INSTANCE_GENERATION
   const locks = require('../../scripts/lib/cli-lock.mjs')
   let startupLock: string | undefined
@@ -79,7 +79,6 @@ async function main(): Promise<void> {
   // 前置到 PATH，让 agent shell 的 python3/pip3 落到实例 venv 而非系统 python。
   // uv 不可用或创建失败时返回 null，保持原 PATH（等价历史行为）。
   const { loadProductRuntime, productEnvironment } = require('../../scripts/lib/product-runtime.cjs')
-  const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const productRuntime = isDevelopmentTree(CRABOT_ROOT) ? null : loadProductRuntime(CRABOT_ROOT, { required: process.env.CRABOT_PRODUCT_REQUIRED === '1' })
   if (productRuntime) Object.assign(process.env, productEnvironment(productRuntime, DATA_DIR))
   const agentVenvPath = managedSystem ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
@@ -215,9 +214,10 @@ async function main(): Promise<void> {
     agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem)
-      : personal ? async () => {
-        if (!host.selectedHostInstallation(CRABOT_ROOT, DATA_DIR)) throw new Error('当前个人安装无法核验。')
-      } : undefined,
+      : resolvePersonalExecutionReadyCheck(CRABOT_ROOT, DATA_DIR, {
+        selectedHostInstallation: host.selectedHostInstallation,
+        isDevelopmentTree,
+      }),
     allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,

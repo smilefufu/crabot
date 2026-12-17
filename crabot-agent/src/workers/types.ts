@@ -1,7 +1,17 @@
 import type { WorkspaceRelocationIncarnation, WorkerProcessIdentity } from 'crabot-shared'
 import type { ModelFormat } from 'crabot-shared'
-import type { PersonalInputResult, WorkerContractState, WorkerTerminalView } from 'crabot-shared/dist/personal-external-worker.js'
-export type { WorkerContractState, WorkerTerminalView } from 'crabot-shared/dist/personal-external-worker.js'
+
+export type WorkerContractState = 'running' | 'idle' | 'exited'
+export type WorkerTerminalView =
+  | { kind: 'live_terminal'; text: string; captured_at: string }
+  | { kind: 'final_terminal'; text: string; captured_at: string }
+  | { kind: 'headless_text'; text: string; captured_at?: string }
+  | { kind: 'unavailable'; unavailable_reason: string }
+
+export interface PersonalInputResult {
+  readonly control_state: 'running' | 'waiting_text' | 'waiting_action' | 'exited'
+  readonly disposition: 'accepted' | 'not_pasted' | 'pending_in_ui'
+}
 import type { ToolDefinition, LLMAdapter } from '../engine/index.js'
 import type { LLMThinkingConfig } from '../engine/llm-adapter-types.js'
 import type { Resolvable } from '../engine/types.js'

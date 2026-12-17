@@ -213,3 +213,5 @@ export type { WorkspaceInterruptedExecutionAuthorityParams, WorkspaceInterrupted
 export { RuntimeRpcPeer, RuntimeRpcError, getProcessRpcPeer, type RuntimeRpcCall } from './runtime-rpc.js'
 
 export { mountChannel, type ChannelService, type ChannelPluginContext } from './channel-plugin.js'
+
+export const CODEX_ADMIN_PROVIDER_KEY_ENV = 'CRABOT_WORKER_ADMIN_PROVIDER_KEY'

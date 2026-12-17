@@ -20,7 +20,6 @@
  */
 
 import { AsyncMutex } from '../async-mutex'
-import type { PersonalInputResult } from 'crabot-shared/dist/personal-external-worker.js'
 import type { LegacyContinuationAuth } from './legacy-continuation-auth.js'
 
 export type InboxSettlement = 'delivered' | 'dead_letter'
@@ -63,11 +62,6 @@ export interface InboxItem {
   readonly shouldDeliver?: () => boolean | Promise<boolean>
   /** Host-only current caller check; pending human inputs are never replayed after restart. */
   readonly authorize?: () => Promise<void>
-  /** Only this live process can submit the original receipt to its original Core session. */
-  readonly personalInput?: {
-    readonly incarnationId?: string
-    send(entered: () => void): Promise<PersonalInputResult>
-  }
   /** Prevent a producer retry from enqueueing the same durable item twice in one process. */
   readonly dedupe_key?: string
   /** Opaque, in-process-only authorization for one legacy continuation. */
