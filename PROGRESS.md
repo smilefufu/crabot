@@ -1,5 +1,13 @@
 # Crabot 项目进度
 
+### Windows Job 证明排除 console host 子进程（2026-12-17，已部署）
+
+- 事故：12-17 桌面启动报 `CRABOT_PREFLIGHT_FAILED`。直接诱因是 D: 仅剩 0.48GB 时 admin-web 运行 2.5 天后 Zone OOM，MM 以 `0xC0000409` 异常退出。根因是 12-10 Job 证明条件 `listChildProcessIds(root_pid) === []` 在 Windows 恒不成立（控制台子进程必带 `conhost.exe`），所有记录都拿不到证明，非交互预检无法自动收口。
+- 修复 `069d132a`（小改动直推）：证明判定只忽略 `conhost.exe`（大小写不敏感），其他子进程或身份读取失败仍 fail-closed；单测矩阵 + Windows 真实 IPC 记录断言。Spec `2026-12-17-windows-job-proof-console-host-design.md`、`protocol-module-manager` v0.2.16（`crabot-docs` `2baa1d3`）。
+- 部署：从 `069d132a` 构建 `0.1.0-desktop.53-local` 未签名候选（EXE 564,987,161 B，sha256 `3d334ff10e14d49314e269a04a39cfcd2421fda1b8ba794dff3d23e6cf775339`，位于 `.desktop-build/manual-53/installer-dist/distribution/`），停止实例与 GUI 后静默安装。
+- 验收：安装后 4 条记录均带完整证明；`taskkill /F` 杀 MM 留下 4 条带证明残留，`crabot start -d` 非交互自动清除全部记录并启动成功，四模块 running、Admin 200。
+- 已知既有失败：`module-manager-ipc` 的 “pins local control calls…” 在主干的当前环境同样失败（pinned control 复核），与本次无关。
+
 ### 通用 Channel Onboarding 协议与近期通道修复（2026-12-14 至 12-15，PR #303 已合并）
 
 - PR [#303](https://github.com/smilefufu/crabot/pull/303)（merge `ad72a86f`，`@claude` Approve 后自动合并）：依据 `crabot-docs` `702dd71`（Spec `2026-12-15-generic-channel-onboarding-design.md`、`crabot-module-spec v0.2.1`、`base-protocol v0.2.19`、`protocol-admin v0.5.25`），升级 `onboarding_methods[].params_schema` 前后端渲染/校验与 `finishResult.authorized_identity` 通用自动认主及 fail-closed 冲突保护，移除 `crabot-admin` 飞书硬编码并迁移主仓 `crabot-channel-feishu`（已升版至 `0.1.4` 打包就绪，待发布 npm/npmmirror）。
