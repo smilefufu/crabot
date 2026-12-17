@@ -84,6 +84,8 @@ async function fixture(t) {
   const { linuxUserLifecycle } = await import(pathToFileURL(join(lib, 'linux-user-lifecycle.mjs')))
   state.open = () => linuxUserLifecycle(source, data)
   state.prepareReadback = async () => {
+    const lstat = fs.lstatSync
+    t.mock.method(fs, 'lstatSync', (file, ...args) => file === payload ? {} : lstat(file, ...args))
     copyFileSync(new URL('../user-sandbox-readback.mjs', import.meta.url), join(lib, 'user-sandbox-readback.mjs'))
     mkdirSync(join(dir, 'crabot-shared/dist'), { recursive: true })
     write('../../crabot-shared/dist/execution-protection-status.js', 'export const isExecutionProtectionStatus=()=>true')
@@ -100,12 +102,16 @@ async function fixture(t) {
     copyFileSync(new URL('../../desktop/start-core.mjs', import.meta.url), join(desktop, 'start-core.mjs'))
     write('mode.mjs', 'export const detectMode=()=>"user"')
     write('version-maintenance.mjs', 'export const assertVersionMaintenanceAllowsStart=()=>{}')
-    write('core-preparation.mjs', 'export const prepareCoreEnvironment=undefined,applyStartupMigrations=undefined')
-    write('web-port.mjs', 'export const resolveWebPort=undefined,isLoopbackListenHost=undefined')
-    write('core-preflight.mjs', 'export const runCorePreflight=undefined')
-    write('background-core.mjs', 'export const launchBackgroundCore=undefined')
-    const lstat = fs.lstatSync
-    t.mock.method(fs, 'lstatSync', (file, ...args) => file === payload ? {} : lstat(file, ...args))
+    mkdirSync(join(source, 'crabot-core/dist'), { recursive: true })
+    for (const entry of ['orphan-recovery-preflight.js', 'main.js']) writeFileSync(join(source, 'crabot-core/dist', entry), '')
+    write('core-preparation.mjs', `export const prepareCoreEnvironment=opts=>{
+      f.prepared=opts;return {env:{},runtime:{executables:{node:process.execPath}},managed:true}
+    },applyStartupMigrations=()=>f.steps.push('migrate')`)
+    write('web-port.mjs', 'export const resolveWebPort=({defaultPort})=>({port:defaultPort}),isLoopbackListenHost=()=>true')
+    write('core-preflight.mjs', 'export const runCorePreflight=()=>{f.steps.push("preflight");return {exitCode:0}}')
+    write('background-core.mjs', `export const launchBackgroundCore=opts=>{
+      f.steps.push('launch'); f.launched={...opts,lock:f.writer}; return {ready:true}
+    }`)
     const { startDesktopCore } = await import(pathToFileURL(join(desktop, 'start-core.mjs')))
     return startDesktopCore({ root: source, dataDir: data, source: {} })
   }
@@ -114,7 +120,7 @@ async function fixture(t) {
 
 test('the sandbox indicator follows the selected Root copy only, without an extra service request', async t => {
   const f = await fixture(t)
-  await f.desktop()
+  await (await f.open()).start()
   const read = await f.prepareReadback()
   const calls = f.calls.length
   f.reads = 0
@@ -290,17 +296,17 @@ test('an idle desktop observation never authorizes stopping a later start', asyn
   assert.ok(f.calls.every(c => c.method === 'get_core'))
 })
 
-test('desktop prepares its login under the data lock, then hands startup to the same original owner exactly once', async t => {
-  const f = await fixture(t), dispatch = f.call
-  f.call = async cmd => {
-    if (cmd.method === 'start_core') {
-      assert.equal(f.initializedWithLock, 'writer')
-      assert.equal(f.writer, null)
-      assert.equal(f.locked, join(f.data, 'user-sandbox'))
-    }
-    return dispatch(cmd)
-  }
-  assert.deepEqual(await f.desktop(), { ready: true, record: f.record })
-  assert.equal(f.calls.filter(c => c.method === 'start_core').length, 1)
-  assert.equal(f.locked, null)
+test('personal desktop starts the selected local Core under the data lock without a Root request', async t => {
+  const f = await fixture(t)
+  f.steps = []
+  assert.deepEqual(await f.desktop(), { ready: true })
+  assert.equal(f.initializedWithLock, 'writer')
+  assert.equal(f.prepared.source.CRABOT_PRODUCT_REQUIRED, '1')
+  assert.deepEqual(f.steps, ['preflight', 'migrate', 'launch'])
+  assert.equal(f.launched.root, f.source)
+  assert.equal(f.launched.dataDir, f.data)
+  assert.equal(f.launched.webPort, 3000)
+  assert.equal(f.launched.lock, 'writer')
+  assert.equal(f.writer, null)
+  assert.deepEqual(f.calls, [])
 })

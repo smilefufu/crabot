@@ -17,8 +17,6 @@ export function requiresManagedWork(): boolean {
 }
 
 export function installedPersonalExecutionPlatform(): NodeJS.Platform | undefined {
-  if (process.platform === 'darwin'
-    && require('../../../scripts/lib/mac-app-binding.cjs').macAppPathForCore(coreRoot)) return 'darwin'
   const { selectedHostInstallation } = require('../../../scripts/lib/system-host-execution.cjs')
   if (selectedHostInstallation(coreRoot)) return process.platform
 }

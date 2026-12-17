@@ -21,7 +21,6 @@ import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
 import { connectExecutionControl } from './execution-control-client.js'
 import { ExecutionDomainRetirementClient } from './execution-domain-retirement-client.js'
 import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
-import { unpreparedUserSandbox } from './user-sandbox-startup.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
@@ -34,19 +33,15 @@ async function main(): Promise<void> {
   const PORT_OFF = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
   const DATA_DIR = process.env.DATA_DIR
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
-  const userSandbox = managedSystem ? undefined : unpreparedUserSandbox(CRABOT_ROOT, DATA_DIR)
-  if (userSandbox?.closeWindowsUserSandboxSetting) process.once('exit', userSandbox.closeWindowsUserSandboxSetting)
+  const host = require('../../scripts/lib/system-host-execution.cjs')
+  const personal = !managedSystem && host.selectedHostInstallation(CRABOT_ROOT, DATA_DIR)
   const managedGeneration = process.env.CRABOT_INSTANCE_GENERATION
   const locks = require('../../scripts/lib/cli-lock.mjs')
-  let macWork: Awaited<ReturnType<NonNullable<NonNullable<typeof userSandbox>['bindMacInstallation']>>>
   let startupLock: string | undefined
   if (managedGeneration) {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
       root: CRABOT_ROOT, dataDir: DATA_DIR, generation: managedGeneration,
     })
-    await userSandbox?.bindWindowsInstallation?.(managedGeneration)
-    macWork = await userSandbox?.bindMacInstallation?.(managedGeneration)
-    if (userSandbox?.closeMacAccount) process.once('exit', userSandbox.closeMacAccount)
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
     fs.mkdirSync(DATA_DIR, { recursive: true })
@@ -87,13 +82,13 @@ async function main(): Promise<void> {
   const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const productRuntime = isDevelopmentTree(CRABOT_ROOT) ? null : loadProductRuntime(CRABOT_ROOT, { required: process.env.CRABOT_PRODUCT_REQUIRED === '1' })
   if (productRuntime) Object.assign(process.env, productEnvironment(productRuntime, DATA_DIR))
-  const agentVenvPath = managedSystem || userSandbox ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
+  const agentVenvPath = managedSystem ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
   if (agentVenvPath && !productRuntime) {
     process.env.PATH = agentVenvPath
   }
 
   // 加载环境变量文件（统一从根目录 .env 读取）
-  const envFiles = managedSystem || userSandbox?.bindProtectedWork || isDevelopmentTree(CRABOT_ROOT) ? [] : [
+  const envFiles = managedSystem || isDevelopmentTree(CRABOT_ROOT) ? [] : [
     path.join(CRABOT_ROOT, '.env'),
   ]
   let envLoaded = false
@@ -146,7 +141,7 @@ async function main(): Promise<void> {
   }
 
   const { preparedMemoryPython } = require('../../scripts/lib/memory-deps.mjs')
-  const memoryPython = productRuntime || userSandbox ? null : await preparedMemoryPython(MEMORY_DIR)
+  const memoryPython = productRuntime ? null : await preparedMemoryPython(MEMORY_DIR)
 
   // 核心模块定义（Admin 和 Agent 是核心层模块，需要预定义）
   const CORE_MODULES = buildCoreModules({
@@ -174,21 +169,18 @@ async function main(): Promise<void> {
   const openAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
     require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
     { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
-  // An unverified startup can still serve management, but never acquires work brokers.
-  const protectedUser = managedGeneration ? await userSandbox?.bindProtectedWork?.().catch(() => undefined) : undefined
-  const workOwner = managedSystem?.owner ?? protectedUser?.owner
+  const workOwner = managedSystem?.owner
   const agentMcpDomains = workOwner ? new ExecutionAgentMcpRegistry(32) : undefined
   const installedExecutionProfile = workOwner ? readWorkProfile() : undefined
   const domainRetirement = workOwner && installedExecutionProfile && process.platform === 'linux'
-    ? new ExecutionDomainRetirementClient(workOwner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain, !!protectedUser)
+    ? new ExecutionDomainRetirementClient(workOwner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain)
     : undefined
   const connectAgentDomain=domainRetirement?.connect??openAgentDomain
   const work = installedExecutionProfile?.workload.work
   const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
     beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, workOwner, work, desktop), 32, 64) : undefined
   const agentScheduleBroker = workOwner ? new ExecutionAgentScheduleBroker(connectAgentDomain, workOwner) : undefined
-  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner)
-    : macWork ? new ExecutionAgentBuiltinShellBroker(macWork.shell, macWork.owner) : undefined
+  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner) : undefined
   const agentBuiltinFileBroker = workOwner ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, workOwner) : undefined
   // system mode only admits builtin; retained external domains still use their original cleanup paths.
   const workerExecutors: readonly ('codex' | 'claude-code')[] = []
@@ -222,7 +214,10 @@ async function main(): Promise<void> {
     agentWorkerTerminalBroker,
     agentManagedCodexBroker,
     assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
-      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem) : protectedUser?.assertReady ?? userSandbox?.assertReady,
+      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem)
+      : personal ? async () => {
+        if (!host.selectedHostInstallation(CRABOT_ROOT, DATA_DIR)) throw new Error('当前个人安装无法核验。')
+      } : undefined,
     systemExecutionTurn: managedSystem && process.platform === 'linux'
       && require('../../scripts/lib/cli-location.cjs').assertSelectedCli(CRABOT_ROOT)?.scope === 'system'
       ? (params, current) => require('../../scripts/lib/system-execution-control.mjs')
@@ -230,8 +225,6 @@ async function main(): Promise<void> {
     allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
       .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
-    observeUserSandboxProtection: protectedUser?.observe ?? userSandbox?.observe,
-    createUserSandboxSettingAuthority: userSandbox?.createUserSandboxSettingAuthority,
   })
 
   // 优雅关闭

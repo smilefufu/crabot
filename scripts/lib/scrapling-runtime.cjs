@@ -73,8 +73,7 @@ function resolveScraplingConfig(root, dataDir, entry, config) {
   return { ...config, command: inside(directory, manifest.command), args: ['-I', '-B', inside(directory, 'server.py')], env: {
     ...config.env,
     CRABOT_SCRAPLING_DATA_DIR: path.resolve(dataDir),
-    CRABOT_SCRAPLING_SYSTEM: fs.existsSync('/etc/crabot/cluster.version')
-      || require('./system-host-execution.cjs').requiresManagedPersonalWork(root) ? '1' : '0',
+    CRABOT_SCRAPLING_SYSTEM: require('./system-host-execution.cjs').requiresManagedWork(root) ? '1' : '0',
     PLAYWRIGHT_BROWSERS_PATH: inside(directory, 'browsers'),
     PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1',
   } }

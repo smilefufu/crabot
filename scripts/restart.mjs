@@ -48,15 +48,10 @@ async function main() {
   // process.exit 路径由 exit handler 释放；SIGKILL 残留由陈旧检测接管。
   let cliLockPath
   try {
-    const personal = process.platform === 'linux' && existsSync(join(CRABOT_HOME, 'core-release.json'))
-      ? await (await import('./lib/linux-user-lifecycle.mjs')).installedLinuxUserLifecycle(CRABOT_HOME, DATA_DIR) : null
-    cliLockPath = personal ? await personal.lock('restart') : await acquireCliLock(DATA_DIR, 'restart')
-    if (!cliLockPath) throw new Error('当前已有重启操作，请稍后核实实例状态。')
+    cliLockPath = await acquireCliLock(DATA_DIR, 'restart')
     process.on('exit', () => releaseCliLock(cliLockPath))
 
-    const preflight = personal ? await acquireCliLock(DATA_DIR, 'restart-preflight') : undefined
-    try { await preflightRestart(CRABOT_HOME, DATA_DIR, { linuxUserBase: Boolean(personal) }) }
-    finally { releaseCliLock(preflight) }
+    await preflightRestart(CRABOT_HOME, DATA_DIR)
     console.log('[restart] stop')
     node(['stop'], cliLockPath)
     console.log('[restart] start -d')

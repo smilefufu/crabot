@@ -8,60 +8,67 @@ function requiresManagedSystemExecution(installation) {
     && (fs.existsSync('/etc/crabot/system/instances.json') || fs.existsSync('/etc/crabot/cluster.version'))
 }
 
-const personalRoot = '/opt/crabot-user-sandbox'
-const personalReleases = path.join(personalRoot, 'releases')
-const desktopPlatform = () => process.platform === 'darwin' || process.platform === 'win32'
-const personalUnavailable = () => Object.assign(new Error(desktopPlatform()
-  ? `此 ${process.platform === 'win32' ? 'Windows' : 'Mac'} 个人安装的工具需要原生沙盒，请在管理后台核对执行保护。`
-  : '此 Linux 个人安装的工具需要受管执行保护，请在管理后台重新核验。'), {
-  code: 'CRABOT_EXECUTION_UNAVAILABLE',
-})
+function unavailable() {
+  return Object.assign(new Error('无法核验当前个人安装，请从原安装检查程序和数据位置后重试。'), {
+    code: 'CRABOT_EXECUTION_UNAVAILABLE',
+  })
+}
 
 function hasReleaseLayout(coreRoot) {
   return path.basename(path.dirname(coreRoot)) === 'releases' && /^[a-f0-9]{64}$/.test(path.basename(coreRoot))
     || fs.existsSync(path.join(coreRoot, 'core-release.json')) || fs.existsSync(path.join(coreRoot, 'core-files.json'))
 }
 
-function requiresManagedPersonalWork(coreRoot, installation) {
-  if (desktopPlatform()) {
-    const selected = installation === undefined ? cliLocation.assertSelectedCli(coreRoot) : installation
-    if (selected) return selected.scope === 'user' || selected.scope === 'desktop'
-    const canonical = fs.realpathSync(coreRoot)
-    if (process.platform === 'darwin' && require('./mac-app-binding.cjs').macAppPathForCore(canonical)) return true
-    if (hasReleaseLayout(canonical)) throw personalUnavailable()
-    return false
+// A detached release is never a source checkout. App and DEB carry a separate desktop binding.
+function selectedPersonalProgram(coreRoot, installation, dataDir) {
+  if (installation) {
+    if (installation.selected !== true || !['user', 'desktop'].includes(installation.scope)) throw unavailable()
+    return installation
   }
-  if (process.platform !== 'linux') return false
-  // A missing selection in the reserved location must never select a host tool.
-  if (path.dirname(coreRoot) !== personalReleases) {
-    const canonical = installation?.coreRoot ?? fs.realpathSync(coreRoot)
-    if (path.dirname(canonical) !== personalReleases) return false
+  if (path.basename(path.dirname(coreRoot)) === 'releases' && hasReleaseLayout(coreRoot)) throw unavailable()
+  const root = fs.realpathSync(coreRoot)
+  if (process.platform === 'darwin') {
+    const mac = require('./mac-app-binding.cjs')
+    const app = mac.macAppPathForCore(root)
+    if (app) {
+      const bound = mac.readMacAppBinding()
+      if (mac.macAppForCore(root) !== app || bound?.app_path !== app
+        || require('./desktop-management.cjs').requireExistingDataRoot(bound.data_dir) !== dataDir) throw unavailable()
+      return bound
+    }
   }
-  const selected = installation === undefined ? cliLocation.assertSelectedCli(coreRoot) : installation
-  if (!selected?.selected || selected.scope !== 'user' || selected.root !== personalRoot) throw personalUnavailable()
-  return true
+  if (process.platform === 'linux') {
+    const ubuntu = require('./ubuntu-app-binding.cjs')
+    if (ubuntu.ubuntuAppForCore(root)) {
+      const bound = ubuntu.requireUbuntuAppBinding({ coreRoot: root })
+      if (bound.data_dir !== dataDir) throw unavailable()
+      return bound
+    }
+  }
+  if (hasReleaseLayout(root)) throw unavailable()
+  return null
 }
 
 function requiresManagedWork(coreRoot) {
   const installation = cliLocation.assertSelectedCli(coreRoot)
-  return requiresManagedSystemExecution(installation) || requiresManagedPersonalWork(coreRoot, installation)
+  if (requiresManagedSystemExecution(installation)) return true
+  selectedPersonalProgram(coreRoot, installation, process.env.DATA_DIR)
+  return false
 }
 
 /** The caller supplies its own installed program root, never a tool or configuration path. */
-function selectedHostInstallation(coreRoot) {
+function selectedHostInstallation(coreRoot, dataDir = process.env.DATA_DIR) {
   const installation = cliLocation.assertSelectedCli(coreRoot)
-  if (!installation && desktopPlatform() && hasReleaseLayout(coreRoot)) throw personalUnavailable()
-  if (requiresManagedSystemExecution(installation) || !installation && hasReleaseLayout(coreRoot)) {
+  if (requiresManagedSystemExecution(installation)) {
     throw Object.assign(new Error('这项能力尚未接入系统部署的执行沙盒，当前无法使用。'), {
       code: 'CRABOT_EXECUTION_UNAVAILABLE',
     })
   }
-  return installation
+  return selectedPersonalProgram(coreRoot, installation, dataDir)
 }
 
-function assertHostExecutionAllowed(coreRoot) {
-  const installation = selectedHostInstallation(coreRoot)
-  if (requiresManagedPersonalWork(coreRoot, installation)) throw personalUnavailable()
+function assertHostExecutionAllowed(coreRoot, dataDir) {
+  selectedHostInstallation(coreRoot, dataDir)
 }
 
-module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution, requiresManagedWork, requiresManagedPersonalWork, selectedHostInstallation }
+module.exports = { assertHostExecutionAllowed, requiresManagedSystemExecution, requiresManagedWork, selectedHostInstallation }

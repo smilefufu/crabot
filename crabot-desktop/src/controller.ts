@@ -319,18 +319,7 @@ export class DesktopController {
     this.operation = pending
     return pending.then(() => this.host.snapshot())
   }
-  private async personalLinuxService() {
-    const { platform, packaged, coreRoot, dataRoot } = this.options
-    if (platform !== 'linux' || !packaged || !existsSync(path.join(coreRoot, 'core-release.json'))) return null
-    const { installedLinuxUserLifecycle } = await this.load('scripts/lib/linux-user-lifecycle.mjs')
-    return installedLinuxUserLifecycle(coreRoot, dataRoot)
-  }
   private async current(runtimeRoot = this.options.coreRoot, stopping = false) {
-    const personal = await this.personalLinuxService()
-    if (personal) {
-      const current = await personal.current()
-      return { ...current, mmAlive: current.state === 'running' && Boolean(current.record?.mm) }
-    }
     const { inspectInstance, identity } = await this.load('scripts/lib/instance-runtime.mjs', runtimeRoot)
     const current = inspectInstance(this.options.dataRoot)
     if (current.state === 'legacy') throw Object.assign(new Error('An existing installation requires explicit takeover'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
@@ -372,23 +361,9 @@ export class DesktopController {
     return this.run(async () => {
       this.host.status('stopping', '正在等待共享实例完成停机。')
       const { acquireCliLock, releaseCliLock } = await this.load('scripts/lib/cli-lock.mjs')
-      const personal = await this.personalLinuxService()
-      const operation = await personal?.lock('desktop-stop')
-      let lock
-      try {
-        lock = await acquireCliLock(this.options.dataRoot, 'desktop-stop')
-        if (personal) {
-          const current = await personal.current()
-          await personal.stop(current.startupId)
-        } else {
-          const { stopInstance } = await this.load('scripts/lib/instance-controller.mjs')
-          await this.current(this.options.coreRoot, true)
-          await stopInstance(this.options.dataRoot)
-        }
-      } finally {
-        if (lock) releaseCliLock(lock)
-        if (operation) releaseCliLock(operation)
-      }
+      const { stopInstance } = await this.load('scripts/lib/instance-controller.mjs')
+      const lock = await acquireCliLock(this.options.dataRoot, 'desktop-stop')
+      try { await this.current(this.options.coreRoot, true); await stopInstance(this.options.dataRoot) } finally { releaseCliLock(lock) }
       this.host.status('stopped', '服务已停止。可在需要时重新启动。')
     })
   }

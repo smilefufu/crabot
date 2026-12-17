@@ -657,12 +657,6 @@ LR
       warn "   2) 新开一个 terminal             # 让 shell rc 重新加载 nvm 默认"
       warn "==========================================================="
       echo
-    elif [ "${platform%%-*}" = linux ] && [ -n "$BUNDLED_CORE_DIR" ] && [ -f "$BUNDLED_CORE_DIR/scripts/execution-user-prepare.mjs" ]; then
-      info "Linux 个人版默认启用沙盒。首次运行任务前，请系统管理员用同版完整安装包为此账号准备个人沙盒。"
-      info "准备时会登记本次安装和数据目录，核对已授权的工作区，并限制 CPU、内存和进程数。"
-      info "请用本人账号运行 'crabot start'。首次设置的是 Crabot 管理后台密码。"
-      info "若沙盒未就绪，请在管理后台「全局设置」的「执行保护」查看原因。完成准备后重启 Crabot，再点「重新核验」。"
-      info "Run 'crabot --help' for all commands."
     else
       info "Run 'crabot start' to start Crabot (will prompt for admin password on first run)."
       info "Run 'crabot --help' for all commands."
