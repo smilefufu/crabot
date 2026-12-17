@@ -31,8 +31,22 @@ for (const changed of ['omitted-uid', 'orphan-module', 'second-controller', 'for
     if (changed === 'missing-mm') f.rows.splice(1, 1)
     if (changed === 'changed-parent') f.rows[1].process = { ...f.mm, parent: 99 }
     assert.throws(() => assertLegacySystemProcessCoverage(f.plan, f.rows), { code: 'CRABOT_LEGACY_SYSTEM_PROCESSES' })
+    if (changed !== 'orphan-module') {
+      assert.throws(() => assertLegacySystemProcessCoverage(f.plan, f.rows, { beforeReboot: true }), { code: 'CRABOT_LEGACY_SYSTEM_PROCESSES' })
+    }
   })
 }
+test('a verified running owner can enter maintenance with a detached consumer but cannot settle it', () => {
+  const f = fixture(), extra = f.row(processRecord(20, 1))
+  const rows = [...f.rows, extra]
+  assert.doesNotThrow(() => assertLegacySystemProcessCoverage(f.plan, rows, { beforeReboot: true }))
+  for (const row of [f.rows[0], { ...extra, uses_source: undefined }, { ...extra, process: { ...extra.process, started: '' } }]) {
+    assert.throws(() => assertLegacySystemProcessCoverage(f.plan, [...f.rows, row], { beforeReboot: true }), { code: 'CRABOT_LEGACY_SYSTEM_PROCESSES' })
+  }
+  for (const beforeReboot of [true, false]) {
+    assert.throws(() => assertLegacySystemProcessCoverage(f.plan, [extra], { stopped: true, beforeReboot }), { code: 'CRABOT_LEGACY_SYSTEM_PROCESSES' })
+  }
+})
 test('an empty old table cannot approve an actual shared-code user, but a fully stopped source can settle', () => {
   const f = fixture(), empty = { ...f.plan, instances: [] }
   assert.throws(() => assertLegacySystemProcessCoverage(empty, f.rows), { code: 'CRABOT_LEGACY_SYSTEM_PROCESSES' })

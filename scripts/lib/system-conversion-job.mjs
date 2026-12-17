@@ -110,27 +110,27 @@ export async function systemConversionOperations(plan, { root, registry,
   }
   const invokeLegacy = (entry, action) => { checked(entry); return legacy(entry, { root, operationId: plan.id, action }) }
   const invokeTarget = (entry, action) => { checked(entry, true); return target(entry, { root, operationId: plan.id, action }) }
-  const coverage = stopped => assertLegacySystemProcessCoverage(plan, processes(plan.source.installRoot, { trustedTargetRoot: plan.install_root }), { stopped })
+  const coverage = options => assertLegacySystemProcessCoverage(plan, processes(plan.source.installRoot, { trustedTargetRoot: plan.install_root }), options)
   platform ??= targetPlatform(plan, root, registry, async id => {
     const source = await fence.inspect(plan.source.installRoot)
     if (source.id !== id || source.operation_id !== plan.id || source.phase !== 'data_changing'
       || !source.entries_fenced || !isDeepStrictEqual(source.installation, plan.source)
       || await command.selected(plan) !== 'target') fail()
-    coverage(true)
+    coverage({ stopped: true })
   })
   return {
     ...platform,
     readLegacyExitIdentity: () => { registry.authority(); return legacyHost() },
     checkTargetPlatform: async () => { await platform.checkTargetPlatform(); await prepare(plan) },
-    fence: async () => { coverage(false); return fence.fence(plan.source, plan.id) },
+    fence: async () => { coverage({ beforeReboot: true }); return fence.fence(plan.source, plan.id) },
     stop: entry => invokeLegacy(entry, 'stop-legacy'), snapshot: entry => invokeLegacy(entry, 'snapshot'),
     cancelSnapshot: entry => invokeLegacy(entry, 'cancel-preparation'), migrate: entry => invokeLegacy(entry, 'migrate'),
     selected: () => command.selected(plan),
-    selectTarget: async () => { coverage(true); return command.select(plan) },
+    selectTarget: async () => { coverage({ stopped: true }); return command.select(plan) },
     sealSource: (id, operationId) => { if (operationId !== plan.id) fail(); return fence.seal(plan.source.installRoot, id, plan.id) },
     restoreSource: async (id, operationId) => {
       if (operationId !== plan.id || await command.selected(plan) !== 'legacy') fail()
-      coverage(true); return fence.restore(plan.source.installRoot, id, plan.id)
+      coverage({ stopped: true }); return fence.restore(plan.source.installRoot, id, plan.id)
     },
     startSource: async entry => { if (await command.selected(plan) !== 'legacy') fail(); return invokeLegacy(entry, 'start-legacy') },
     register: entry => { checked(entry); return registry.registerConverted(entry, { operationId: plan.id }) },

@@ -121,9 +121,28 @@ test('unknown old shutdown keeps source fenced and never switches, backs up or a
   assert.equal((await f.fence.inspect(f.source)).phase, 'fenced')
   assert.deepEqual(f.calls, ['prepare-services', 'stop-legacy:1001'])
 })
-test('uncovered source consumer blocks fencing before any UID action', options, async t => {
+for (const survives of [false, true]) test('detached work of a verified runner only defers the full exit check until reboot, survives=' + survives, options, async t => {
   const f = await fixture(t), collect = f.dependencies.processes
-  f.dependencies.processes = (...args) => [...collect(...args), { process: { pid: 53000, parent: 1, owner: '1003', started: 'unaccounted', executable: '/usr/bin/node' }, uses_source: true }]
+  const extra = { process: { pid: 53000, parent: 1, owner: '1001', started: 'detached', executable: '/usr/bin/node' }, uses_source: true }
+  f.dependencies.processes = (...args) => {
+    const original = collect(...args)
+    return original.length || survives ? [...original, extra] : []
+  }
+  const result = await f.run()
+  assert.deepEqual(f.calls.filter(action => action.startsWith('stop-legacy:')), ['stop-legacy:1001'])
+  if (survives) {
+    assert.equal(result.error.code, 'CRABOT_LEGACY_SYSTEM_PROCESSES')
+    assert.deepEqual(f.calls, ['prepare-services', 'stop-legacy:1001'])
+    assert.equal((await f.fence.inspect(f.source)).phase, 'fenced')
+    assert.equal(await f.command.selected(f.plan), 'legacy')
+  } else {
+    assert.equal(result.exit_code, 0)
+    assert.deepEqual(result.results.map(row => row.state), ['healthy', 'observed_stopped'])
+  }
+})
+for (const owner of ['1002', '1003']) test('stopped or uncovered source user blocks fencing before any UID action: ' + owner, options, async t => {
+  const f = await fixture(t), collect = f.dependencies.processes
+  f.dependencies.processes = (...args) => [...collect(...args), { process: { pid: 53000, parent: 1, owner, started: 'unaccounted', executable: '/usr/bin/node' }, uses_source: true }]
   const result = await f.run()
   assert.equal(result.phase, 'interrupted'); assert.equal(result.error.code, 'CRABOT_LEGACY_SYSTEM_PROCESSES'); assert.deepEqual(f.calls, ['prepare-services'])
   await assert.rejects(fs.lstat(path.join(f.source, '.system-takeover')), { code: 'ENOENT' })
