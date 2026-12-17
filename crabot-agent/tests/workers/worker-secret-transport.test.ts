@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { connectionCapabilitiesFor } from '../../src/workers/connections/registry.js'
 import { admitWorkerConnection } from '../../src/workers/connections/admission.js'
+import * as protection from '../../src/engine/execution-protection.js'
 import { ActivationRegistry } from '../../src/workers/activation-registry.js'
 import type { WorkerAdapter, WorkerImplementationRuntimeConfig } from '../../src/workers/types.js'
 import { expectPrivateRuntimeFile } from './private-runtime-file.js'
@@ -126,6 +127,32 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
       expect(await fs.stat(home, { bigint: true })).toMatchObject({ ino: original.ino, mode: original.mode })
       if (process.platform === 'win32') expect(require('../../../scripts/lib/process-identity.cjs').isPrivateDirectory(home)).toBe(false)
     }
+  })
+
+  it('checks the original personal Codex endpoint before replacing its connection file', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue(process.platform)
+    const registry = new ActivationRegistry(dir)
+    registry.setAdapters(new Map([['codex', fakeAdapter('0.146.0')]]))
+    const open = async (host: string, revision: string) => {
+      await registry.applyRuntimeConfig(desiredWithAdminProvider(revision))
+      return admitWorkerConnection(registry, 'codex', {
+        runtimeRoot: path.join(dir, 'runtime'), operationLabel: 'original',
+        resolveAdminProviderConnection: async () => ({
+          connection: { endpoint: `https://${host}.invalid`, apikey: 'synthetic-' + revision, model_id: 'm1', format: 'openai-responses' },
+          policy_revision: 1, connection_revision: revision,
+        }),
+      })
+    }
+    try {
+      const first = await open('first', 'rev-A')
+      const file = path.join(first.env.CODEX_HOME, 'config.toml')
+      const before = await fs.readFile(file, 'utf8')
+      await expect(open('other', 'rev-B')).rejects.toThrow(/连接来源|服务地址/)
+      expect(await fs.readFile(file, 'utf8')).toBe(before)
+      const renewed = await open('first', 'rev-C')
+      expect(renewed.env.CRABOT_WORKER_ADMIN_PROVIDER_KEY).toBe('synthetic-rev-C')
+      expect(await fs.readFile(file, 'utf8')).not.toContain('synthetic')
+    } finally { selected.mockRestore() }
   })
 
   it('binds two reversed replies independently and rechecks the original version at launch', async () => {

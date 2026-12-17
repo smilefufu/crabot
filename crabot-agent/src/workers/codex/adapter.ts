@@ -156,6 +156,32 @@ function asTable(value: unknown): Record<string, unknown> {
     : {}
 }
 
+async function readPersonalAuth(home: string): Promise<string | undefined> {
+  try {
+    return await fs.readFile(join(home, 'auth.json'), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
+    throw new Error('Codex 登录资料无法读取，请检查工具登录状态。')
+  }
+}
+
+function samePersonalLogin(previous?: string, current?: string): boolean {
+  if (previous === current) return true
+  if (!previous || !current) return false
+  // OAuth 例行刷新只更新令牌，沿用工具提供的非密账号标识。不从令牌推断账号。
+  try {
+    const before = asTable(JSON.parse(previous)), after = asTable(JSON.parse(current))
+    const account = asTable(before.tokens).account_id
+    return typeof account === 'string' && !!account && account === asTable(after.tokens).account_id
+      && before.OPENAI_API_KEY === after.OPENAI_API_KEY
+  } catch { return false }
+}
+
+function personalProviderUrl(config: Record<string, unknown>): unknown {
+  const provider = typeof config.model_provider === 'string' ? config.model_provider : 'openai'
+  return asTable(asTable(config.model_providers)[provider]).base_url
+}
+
 async function readManagedConfig(home: string, operation: string): Promise<Record<string, unknown>> {
   try {
     return asTable(parseToml(await fs.readFile(join(home, 'config.toml'), 'utf-8')))
@@ -909,6 +935,20 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
   }
 
+  private async readPersonalLogin(profile: string, continuation: boolean) {
+    const config = await this.readHostConfig()
+    const auth = await readPersonalAuth(this.codexHomeSource)
+    const previous = await readPersonalAuth(profile)
+    if (continuation || previous !== undefined) {
+      const saved = await readManagedConfig(profile, 'provision')
+      if (!samePersonalLogin(previous, auth) || saved.model_provider !== config.model_provider
+        || saved.openai_base_url !== config.openai_base_url || personalProviderUrl(saved) !== personalProviderUrl(config)) {
+        throw new Error('Codex 登录账号或服务地址已变更或无法核实。请用原账号继续，或新建任务。')
+      }
+    }
+    return { config, auth }
+  }
+
   // Mode is supplied by admission. The previous CODEX_HOME is only a binding to verify, never a source selector.
   private async checkPersonalConnection(
     ws: Workspace, mode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef, env?: Record<string, string>,
@@ -933,7 +973,10 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         || (admin ? meta.codex_home === profile : meta.codex_home !== profile)
         || (home && home !== meta.codex_home)) throw mismatch()
     }
-    if (!admin) return
+    if (!admin) {
+      if (env) await this.readPersonalLogin(profile, !!prev)
+      return
+    }
     for (const dir of home ? [profile, home] : [profile]) {
       try {
         await fs.lstat(join(dir, 'auth.json'))
@@ -1028,6 +1071,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 已跟踪的 credential target 必须在任何 provision 写入前拒绝；ignore 必须先于敏感文件落盘。
     await this.preflightProvision(ws, caps, undefined, connectionMode)
     if (prev) await this.checkPersonalConnection(ws, connectionMode, prev)
+    const personal = !!installedPersonalExecutionPlatform()
+    const admin = personal && connectionMode === 'admin_provider'
+    const login = personal && !admin ? await this.readPersonalLogin(codexDir, !!prev) : undefined
     assertHostExecutionAllowed()
     await fs.mkdir(codexDir, { recursive: true })
     await assertNoCodexHookSources(codexDir)
@@ -1055,8 +1101,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 自登录必须同时继承原服务地址和登录态，后台连接只使用当次准入结果。宿主 config.toml 里的
     // model_provider / [model_providers.*].base_url 才是"请求发去哪"。只搬 key 不搬端点会
     // 让 worker 拿着自建镜像的 key 打官方 api.openai.com,报 401 invalid_api_key(生产实证)。
-    const admin = connectionMode === 'admin_provider' && !!installedPersonalExecutionPlatform()
-    const config = admin ? {} : await this.readHostConfig()
+    const config = admin ? {} : login?.config ?? await this.readHostConfig()
 
     config.notify = notify
     // Worker 的隔离 CODEX_HOME 只继承连接相关配置，不能把宿主 hooks 或可安装 hook 的插件
@@ -1099,7 +1144,9 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 一份过来,否则隔离出来的 CODEX_HOME 过不了鉴权。找不到就跳过(本机/CI 未 `codex
     // login`)——不阻塞 provision,登录态缺失会在真正 spawn 时体现为 codex 进程报错,不是
     // provision 的职责。
-    if (!admin) {
+    if (login) {
+      if (login.auth !== undefined) await writeSensitiveFileAtomic(join(codexDir, 'auth.json'), login.auth)
+    } else if (!admin) {
       try {
         const authRaw = await fs.readFile(join(this.codexHomeSource, 'auth.json'), 'utf-8')
         const authPath = join(codexDir, 'auth.json')

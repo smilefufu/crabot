@@ -11,6 +11,9 @@
 
 import { promises as fs, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
+import { parse as parseToml } from 'smol-toml'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
+import { installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
 import { writeSensitiveFileAtomic } from '../provision/materialize.js'
 import type { ActivationRegistry } from '../activation-registry.js'
 import type { CLIWorkerImplId, WorkerConnectionConfig, WorkerImplId, WorkerImplementationStatus } from '../types.js'
@@ -29,6 +32,23 @@ export interface WorkerConnectionAdmission {
 }
 
 const NOOP_ADMISSION: WorkerConnectionAdmission = { env: {}, dispose: async () => {} }
+
+async function verifyCodexEndpoint(target: string, endpoint?: string): Promise<void> {
+  const original = lstatSync(target, { throwIfNoEntry: false })
+  if (!original) return
+  const mismatch = () => new Error('Codex 原服务地址已变更或无法核实，请检查后台模型或新建任务。')
+  if (!original.isFile()) throw mismatch()
+  try {
+    const saved = parseToml(await fs.readFile(target, 'utf8')) as {
+      model_provider?: string
+      model_providers?: Record<string, { base_url?: string; env_key?: string }>
+    }
+    const provider = saved.model_providers?.['crabot-admin']
+    if (saved.model_provider === 'crabot-admin' && endpoint && provider?.base_url === endpoint
+      && provider.env_key === CODEX_ADMIN_PROVIDER_KEY_ENV) return
+  } catch { /* 不把旧配置内容带进错误。 */ }
+  throw mismatch()
+}
 
 export async function admitWorkerConnection(
   registry: ActivationRegistry,
@@ -97,6 +117,10 @@ export async function admitWorkerConnection(
           const target = path.resolve(home, relative)
           if (path.dirname(target) !== home) throw new Error('cannot verify worker runtime file')
           assertHome()
+          if (impl === 'codex' && relative === 'config.toml' && installedPersonalExecutionPlatform()) {
+            await verifyCodexEndpoint(target, resolved.connection.endpoint)
+            assertHome()
+          }
           await writeSensitiveFileAtomic(target, content)
         }
         assertHome()

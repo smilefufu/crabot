@@ -8,6 +8,7 @@ import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import { CodexWorkerAdapter, eventsFilePath, WorkerExitedError } from '../../src/workers/codex/adapter.js'
 import { findTranslator } from '../../src/workers/connections/registry.js'
 import { ForkEstablishmentError } from '../../src/workers/errors.js'
+import * as materialize from '../../src/workers/provision/materialize.js'
 import * as protection from '../../src/engine/execution-protection.js'
 import { TmuxDriver, type TmuxSessionSpec } from '../../src/workers/tmux/driver.js'
 import type { TmuxControlEndpoint } from '../../src/workers/tmux/control-monitor.js'
@@ -1884,6 +1885,63 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
       workspace_id: 'default', runtime_root: runtime, codex_home: home }))
     return workspace
   }
+
+  it.each(['logout', 'service', 'account', 'api-key', 'unreadable', 'write-failed', 'refresh'] as const)(
+    'checks the original personal login before rewriting or forking a Codex task: %s', async change => {
+      const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+      const workspace = await bindPersonalSession('existing_host')
+      const requestFile = path.join(dataDir, 'reconnected-fork-requests.jsonl')
+      const adapter = new CodexWorkerAdapter({ dataDir, codexHomeSource: codexHome, tmux: new NoopTmux(),
+        codexBin: appServerBin('happy', 'FAKE_REQUEST_FILE=' + shQuote(requestFile)) })
+      const original = { worker_id: workerId, seq: 1, session_ref: parentSessionId }
+      const caps = { skills: [], mcp_servers: [] }
+      const profile = path.join(workspace.runtime_root, '.codex')
+      const auth = path.join(codexHome, 'auth.json'), config = path.join(codexHome, 'config.toml')
+      const service = (host: string) => `model_provider="local"\n[model_providers.local]\nbase_url="https://${host}.invalid"`
+      const login = (account: string) => JSON.stringify(change === 'api-key'
+        ? { OPENAI_API_KEY: 'test-' + account } : { tokens: { account_id: account, access_token: randomUUID() } })
+      const first = login('first')
+      try {
+        await fs.writeFile(config, service('original'))
+        await fs.writeFile(auth, first)
+        await adapter.provision(workspace, caps, 'existing_host')
+        const before = await fs.readFile(path.join(profile, 'config.toml'), 'utf8')
+        if (change === 'logout' || change === 'service') await fs.writeFile(config, service('other'))
+        if (change === 'logout' || change === 'unreadable') await fs.unlink(auth)
+        if (change === 'unreadable') await fs.mkdir(auth)
+        if (change === 'account' || change === 'api-key') await fs.writeFile(auth, login('second'))
+        const renewed = login('first')
+        if (change === 'refresh' || change === 'write-failed') await fs.writeFile(auth, renewed)
+        if (change === 'write-failed') {
+          const write = materialize.writeSensitiveFileAtomic
+          const failure = vi.spyOn(materialize, 'writeSensitiveFileAtomic').mockImplementation(async (file, value) => {
+            if (file === path.join(profile, 'auth.json')) throw new Error('simulated auth write failure')
+            return write(file, value)
+          })
+          try {
+            await expect(adapter.provision(workspace, caps, 'existing_host', original)).rejects.toThrow('simulated auth write failure')
+            expect(await fs.readFile(path.join(profile, 'auth.json'), 'utf8')).toBe(first)
+          } finally { failure.mockRestore() }
+          return
+        }
+        if (change === 'refresh') {
+          await adapter.provision(workspace, caps, 'existing_host', original)
+          expect(await fs.readFile(path.join(profile, 'auth.json'), 'utf8')).toBe(renewed)
+          return
+        }
+        await adapter.detect()
+        await fs.writeFile(requestFile, '')
+        await expect(adapter.provision(workspace, caps, 'existing_host', original)).rejects.toThrow(/登录|连接来源/)
+        await expect(adapter.fork(original, 'question', { ...options(), workspace, connection_mode: 'existing_host', connection_env: {} }))
+          .rejects.toMatchObject({ stage: 'fork_create', certainty: 'not_started', message: expect.stringMatching(/登录|连接来源/) })
+        await expect(adapter.resume(original, 'continue', { workspace, connection_mode: 'existing_host', connection_env: {} }))
+          .rejects.toThrow(/登录|连接来源/)
+        expect(await fs.readFile(path.join(profile, 'config.toml'), 'utf8')).toBe(before)
+        expect(await fs.readFile(path.join(profile, 'auth.json'), 'utf8')).toBe(first)
+        expect(await fs.readFile(requestFile, 'utf8')).toBe('')
+      } finally { await adapter.dispose(); selected.mockRestore() }
+    },
+  )
 
   it('personal continuation refuses a source switch before copying login or starting the side question', async () => {
     const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
