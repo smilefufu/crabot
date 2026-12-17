@@ -132,6 +132,12 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
     }
     const control = await authorities.get('control')!.claim(), anchor = await authorities.get('anchor')!.claim();assertOwner()
     if (!control || control.pid !== process.pid || !anchor) return invalid()
+    // A warm restart can receive a stop before any work admission. Mount cleanup reads only
+    // the original engine identity. A missing engine must not block the management surface.
+    if (input.deployment_mode === 'system') {
+      await authorities.get('engine')!.claim()
+      assertOwner()
+    }
     if (input.personalBase && !isDeepStrictEqual(authorities.get('anchor')!.currentResourceFacts(), input.personalBase.anchor)) return invalid()
     stage = 'verify_object_capacity'
     const capacity = new LinuxExecutionObjectCapacity(state, assertOwner)
