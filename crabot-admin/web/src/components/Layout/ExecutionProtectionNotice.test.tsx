@@ -107,9 +107,9 @@ it.each([
       expect(serverQueries.getQueryState(key)?.fetchStatus).toBe('idle')
     })
     if (showWarning) {
-      fireEvent.click(await screen.findByText('沙盒状态暂时无法核验'))
+      fireEvent.click(await screen.findByText('执行保护状态暂时无法核验'))
       expect(header()).toHaveTextContent('重新核验')
-      expect(header()).not.toHaveTextContent(/上次|沙盒已关闭|凭据|重启/)
+      expect(header()).not.toHaveTextContent(/上次|沙盒|凭据|重启/)
       expect(screen.getByRole('link', { name: '查看执行保护设置' })).toHaveAttribute('href', '/settings#execution-protection')
       expect(screen.queryByRole('button', { name: '关闭沙盒…' })).toBeNull()
       request.mockResolvedValue(on)
@@ -148,11 +148,11 @@ it('withdraws a restored unknown warning if the browser login clears in another 
     fireEvent(window, Object.assign(new Event('pagehide'), { persisted: true }))
     request.mockRejectedValue(new Error('unreachable'))
     fireEvent(window, Object.assign(new Event('pageshow'), { persisted: true }))
-    expect(await screen.findByText('沙盒状态暂时无法核验')).toBeVisible()
+    expect(await screen.findByText('执行保护状态暂时无法核验')).toBeVisible()
     const reads = request.mock.calls.length
     storage.clearToken()
     fireEvent(window, new StorageEvent('storage', { storageArea: localStorage, key: 'crabot_admin_token' }))
-    expect(screen.queryByText('沙盒状态暂时无法核验')).toBeNull()
+    expect(screen.queryByText('执行保护状态暂时无法核验')).toBeNull()
     expect(request).toHaveBeenCalledTimes(reads)
   } finally {
     view.unmount()
@@ -176,13 +176,28 @@ it('retains a warning on connection loss but clears it when the current instance
   expect(warning).not.toHaveBeenCalled()
 })
 
+it('keeps a failed status refresh neutral after a personal installation reports no managed policy', async () => {
+  const neutral = { deployment_mode: 'unverified', state: 'unknown', core_version: null, observed_at: off.observed_at, reason_codes: [] }
+  request.mockResolvedValueOnce(neutral)
+    .mockRejectedValueOnce(new ClientError('http', 'unavailable', 503, { code: 'SERVICE_UNAVAILABLE' }))
+    .mockResolvedValue(neutral)
+  warning.mockReturnValue('read-notice')
+  renderNotice()
+  await waitFor(() => expect(serverQueries.getQueryState(['server', getServerScope(), 'execution-protection-notice'])?.status).toBe('success'))
+  await refresh()
+  await waitFor(() => expect(warning).toHaveBeenCalledOnce())
+  expect(warning.mock.calls[0][0]).toBe('暂时无法核实本实例的执行保护状态。')
+  await refresh()
+  await waitFor(() => expect(dismiss).toHaveBeenCalledWith('read-notice'))
+})
+
 it('guides a signed-in user from a confirmed unavailable status read to a read-only retry', async () => {
   const unavailable = new ClientError('http', 'private failure', 503, { code: 'SERVICE_UNAVAILABLE' })
   request.mockRejectedValue(unavailable)
   warning.mockReturnValue('read-notice')
   renderNotice(<ExecutionProtectionCard />)
   await waitFor(() => expect(warning).toHaveBeenCalledOnce())
-  expect(warning.mock.calls[0][0]).toBe('暂时无法核实本实例的沙盒状态。')
+  expect(warning.mock.calls[0][0]).toBe('暂时无法核实本实例的执行保护状态。')
   await refresh()
   expect(warning).toHaveBeenCalledOnce()
   const action = warning.mock.calls[0][1].action

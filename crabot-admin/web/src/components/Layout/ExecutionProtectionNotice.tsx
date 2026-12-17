@@ -113,7 +113,7 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     if (hasErrorResponse(observation.error, 503, 'SERVICE_UNAVAILABLE')
         && !suspended && !restored && user?.running_policy !== 'disabled') {
       incident = readFailure
-      message = '暂时无法核实本实例的沙盒状态。'
+      message = '暂时无法核实本实例的执行保护状态。'
     } else {
       if (notified.current?.incident === readFailure && !observation.isPending) clearNotice()
       if (!status || observation.isError) return
@@ -158,8 +158,8 @@ export function ExecutionProtectionNotice() {
   let title = '沙盒已关闭'
   let message = '新任务直接在本机执行，可以访问你的文件、凭据和本机服务。'
   if (status.restoredUnknown) {
-    title = '沙盒状态暂时无法核验'
-    message = '请在执行保护设置中点「重新核验」，查看当前沙盒状态。'
+    title = '执行保护状态暂时无法核验'
+    message = '请在「执行保护」设置中点「重新核验」，查看最新结果。'
   } else if (status.stale) {
     title = '上次核验时沙盒已关闭'
     message = '当前状态暂时无法核验。上次核验时，新任务直接在本机执行，可以访问你的文件、凭据和本机服务。'
