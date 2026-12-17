@@ -23,15 +23,21 @@ const requestOptions = { timeout: 10_000 }
 async function discover(name, command, args) {
   const cwd = path.join(scratch, name)
   await fs.mkdir(cwd, { mode: 0o700 })
+  const windows = process.platform === 'win32'
+  const systemPaths = windows ? [path.join(process.env.SYSTEMROOT, 'System32')] : ['/usr/bin', '/bin']
   const transport = new StdioClientTransport({
     command, args, cwd, stderr: 'ignore',
     env: {
       HOME: cwd,
-      PATH: path.dirname(node) + ':/usr/bin:/bin',
+      PATH: [path.dirname(node), ...systemPaths].join(path.delimiter),
+      ...(windows ? {
+        USERPROFILE: cwd, APPDATA: cwd, LOCALAPPDATA: cwd, TEMP: cwd, TMP: cwd,
+        HOMEDRIVE: path.parse(cwd).root.slice(0, -1), HOMEPATH: cwd.slice(path.parse(cwd).root.length - 1),
+      } : { TMPDIR: cwd }),
       LANG: 'C.UTF-8',
       XDG_CACHE_HOME: cwd,
       CRABOT_SCRAPLING_DATA_DIR: cwd,
-      CRABOT_SCRAPLING_SYSTEM: '1',
+      CRABOT_SCRAPLING_SYSTEM: process.platform === 'linux' ? '1' : '0',
       PYTHONNOUSERSITE: '1',
       PYTHONDONTWRITEBYTECODE: '1',
     },
