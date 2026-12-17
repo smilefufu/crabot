@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 
@@ -94,11 +95,18 @@ export class UserExternalWorkerPresenceOwner {
     })
   }
 
-  markDispatching(presenceId: string): void {
-    this.mutate(() => {
-      const record = this.current(), original = this.find(record, presenceId)
-      if (original.phase !== 'prepared') throw denied()
-      this.commit({ ...record, presences: record.presences.map(p => p.presence_id === presenceId ? { ...p, phase: 'dispatching' } : p) })
+  markDispatching(presence: Readonly<UserExternalWorkerPresence>, finalCheck: () => void): boolean {
+    return this.mutate(() => {
+      const record = this.current(), original = this.find(record, presence.presence_id)
+      if (original.phase !== 'prepared' || !isDeepStrictEqual(original, presence)) throw denied()
+      original.phase = 'dispatching'
+      this.commit(record)
+      // Only this synchronous check can withdraw the just-confirmed mark. A later caller has no such authority.
+      try { finalCheck() } catch {
+        this.commit({ ...record, presences: record.presences.filter(p => p !== original) }, record)
+        return false
+      }
+      return true
     })
   }
 
@@ -157,9 +165,14 @@ export class UserExternalWorkerPresenceOwner {
     try { return operation() } finally { this.busy = false }
   }
 
-  private commit(record: UserExternalWorkerPresenceRecord): void {
-    try { this.file.write(record);this.assertOwner() }
-    catch { this.uncertain = true;throw unknown() }
+  private commit(record: UserExternalWorkerPresenceRecord, expectedMark?: UserExternalWorkerPresenceRecord): void {
+    try {
+      this.file.write(record, previous => {
+        if (expectedMark && !isDeepStrictEqual(previous, expectedMark)) throw unknown()
+      })
+      this.assertOwner()
+      if (expectedMark && !isDeepStrictEqual(this.file.read(), record)) throw unknown()
+    } catch { this.uncertain = true;throw unknown() }
   }
 }
 

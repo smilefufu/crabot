@@ -217,8 +217,12 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       if (this.pendingRelease) throw unknown()
       // A failed persistent mark can already have reached disk. Never cancel a possibly dispatched entry.
       entry.dispatchAttempted = true
-      this.presences.markDispatching(presence.presence_id)
-      check()
+      if (!this.presences.markDispatching(presence, check)) {
+        // Only the slot was returned. Keep the original claim consumed and its outcome unknown.
+        this.sessions.delete(id)
+        entry = undefined
+        throw unknown()
+      }
       entry.native = await origin.launch(Object.freeze({ ...presence, phase: 'dispatching' }), verify, signal)
       await verify()
       check()

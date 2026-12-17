@@ -37,7 +37,7 @@ async function fixture() {
     interrupt: vi.fn(async () => {}), close: vi.fn(async () => {}),
   }
   const beforeAuthorize = vi.fn(async () => {}), beforeLaunch = vi.fn(async () => {}), beforeVerify = vi.fn(async () => {})
-  const launches: string[] = []
+  const launches: string[] = [], enterLaunch = vi.fn()
   const resolveOpen = vi.fn(async (request: Open) => {
     await beforeAuthorize()
     const original = registered.get(request.incarnation_id)
@@ -50,6 +50,7 @@ async function fixture() {
       claimOpen: async () => { claim(request.incarnation_id);if (request.initial) claim(request.initial.kind === 'query' ? request.initial.query_id : request.initial.delivery_id) },
       claimInput: async (id: string, text: string) => { if (deliveries.get(id) !== text) throw forbid();claim(id) },
       launch: async (slot: { presence_id: string }, check: () => Promise<void>) => {
+        enterLaunch()
         await check()
         expect(persisted()).toContainEqual(expect.objectContaining({ presence_id: slot.presence_id, phase: 'dispatching', incarnation_id: request.incarnation_id }))
         launches.push(slot.presence_id);await beforeLaunch()
@@ -61,16 +62,16 @@ async function fixture() {
   const reopen = () => new UserExternalWorkerExecutionOwner(new UserExternalWorkerPresenceOwner(directory, binding, host), resolveOpen)
   const reserve = (dispatched: boolean) => {
     const { worker_id, incarnation_id, impl } = fresh()
-    const { presence_id } = presence.reserve({ worker_id, incarnation_id, impl })
-    if (dispatched) presence.markDispatching(presence_id)
-    return presence_id
+    const slot = presence.reserve({ worker_id, incarnation_id, impl })
+    if (dispatched) presence.markDispatching(slot, () => {})
+    return slot.presence_id
   }
   const owner = {}, current = vi.fn(), work = vi.fn()
   const verifySource = vi.fn(async () => {})
   const call = (request: PersonalExternalWorkerRequest, peer: object = owner) => control.call(peer, request, current, work, request.operation === 'open' ? randomUUID() : request.session_id, verifySource)
   const register = (request: Open) => { registered.set(request.incarnation_id, structuredClone(request));return request }
   return { presence, persisted, host, native, deliveries, registered, claimed, beforeAuthorize, beforeLaunch, beforeVerify,
-    resolveOpen, launches, control, owner, current, work, register, call, reopen, reserve, verifySource }
+    resolveOpen, launches, enterLaunch, control, owner, current, work, register, call, reopen, reserve, verifySource }
 }
 
 describe.skipIf(process.platform === 'win32')('qualified personal external execution owner with a real original presence record', () => {
@@ -95,6 +96,98 @@ describe.skipIf(process.platform === 'win32')('qualified personal external execu
       expect(f.persisted()).toEqual([])
     } finally {clock.mockRestore()}
   })
+
+  it('returns three successive slots when the original deadline expires during publication, without replaying the claims', async () => {
+    const f = await fixture(), clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now()), rename = fs.renameSync
+    const expired = Array.from({ length: 3 }, () => f.register({ ...fresh(),
+      initial: { kind: 'delivery', delivery_id: randomUUID(), text: 'first question' } }))
+    const marks: string[] = []
+    const publish = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+      rename(from, to)
+      const row = JSON.parse(fs.readFileSync(to, 'utf8')).presences.at(-1)
+      if (row?.phase === 'dispatching') {
+        marks.push(row.incarnation_id)
+        clock.mockReturnValue(Date.now() + 3000)
+      }
+    })
+    try {
+      for (const request of expired) await expect(f.call(request)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    } finally { publish.mockRestore();clock.mockRestore() }
+    expect(marks).toEqual(expired.map(r => r.incarnation_id))
+    expect(f.claimed.size).toBe(6)
+    expect(f.enterLaunch).not.toHaveBeenCalled()
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    expect(f.persisted()).toEqual([])
+    await f.call(f.register(fresh()))
+    await expect(f.call(expired[0])).rejects.toMatchObject({ code: 'FORBIDDEN' })
+    await Promise.all([f.call(f.register(fresh())), f.call(f.register(fresh()))])
+    await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+    expect(f.enterLaunch).toHaveBeenCalledTimes(3)
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches)
+  })
+
+  it('retires only the denied attempt while a different incarnation of the same Worker is live', async () => {
+    const f = await fixture(), live = f.register(fresh())
+    await f.call(live)
+    const original = f.persisted(), denied = f.register({ ...fresh(), worker_id: live.worker_id }), other = {}
+    f.work.mockImplementation(() => {
+      if (f.presence.list().some(p => p.incarnation_id === denied.incarnation_id && p.phase === 'dispatching')) throw forbid()
+    })
+    await expect(f.call(denied, other)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.persisted()).toEqual(original)
+    await Promise.all([f.call(f.register(fresh())), f.call(f.register(fresh()))])
+    f.control.revokeOwner(other)
+    await new Promise<void>(done => setImmediate(done))
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches)
+    expect(f.launches).toHaveLength(3)
+  })
+
+  it.each(['writer', 'incarnation', 'unpublished', 'unconfirmed'] as const)('does not reuse a pre-launch slot on uncertain %s', async failure => {
+    const f = await fixture(), request = f.register(fresh()), rename = fs.renameSync, replacement = randomUUID()
+    const publish = vi.spyOn(fs, 'renameSync').mockImplementationOnce(rename).mockImplementationOnce((from, to) => {
+      rename(from, to)
+      if (failure === 'incarnation') {
+        const record = JSON.parse(fs.readFileSync(to, 'utf8'))
+        record.presences[0].incarnation_id = replacement
+        fs.writeFileSync(to, JSON.stringify(record))
+      }
+    }).mockImplementationOnce((from, to) => {
+      if (failure === 'unconfirmed') rename(from, to)
+      throw Error('withdrawal not confirmed')
+    })
+    f.work.mockImplementation(() => {
+      if (!f.presence.list().some(p => p.phase === 'dispatching')) return
+      if (failure === 'writer') f.host.assertOwner.mockImplementation(() => { throw Error('lost original writer') })
+      throw forbid()
+    })
+    try {
+      await expect(f.call(request)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+      f.work.mockReset()
+      await expect(f.call(f.register(fresh()))).rejects.toMatchObject({ code: 'NOT_READY' })
+      expect(publish).toHaveBeenCalledTimes(failure === 'writer' || failure === 'incarnation' ? 2 : 3)
+    } finally { publish.mockRestore();f.host.assertOwner.mockReset() }
+    expect(f.enterLaunch).not.toHaveBeenCalled()
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
+    const retained = failure === 'incarnation' ? replacement : request.incarnation_id
+    expect(f.persisted().map(p => p.incarnation_id)).toEqual(failure === 'unconfirmed' ? [] : [retained])
+  })
+
+  it('requires physical proof even when the platform rejects immediately on entry', async () => {
+    const f = await fixture(), request = f.register(fresh())
+    f.enterLaunch.mockImplementationOnce(() => { throw forbid() })
+    await expect(f.call(request)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    expect(f.enterLaunch).toHaveBeenCalledOnce()
+    expect(f.launches).toEqual([])
+    const [slot] = f.persisted()
+    expect(slot).toMatchObject({ phase: 'dispatching', incarnation_id: request.incarnation_id })
+    expect(f.host.confirmStopped.mock.calls.map(([p]) => p)).toEqual([slot])
+    f.host.confirmStopped.mockResolvedValue(true)
+    await f.call(f.register(fresh()))
+    expect(f.persisted().map(p => p.presence_id)).toEqual(f.launches)
+    expect(f.launches).toHaveLength(1)
+  })
+
   it.each(['before-reserve', 'before-dispatch'] as const)('refuses ineligible native protection %s without consuming a slot', async stage => {
     const f = await fixture()
     const missing = Object.assign(new Error('native sandbox unavailable'), { code: 'NOT_READY' })

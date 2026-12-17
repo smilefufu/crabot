@@ -22,7 +22,7 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
   it('counts three mixed entities, including prepared and idle-live dispatches, across reconstruction', async () => {
     const f = await fixture(), owner = f.owner!
     const first = owner.reserve(identity()), second = owner.reserve(identity('claude-code'))
-    owner.markDispatching(first.presence_id);owner.markDispatching(second.presence_id)
+    owner.markDispatching(first, () => {});owner.markDispatching(second, () => {})
     owner.reserve(identity())
     expect(() => owner.reserve(identity())).toThrowError(expect.objectContaining({ code: 'CAPACITY_WAIT' }))
     const reopened = f.open();expect(reopened.list()).toHaveLength(3)
@@ -61,7 +61,7 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
     const admitted = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
     expect(admitted).toHaveLength(3)
     expect(results.filter(result => result.status === 'rejected').map(result => result.reason.code)).toEqual(Array(5).fill('CAPACITY_WAIT'))
-    for (const original of admitted) owner.markDispatching(original.presence_id)
+    for (const original of admitted) owner.markDispatching(original, () => {})
 
     finishInventory()
     await expect(late).rejects.toMatchObject({ code: 'NOT_READY' })
@@ -88,15 +88,41 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
 
   it('persists dispatching before allowing a launch and never treats another mark as a retry', async () => {
     const f = await fixture(), first = f.owner!.reserve(identity())
-    f.owner!.markDispatching(first.presence_id)
+    f.owner!.markDispatching(first, () => {})
     expect(f.open().list()[0].phase).toBe('dispatching')
     expect(() => f.owner!.cancelPrepared(first.presence_id)).toThrowError(expect.objectContaining({ code: 'FORBIDDEN' }))
-    expect(() => f.owner!.markDispatching(first.presence_id)).toThrowError(expect.objectContaining({ code: 'FORBIDDEN' }))
+    expect(() => f.owner!.markDispatching(first, () => {})).toThrowError(expect.objectContaining({ code: 'FORBIDDEN' }))
+  })
+
+  it('cannot withdraw another incarnation or a dispatch recovered by the next writer', async () => {
+    const f = await fixture(), owner = f.owner!, slot = owner.reserve(identity())
+    const reject = vi.fn(() => { throw Error('authority expired') })
+    const wrong = { ...slot, incarnation_id: randomUUID() }
+    expect(() => owner.markDispatching(wrong, reject)).toThrowError(expect.objectContaining({ code: 'FORBIDDEN' }))
+    expect(owner.list()).toEqual([slot])
+    expect(owner.markDispatching(slot, () => {})).toBe(true)
+    const reopened = f.open()
+    expect(() => reopened.markDispatching(slot, reject)).toThrowError(expect.objectContaining({ code: 'FORBIDDEN' }))
+    expect(reject).not.toHaveBeenCalled()
+    expect(reopened.list()).toEqual([{ ...slot, phase: 'dispatching' }])
+  })
+
+  it('retains the mark if the same bytes moved to a different file during the final check', async () => {
+    const f = await fixture(), owner = f.owner!, slot = owner.reserve(identity())
+    const replace = () => {
+      fs.copyFileSync(f.file, f.file + '.other')
+      fs.renameSync(f.file + '.other', f.file)
+      throw Error('authority expired')
+    }
+    expect(() => owner.markDispatching(slot, replace)).toThrowError(expect.objectContaining({ code: 'OUTCOME_UNKNOWN' }))
+    expect(() => owner.reserve(identity())).toThrowError(expect.objectContaining({ code: 'NOT_READY' }))
+    expect(f.open().list()).toEqual([{ ...slot, phase: 'dispatching' }])
+    expect(f.host.confirmStopped).not.toHaveBeenCalled()
   })
 
   it.each(['false', 'exception', 'cancel-before', 'cancel-during'] as const)('retains an unresolved original presence: %s', async kind => {
     const f = await fixture(), first = f.owner!.reserve(identity()), controller = new AbortController()
-    f.owner!.markDispatching(first.presence_id)
+    f.owner!.markDispatching(first, () => {})
     if (kind === 'false') f.host.confirmStopped.mockResolvedValue(false)
     if (kind === 'exception') f.host.confirmStopped.mockRejectedValue(Error('private raw provider /secret/path'))
     if (kind === 'cancel-before') controller.abort()
@@ -107,7 +133,7 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
   })
 
   it('holds the mutation boundary until the trusted original exit-and-resource check settles', async () => {
-    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first.presence_id)
+    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first, () => {})
     let finish!: (verified: boolean) => void, entered!: () => void
     const started = new Promise<void>(resolve => { entered = resolve })
     f.host.confirmStopped.mockImplementation(() => { entered();return new Promise(resolve => { finish = resolve }) })
@@ -120,7 +146,7 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
   })
 
   it('reuses a settled slot without allowing the old ID to affect its replacement', async () => {
-    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first.presence_id)
+    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first, () => {})
     await f.owner!.settleExited(first.presence_id, new AbortController().signal)
     const replacement = f.owner!.reserve(identity('claude-code'))
     await expect(f.owner!.settleExited(first.presence_id, new AbortController().signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
@@ -128,7 +154,7 @@ describe.skipIf(process.platform === 'win32')('user external Worker presence und
   })
 
   it('checks the original writer again after exit proof without deleting its reservation', async () => {
-    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first.presence_id)
+    const f = await fixture(), first = f.owner!.reserve(identity());f.owner!.markDispatching(first, () => {})
     f.host.confirmStopped.mockImplementation(async () => { f.host.assertOwner.mockImplementation(() => { throw Error('writer generation changed') });return true })
     await expect(f.owner!.settleExited(first.presence_id, new AbortController().signal)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
     f.host.assertOwner.mockReset();expect(f.open().list()).toHaveLength(1)
