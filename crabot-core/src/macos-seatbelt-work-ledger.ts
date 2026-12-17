@@ -7,7 +7,8 @@ import { isExecutionTaskWorkspaceBinding, type ExecutionTaskWorkspaceBinding } f
 import { WorkspaceCatalog } from 'crabot-shared/dist/workspace-catalog.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
 import type { ExecutionResourceCommitment, ExecutionResourceVector } from './execution-resource-types.js'
-import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltOriginalExit, readMacSeatbeltReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
+import { createMacSeatbeltReceipt, inspectMacOriginalFile, macSeatbeltOriginalExit, readMacSeatbeltReceipt,
+  verifyMacSeatbeltInitialReceipt, type MacSeatbeltFileIdentity } from './macos-seatbelt-receipt.js'
 import type { AgentBuiltinShellDomain, WorkerProcessIdentity } from 'crabot-shared'
 import { ExecutionPlatformRecordFile } from './execution-platform-record-file.js'
 import { syncPrivateExecutionJournalDirectory, verifyPrivateExecutionJournalDirectory } from './private-execution-journal.js'
@@ -231,13 +232,23 @@ export class MacSeatbeltWorkLedger {
     if (row.state !== 'committed' || !this.issuing.delete(commitmentId)) return fail()
     let binding = ''
     const receipt = createMacSeatbeltReceipt(this.directory, pending.domain_id,
-      id => binding = this.binding(row, pending.host_boot_id, pending.domain_id, process.pid, id))
+      id => binding = this.binding(row, pending.host_boot_id, pending.domain_id, process.pid, id),
+      (id, partial) => this.interrupted(pending, id, partial))
     try {
       const ready = { ...pending, binding, receipt: receipt.identity }
       this.save(before, before.map(slot => slot === pending ? ready : slot))
       this.openChannels.add(commitmentId)
-      return { original: this.original(ready), receipt }
+      const beforeLaunchFailed = () => {
+        if (this.openChannels.has(commitmentId)) this.interrupted(ready, receipt.identity, false)
+      }
+      return { original: this.original(ready), receipt, beforeLaunchFailed }
     } catch (error) { fs.closeSync(receipt.fd); throw error }
+  }
+  private interrupted(slot: WorkSlot, identity: MacSeatbeltFileIdentity, partial: boolean): void {
+    try {
+      this.assertOwner()
+      this.reconcile(slot, false, { identity, partial })
+    } catch { /* Keep the original failure and the unconfirmed charge for ordinary recovery. */ }
   }
   recordSourceOffer(original: OriginalWork): void {
     const rows = this.slots(), slot = rows.find(r => r.commitment_id === original.commitment_id)
@@ -279,7 +290,7 @@ export class MacSeatbeltWorkLedger {
     for (const slot of this.slots()) if (!slot.exit_verified && eligible(slot.commitment_id)) active.add(slot.commitment_id)
     return { returned, held: active.size }
   }
-  private reconcile(slot: WorkSlot, acknowledgePriorExit = false): boolean {
+  private reconcile(slot: WorkSlot, acknowledgePriorExit = false, unlaunched?: { identity: MacSeatbeltFileIdentity; partial: boolean }): boolean {
     const current = this.account.snapshot().commitments.find(c => c.commitment_id === slot.commitment_id)
     if (!current && !slot.exit_verified && slot.receipt !== null) return false
     const row = this.funding(slot, current?.state ?? 'unknown')
@@ -293,14 +304,20 @@ export class MacSeatbeltWorkLedger {
       const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK)
       try { actual = macOriginalPath(file, fd) } finally { fs.closeSync(fd) }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+    if (unlaunched && (!actual || changed || current?.state !== 'committed' || slot.source_offered || slot.exit_verified
+      || slot.core_pid !== process.pid || slot.runtime_id !== this.selected.runtimeId
+      || !isDeepStrictEqual(actual, unlaunched.identity) || slot.receipt && !isDeepStrictEqual(actual, slot.receipt))) return false
     if (actual) {
       const id = slot.receipt ?? actual, header = slot.receipt ? slot.binding : this.binding(row, slot.host_boot_id, slot.domain_id, slot.core_pid, id)
-      const outcome = readMacSeatbeltReceipt(this.directory, slot.domain_id, header, id, slot.core_pid, true, changed)
-      if (!slot.receipt && outcome.prepared) return false
-      if (current && !changed && slot.receipt && !macSeatbeltOriginalExit(outcome, slot.source_offered, macOriginalNative().inspectProcess)) return false
+      if (unlaunched) verifyMacSeatbeltInitialReceipt(this.directory, slot.domain_id, header, id, unlaunched.partial)
+      else {
+        const outcome = readMacSeatbeltReceipt(this.directory, slot.domain_id, header, id, slot.core_pid, true, changed)
+        if (!slot.receipt && outcome.prepared) return false
+        if (current && !changed && slot.receipt && !macSeatbeltOriginalExit(outcome, slot.source_offered, macOriginalNative().inspectProcess)) return false
+      }
     } else if (current && slot.receipt) return false
-    // A pending receipt was never returned to a holder. Only a successor may finish an interrupted publication.
-    if (!slot.receipt && !changed && slot.runtime_id === this.selected.runtimeId) return false
+    // The same Core cannot infer an interrupted publication later from an empty slot.
+    if (!unlaunched && !slot.receipt && !changed && slot.runtime_id === this.selected.runtimeId) return false
     this.assertOwner()
     if (current && !slot.exit_verified) {
       const rows = this.slots(), verified = { ...slot, exit_verified: true }

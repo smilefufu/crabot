@@ -1,4 +1,4 @@
-import childProcess from 'node:child_process'
+import childProcess, { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import fs from 'node:fs'
@@ -6,8 +6,10 @@ import path from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WorkspaceCatalog } from 'crabot-shared/dist/workspace-catalog.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
+import { createMacSeatbeltShellBackend } from './macos-seatbelt-channel.js'
 import { MacSeatbeltWorkLedger, macOriginalNative } from './macos-seatbelt-work-ledger.js'
 
+vi.mock('node:child_process', async original => ({ ...await original<typeof import('node:child_process')>(), spawn: vi.fn() }))
 const darwin = it.skipIf(process.platform !== 'darwin' || !process.getuid?.())
 const folders: string[] = []
 const held: MacSeatbeltWorkLedger[] = []
@@ -43,6 +45,118 @@ function fixture() {
   const charges = () => new DurableExecutionResourceLedger(directory, limit, new Map([[instance, limit]]), 65536).snapshot().commitments
   return { directory, installRoot, initial, open, prepare, charges, revoke() { current = false } }
 }
+
+function interruptHeader(f: ReturnType<typeof fixture>, interrupt: (file: string, fd: number, header: string) => void) {
+  const reservation = f.initial.reserve(randomUUID(), { memory_bytes: 1024, pids: 2 })
+  if (reservation.status !== 'reserved') throw Error('missing capacity')
+  const { commitment_id } = f.initial.commit(reservation.commitment)
+  const rows = JSON.parse(fs.readFileSync(path.join(f.directory, 'native-work-bindings.json'), 'utf8'))
+  const file = path.join(f.directory, rows.at(-1).domain_id + '.receipt')
+  let closed: number | undefined
+  const write = fs.writeFileSync
+  const interrupted = vi.spyOn(fs, 'writeFileSync').mockImplementation((target, bytes, ...args) => {
+    if (typeof target === 'number' && typeof bytes === 'string' && /^[a-f0-9]{64}\n$/.test(bytes)) {
+      closed = target
+      interrupt(file, target, bytes)
+      throw Error('receipt ENOSPC')
+    }
+    write(target, bytes, ...args)
+  })
+  try { expect(() => f.initial.createReceipt(commitment_id)).toThrow('receipt ENOSPC') }
+  finally { interrupted.mockRestore() }
+  expect(closed).toBeTypeOf('number')
+  expect(() => fs.fstatSync(closed!)).toThrow()
+  return { file, commitment_id }
+}
+
+darwin('returns only the original interrupted header charge and immediately reuses the same capacity', () => {
+  const f = fixture(), sibling = f.prepare()
+  for (const length of [0, 19, 65]) {
+    const { file, commitment_id } = interruptHeader(f, (_, fd, header) => fs.writeSync(fd, header.slice(0, length)))
+    expect(fs.existsSync(file)).toBe(false)
+    expect(f.initial.channelEnded(commitment_id)).toBe(false)
+    expect(f.initial.recover()).toEqual({ returned: 0, held: 0 })
+    expect(f.charges().map(row => row.commitment_id)).toEqual([sibling.commitment_id])
+  }
+  const next = f.prepare()
+  f.initial.close()
+  expect(f.open(randomUUID()).recover()).toEqual({ returned: 0, held: 2 })
+  expect(f.charges().map(row => row.commitment_id)).toEqual([sibling.commitment_id, next.commitment_id])
+})
+
+darwin('retains a changed header, replacement, lost writer or failed settlement across restarts', () => {
+  for (const failure of ['content', 'mode', 'replacement', 'writer', 'native-work-bindings.json', 'resource-commitments.json']) {
+    const f = fixture(), rename = fs.renameSync
+    const { file, commitment_id } = interruptHeader(f, (name, fd) => {
+      if (failure === 'content') fs.writeSync(fd, 'wrong')
+      if (failure === 'mode') fs.chmodSync(name, 0o640)
+      if (failure === 'replacement') {
+        fs.renameSync(name, name + '.original')
+        fs.writeFileSync(name, '', { mode: 0o600 })
+      }
+      if (failure === 'writer') f.initial.close()
+      if (failure.endsWith('.json')) vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (to === path.join(f.directory, failure)) throw Error('settlement ENOSPC')
+        rename(from, to)
+      })
+    })
+    vi.restoreAllMocks()
+    f.initial.close()
+    const original = fs.lstatSync(file, { bigint: true })
+    for (let i = 0; i < 2; i++) {
+      const successor = f.open(randomUUID())
+      expect(successor.recover(), failure).toEqual({ returned: 0, held: 1 })
+      expect(f.charges().map(row => row.commitment_id)).toEqual([commitment_id])
+      expect(fs.lstatSync(file, { bigint: true }).ino).toBe(original.ino)
+      successor.close()
+    }
+  }
+})
+
+darwin('refunds the original work before launcher entry, never on a synchronous spawn failure', async () => {
+  const f = fixture(), sibling = f.prepare(), data = path.dirname(f.directory)
+  const catalog = new WorkspaceCatalog({ dataRoot: data, storageRoot: path.join(path.dirname(data), 'work'),
+    files: require('../../scripts/lib/process-identity.cjs') })
+  await catalog.initialize()
+  const worker_id = 'w-' + randomUUID(), dir = path.join((await catalog.get('default')).root, 'tasks', worker_id)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const st = fs.lstatSync(dir, { bigint: true })
+  const task_workspace = { layout: 'default_task' as const, worker_id, device: String(st.dev), inode: String(st.ino) }
+  const coreRoot = path.resolve(__dirname, '../..'), python = path.join(coreRoot, 'package.json')
+  const programs = { coreRoot, python, assertCurrent: vi.fn() }
+  const backend = createMacSeatbeltShellBackend({ selected: { assertCurrent() {} }, programs,
+    budget: { work: { memory_bytes: 1024, pids: 2, nano_cpus: 100 },
+      shell: { cpu_seconds: 1, file_bytes: 1024, file_descriptors: 16, timeout_ms: 1000 } } },
+    f.initial, f.directory, () => f.initial.recover())
+  vi.mocked(spawn).mockImplementation(() => { throw Error('launcher refused') })
+  const offered = vi.spyOn(f.initial, 'recordSourceOffer')
+  const open = (signal = new AbortController().signal) => {
+    const attempt_id = randomUUID()
+    return backend.open({ operation: 'prepare', attempt_id, stdin_bytes: 1, source_sha256: 'c'.repeat(64), task_workspace },
+      'builtin-shell-' + attempt_id, () => {}, () => {}, signal)
+  }
+  programs.assertCurrent.mockImplementationOnce(() => {
+    fs.renameSync(dir, dir + '.original'); fs.mkdirSync(dir, { mode: 0o700 })
+  })
+  await expect(open()).rejects.toThrow('MAC_SEATBELT_ORIGINAL_UNVERIFIED')
+  fs.rmdirSync(dir); fs.renameSync(dir + '.original', dir)
+  expect(f.charges().map(row => row.commitment_id)).toEqual([sibling.commitment_id])
+  const realpath = fs.realpathSync
+  vi.spyOn(fs, 'realpathSync').mockImplementation(file => file === process.execPath ? python : realpath(file))
+  const stop = new AbortController()
+  programs.assertCurrent.mockImplementationOnce(() => {}).mockImplementationOnce(() => stop.abort())
+  await expect(open(stop.signal)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+  expect(f.charges().map(row => row.commitment_id)).toEqual([sibling.commitment_id])
+  expect(fs.readdirSync(f.directory).filter(n => n.endsWith('.receipt'))).toEqual([sibling.domain_id + '.receipt'])
+  expect(spawn).not.toHaveBeenCalled()
+  await expect(open()).rejects.toThrow('launcher refused')
+  expect(spawn).toHaveBeenCalledOnce()
+  expect(offered).not.toHaveBeenCalled()
+  expect(f.initial.recover()).toEqual({ returned: 0, held: 1 })
+  f.initial.close()
+  expect(f.open(randomUUID()).recover()).toEqual({ returned: 0, held: 2 })
+  expect(f.charges()).toHaveLength(2)
+})
 
 darwin('independently resolves the bound Worker from the original catalog on every use', async () => {
   const f = fixture(), data = path.dirname(f.directory), root = path.dirname(data)

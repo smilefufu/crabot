@@ -24,6 +24,7 @@ export interface MacSeatbeltShellAdmission {
   assertCurrent(): Promise<void>
   confirmPrepared(prepared: MacSeatbeltPrepared): void
   recordSourceOffer(): void
+  beforeLaunchFailed?(): void
   recheckEndedWork?(): void
   settlement: Pick<MacSeatbeltWorkLedger, 'confirmWorkStopped' | 'requireWorkspace'>
 }
@@ -53,9 +54,9 @@ export function createMacSeatbeltShellBackend(installed: ShellInstallation, ledg
       const reserved = ledger.reserve(executionId, { memory_bytes, pids })
       if (reserved.status !== 'reserved') throw Object.assign(Error('Mac work capacity unavailable'), { code: 'CAPACITY_WAIT' })
       const committed = ledger.commit(reserved.commitment)
-      const { original, receipt } = ledger.createReceipt(committed.commitment_id)
+      const { original, receipt, beforeLaunchFailed } = ledger.createReceipt(committed.commitment_id)
       return openMacSeatbeltShell({ programs, privateDirectory, workspace, domainId: original.domain_id, binding: original.binding,
-        receipt, resources: { ...committed.resources, nano_cpus: budget.work.nano_cpus }, limits: budget.shell,
+        receipt, beforeLaunchFailed, resources: { ...committed.resources, nano_cpus: budget.work.nano_cpus }, limits: budget.shell,
         async assertCurrent() { selected.assertCurrent() },
         confirmPrepared(prepared) {
           const actual = readMacSeatbeltReceipt(privateDirectory, original.domain_id, original.binding, original.receipt, process.pid, true)
@@ -99,14 +100,20 @@ export async function openMacSeatbeltShell(admission: MacSeatbeltShellAdmission,
     programs.assertCurrent()
   }
   const child = await (async () => {
+    let launchEntered = false
     try {
       await verifyWork()
       if (process.platform !== 'darwin' || !process.getuid?.() || process.geteuid?.() !== process.getuid()
         || fs.realpathSync(helper) !== helper || fs.realpathSync(python) !== python || !python.startsWith(coreRoot + path.sep)
         || !fs.realpathSync(process.execPath).startsWith(coreRoot + path.sep)) throw unavailable()
+      if (signal.aborted) throw unavailable()
+      launchEntered = true
       return spawn(python, ['-I', '-S', '-B', helper], { cwd: admission.workspace, env: { LANG: 'C', PATH: '/usr/bin:/bin' },
         stdio: ['ignore', 'pipe', 'pipe', 'pipe', receipt.fd] })
-    } finally { fs.closeSync(receipt.fd) }
+    } finally {
+      fs.closeSync(receipt.fd)
+      if (!launchEntered) admission.beforeLaunchFailed?.()
+    }
   })().catch(error => {
     admission.recheckEndedWork?.()
     throw error
