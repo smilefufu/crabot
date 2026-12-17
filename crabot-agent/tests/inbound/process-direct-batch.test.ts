@@ -30,6 +30,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import type { Event, RpcClient } from 'crabot-shared'
 import { ConfigLoader } from '../../src/core/config-loader.js'
+import { REQUIRED_MAINLINE_WORKER_SKILL_NAMES } from '../../src/workers/capability-policy.js'
 import type { LLMStreamParams } from '../../src/engine/index.js'
 import type { ManagerRegistry } from '../../src/manager/registry.js'
 import type { EpisodeResult } from '../../src/manager/loop.js'
@@ -43,10 +44,10 @@ import type {
   RuntimeSceneProfile,
   ToolAccessConfig,
 } from '../../src/types.js'
-import { authorizedEvent, makeAgentConfig, makeFriend, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
+import { authorizedEvent, makeWorkerAgentConfig, makeFriend, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
 import {
   makeManagerScript,
-  searchMemoryBlock,
+  memoryTurns,
   sendMessageBlock,
   spawnWorkerBlock,
   type ManagerScript,
@@ -107,7 +108,11 @@ interface Internals {
   onEvent(event: Event): Promise<void>
   processDirectBatch(batch: ReadonlyArray<{ message: ChannelMessage; friend: Friend }>): Promise<void>
   processGroupLaneBatch(batch: ReadonlyArray<{ messages: BufferedMessage[]; sessionId: string }>): Promise<void>
-  buildBuiltinWorkerRuntime(ctx: unknown): { tools: () => ReadonlyArray<{ name: string }> }
+  buildBuiltinWorkerRuntime(ctx: unknown): {
+    prepareTools: () => Promise<void>
+    tools: () => ReadonlyArray<{ name: string }>
+  }
+  agentHandler: unknown
   contextAssembler: unknown
   channelPorts: Map<string, number>
   crabSelfHandles: Map<string, string>
@@ -133,6 +138,7 @@ interface Internals {
   rpcClient: {
     callModuleManagerSensitive: RpcClient['callModuleManagerSensitive']
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
+    callSensitive: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
 }
@@ -145,7 +151,7 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
 
   /** 唯一的顺序事实来源。 */
   let calls: string[]
-  let rpcCalls: Array<{ port: number; method: string; params: Record<string, unknown> }>
+  let rpcCalls: Array<{ port: number; method: string; params: Record<string, unknown>; sensitive?: boolean }>
   let sceneCalls: Array<{ channelId: string; sessionId: string; sessionType: string; friendId?: string }>
 
   // 可按测试改写的响应
@@ -164,7 +170,8 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       updateConfig: () => {},
     }
 
-    agent = new UnifiedAgent(makeAgentConfig({ configured: true, moduleId: 'direct-batch-agent', port: 19997 }))
+    const config = makeWorkerAgentConfig({ moduleId: 'direct-batch-agent', port: 19997 }, REQUIRED_MAINLINE_WORKER_SKILL_NAMES)
+    agent = new UnifiedAgent(config)
     internals = agent as unknown as Internals
     vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
     vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
@@ -202,12 +209,15 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
           calls.push('add_reaction')
           if (reactionFails) throw new Error('channel 不支持 add_reaction')
           return {}
-        case 'search_short_term':
-          calls.push('search_short_term')
-          return { results: [] }
         default:
           return {}
       }
+    }
+    internals.rpcClient.callSensitive = async (port, method, params) => {
+      rpcCalls.push({ port, method, params: params as Record<string, unknown>, sensitive: true })
+      if (method !== 'search_short_term') throw new Error(`Unexpected sensitive RPC: ${method}`)
+      calls.push(method)
+      return { results: [] }
     }
 
     // 场景画像：cutover 后由 `ManagerPrincipalStore` 在唤醒边界解析（不再走 assembleFrontContext）。
@@ -327,22 +337,15 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
     return internals.managerStack.principals.get(MANAGER_KEY)
   }
 
-  /**
-   * manager 派出去的 builtin worker 实际拿到的工具面（§8.2 权限身份的终点）。
-   *
-   * `principalPermissions` 就是派活那一刻随 spawn 下传、落进 `context.json` 的那份快照
-   * （PR #59 review：worker 只认自己这份，不回头读会话级缓存）；不传 = 系统派工那一档。
-   */
-  function workerToolNames(principalPermissions?: ResolvedPermissions): string[] {
-    return internals
-      .buildBuiltinWorkerRuntime({
-        worker_id: 'w-probe',
-        workspace: { root: dataDir.root },
-        origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
-        ...(principalPermissions ? { principal_permissions: principalPermissions } : {}),
-      })
-      .tools()
-      .map((t) => t.name)
+  async function workerToolNames(): Promise<string[]> {
+    const runtime = internals.buildBuiltinWorkerRuntime({
+      worker_id: 'w-probe',
+      workspace: { root: dataDir.root },
+      origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
+      resolve_permissions: async () => principal()?.permissions ?? null,
+    })
+    await runtime.prepareTools()
+    return runtime.tools().map(tool => tool.name)
   }
 
   /** 拦下真实 spawn（不起真 worker），只看 manager 递给 harness 的派活参数。 */
@@ -704,7 +707,7 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
         session_type: 'private',
       })
 
-      // 派活那一刻：身份与它算好的档位一起随 spawn 下传（PR #59 review：worker 之后只认这份）
+      // 派活时记录发起人和当时的权限，执行前再按主体刷新。
       expect(spawn.calls).toHaveLength(1)
       const params = spawn.calls[0] as {
         origin: { creator_friend_id?: string }
@@ -714,23 +717,24 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       expect(params.principal_permissions).toEqual(FRIEND_PERMS)
 
       // 语义落点：这个 worker 真的看得到 Bash（shell 开）、看不到写文件工具（file_io 关）
-      // ——`narrowWorkerPermissions` 取的正是随 spawn 下传的这份。
-      const names = workerToolNames(params.principal_permissions)
+      const names = await workerToolNames()
       expect(names).toContain('Bash')
+      expect(names).not.toContain('Read')
       expect(names).not.toContain('Write')
       expect(names).not.toContain('Edit')
     })
 
-    it('解析失败时不写入身份，worker 退回固定档位（不是放开也不是沿用上一轮）', async () => {
+    it('解析失败时不写入身份，worker 不获得需要主体授权的工具', async () => {
       boot()
       permsResponse = 'throw'
       await internals.processDirectBatch(batchOf([makeMessage({ id: 'm-1', type: 'private' })]))
 
       expect(principal()!.permissions).toBeNull()
-      // 退回 F 阶段固定档位：file_io 开着（BUILTIN_WORKER_PERMISSIONS），不因解析失败而放宽到
-      // messaging / remote_exec
-      const names = workerToolNames()
-      expect(names).toContain('Write')
+      const names = await workerToolNames()
+      expect(names).not.toContain('Bash')
+      expect(names).not.toContain('Read')
+      expect(names).not.toContain('Write')
+      expect(names).not.toContain('Edit')
       expect(names).not.toContain('send_message')
     })
   })
@@ -741,16 +745,16 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
 
   describe('memory 权限档位（变异靶 M5）', () => {
     it('按该 friend 解析出的 memory_scopes 授权读写，不是 public/全局', async () => {
-      boot([[searchMemoryBlock()]])
+      boot(memoryTurns())
       await internals.processDirectBatch(batchOf([makeMessage({ id: 'm-1', type: 'private' })]))
 
       const search = rpcCalls.find((c) => c.method === 'search_short_term')
       expect(search, 'manager 真实工具面上的 search_memory 应当打到 memory 模块').toBeDefined()
-      expect(search!.port).toBe(MEMORY_PORT)
+      expect(search).toMatchObject({ port: MEMORY_PORT, sensitive: true })
       expect(search!.params.accessible_scopes).toEqual(['friend-scope-a', 'friend-scope-b'])
-      expect(search!.params.min_visibility).toBe('internal')
-      // 反向钉死：不能退化成"公开可见 + 无 scope 限制"
-      expect(search!.params.min_visibility).not.toBe('public')
+      expect(search!.params.access_context).toEqual({
+        actor_kind: 'conversation', memory_enabled: true, scene: { type: 'friend', friend_id: 'f-1' },
+      })
 
       // 同一份档位随 spawn 下传给 worker
       expect(principal()!.memory).toEqual({
@@ -761,15 +765,16 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       })
     })
 
-    it('身份解析失败时私聊不回落到 legacy session 配置（仍不是公开）', async () => {
-      boot([[searchMemoryBlock()]])
+    it('身份解析失败时私聊仅保留本会话范围，不读旧配置、不发起记忆搜索', async () => {
+      boot(memoryTurns())
       permsResponse = 'throw'
       await internals.processDirectBatch(batchOf([makeMessage({ id: 'm-1', type: 'private' })]))
 
       expect(calls).not.toContain('get_session_config')
-      const search = rpcCalls.find((c) => c.method === 'search_short_term')
-      expect(search!.params.accessible_scopes).toEqual(['sess-1'])
-      expect(search!.params.min_visibility).toBe('internal')
+      expect(principal()!.permissions).toBeNull()
+      expect(principal()!.memory.read_accessible_scopes).toEqual(['sess-1'])
+      expect(script.streams.length).toBeGreaterThanOrEqual(2) // 已走到脚本中的搜索轮次
+      expect(rpcCalls.filter(c => c.port === MEMORY_PORT)).toEqual([])
     })
   })
 
