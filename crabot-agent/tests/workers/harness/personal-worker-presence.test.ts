@@ -273,6 +273,51 @@ it.skipIf(process.platform === 'win32' || !tmuxAvailable).each(['codex', 'claude
   }, 12000,
 )
 
+it.skipIf(process.platform === 'win32' || !tmuxAvailable)('uses only the registered original terminal after restart, even if tmux recycles both ids', async () => {
+  const privateScope = { socketPath: join(directory, 'work.sock'), libraryPath: '' }
+  const setup = new TmuxDriver({ privateScope })
+  const id = original('a'), name = 'crabot-w-a-1'
+  const driver = new TmuxDriver({ privateScope, original: session => owner.verifiedTerminal(session) })
+  const spec = { name, cwd: directory, argv: ['/bin/cat'] }
+  const endpoints: TmuxControlEndpoint[] = []
+  owner = new PersonalWorkerPresences(ledger, current, driver)
+  try {
+    await owner.run(id, current, async () => { endpoints.push(await driver.newSession(spec)) })
+    const target = await driver.readProcessCarrier(name)
+    owner = new PersonalWorkerPresences(ledger, current, driver)
+    expect(await driver.isAlive(name)).toBe(true)
+    await driver.sendText(name, 'original question')
+    await driver.sendKeys(name, ['1', ';', 'Enter'])
+    await vi.waitFor(async () => expect((await driver.capturePane(name)).text).toContain('original question'))
+    await vi.waitFor(async () => expect((await driver.capturePane(name)).text).toContain('1;'))
+    await driver.killSession(name)
+    await vi.waitFor(async () => expect(await driver.isAlive(name)).toBe(false))
+    endpoints.push(await setup.newSession(spec))
+    const replacement = await setup.readProcessCarrier(name)
+    expect(replacement.pane_pid).not.toBe(target.pane_pid)
+    expect(replacement.pane_id).toBe(target.pane_id)
+    expect(replacement.session_id).toBe(target.session_id)
+    await expect(driver.isAlive(name)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    // The second driver models a replacement between OS verification and the tmux command.
+    for (const actor of [driver, new TmuxDriver({ privateScope, original: async () => target })]) {
+      await expect(actor.pasteText(name, 'not for this user')).rejects.toThrow()
+      await expect(actor.sendKeys(name, ['Escape'])).rejects.toThrow()
+      await expect(actor.capturePane(name)).rejects.toThrow()
+      await expect(actor.killSession(name)).rejects.toThrow()
+    }
+    expect((await setup.capturePane(name)).text.trim()).toBe('')
+    expect(await setup.readProcessCarrier(name)).toEqual(replacement)
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toHaveLength(1)
+    await setup.killSession(name)
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toBeUndefined()
+  } finally {
+    await setup.killSession(name)
+    for (const endpoint of endpoints) await removeTmuxControlEndpoint(endpoint)
+  }
+}, 14000)
+
 it.skipIf(process.platform === 'win32' || !tmuxAvailable)('records the exact tmux creation, never a later namesake, and requires kernel exit', async () => {
   const driver = new TmuxDriver({ privateScope: { socketPath: join(directory, 'worker.sock'), libraryPath: '' } })
   const id = original('a')

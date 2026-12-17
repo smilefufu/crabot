@@ -15,6 +15,7 @@ import { assertHostExecutionAllowed } from '../../engine/execution-protection.js
 import os from 'node:os'
 import { join, dirname } from 'node:path'
 import type { WorkerProcessIdentity } from 'crabot-shared'
+import { isTerminalControlKey } from 'crabot-shared/dist/terminal-control-key.js'
 import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
@@ -32,6 +33,7 @@ const execFileAsync = promisify(execFile)
 
 /** tmux client commands must never hold a Manager tool open indefinitely. */
 export const DEFAULT_TMUX_COMMAND_TIMEOUT_MS = 15_000
+const CARRIER_CHANGED = 'crabot-worker-unverified-' + randomUUID()
 const CARRIER_FORMAT = '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'
 
 function normalizedPaneTerm(value: string | undefined): string {
@@ -84,16 +86,21 @@ export function privateWorkerStart(env: Record<string, string>): boolean {
   return !!currentWorkerLaunch() && PRIVATE_WORKER_KEYS.some(key => key in env)
 }
 
+type OriginalTerminal = (name: string) => Promise<TmuxProcessCarrier | null | undefined>
+
 export class TmuxDriver {
+  private readonly original?: OriginalTerminal
   private readonly tmuxBin: string
   private readonly commandTimeoutMs: number
   private readonly privateScope?: { socketPath: string; libraryPath: string }
 
   constructor(opts?: {
+    original?: OriginalTerminal
     tmuxBin?: string
     commandTimeoutMs?: number
     privateScope?: { socketPath: string; libraryPath: string }
   }) {
+    this.original = opts?.original
     this.tmuxBin = opts?.tmuxBin ?? 'tmux'
     this.commandTimeoutMs = opts?.commandTimeoutMs ?? DEFAULT_TMUX_COMMAND_TIMEOUT_MS
     this.privateScope = opts?.privateScope
@@ -210,6 +217,12 @@ exec ${paneCommand}
         ...controlEndpoint,
         enableRemainOnExit: async () => {
           try {
+            const target = await this.original?.(spec.name)
+            if (target === null) return
+            if (target) {
+              await this.guarded(target, 'set-option -w -t ' + target.pane_id + ' remain-on-exit on')
+              return
+            }
             await this.run([
               'set-option',
               '-w',
@@ -252,7 +265,7 @@ exec ${paneCommand}
   async sendText(name: string, text: string): Promise<void> {
     await this.pasteText(name, text)
     assertHostExecutionAllowed()
-    await this.run(['send-keys', '-t', name, 'Enter'])
+    await this.sendKeys(name, ['Enter'])
   }
 
   /** Paste exactly one buffer and deliberately do not commit it. */
@@ -260,8 +273,11 @@ exec ${paneCommand}
     if (text.length === 0) return
     assertHostExecutionAllowed()
     const bufferName = `crabot-sendtext-${randomUUID()}`
-    await this.loadBufferFromStdin(bufferName, text)
+    const target = await this.original?.(name)
+    if (target === null || target?.dead) throw this.invalidCarrier()
     try {
+      await this.loadBufferFromStdin(bufferName, text, target)
+      if (target) return
       assertHostExecutionAllowed()
       await this.run(['paste-buffer', '-p', '-r', '-d', '-b', bufferName, '-t', name])
     } catch (error) {
@@ -272,28 +288,48 @@ exec ${paneCommand}
 
   /** Capture only the current viewport. */
   async capturePane(name: string): Promise<PaneSnapshot> {
+    const target = await this.original?.(name)
+    if (target === null) throw this.invalidCarrier()
+    const capture = async (args: string[], format?: string) => {
+      if (target) {
+        const command = [...args, '-t', target.pane_id, ...(format ? ["'" + format + "'"] : [])]
+        return this.guarded(target, command.join(' '))
+      }
+      return (await this.run([...args, '-t', name, ...(format ? [format] : [])])).stdout
+    }
     const [plain, styled, cursor] = await Promise.all([
-      this.run(['capture-pane', '-p', '-J', '-t', name]),
-      this.run(['capture-pane', '-p', '-e', '-t', name]).catch(() => undefined),
-      this.run(['display-message', '-p', '-t', name, '#{cursor_x},#{cursor_y}']).catch(() => undefined),
+      capture(['capture-pane', '-p', '-J']),
+      capture(['capture-pane', '-p', '-e']).catch(() => undefined),
+      capture(['display-message', '-p'], '#{cursor_x},#{cursor_y}').catch(() => undefined),
     ])
     // The pane can exit while capture-pane is in flight. Check after capture so
     // tmux's replacement dead-pane text never masquerades as a live viewport.
     const dead = !(await this.isAlive(name))
-    const coordinates = cursor?.stdout.trim().match(/^(\d+),(\d+)$/)
+    const coordinates = cursor?.trim().match(/^(\d+),(\d+)$/)
     return {
-      text: plain.stdout,
-      ...(styled ? { styled_text: styled.stdout } : {}),
+      text: plain,
+      ...(styled !== undefined ? { styled_text: styled } : {}),
       ...(coordinates ? { cursor: { x: Number(coordinates[1]), y: Number(coordinates[2]) } } : {}),
       dead,
     }
   }
 
   async sendKeys(name: string, keys: string[]): Promise<void> {
+    const target = await this.original?.(name)
+    if (target === null || target?.dead) throw this.invalidCarrier()
+    if (target) {
+      // A supported raw key may itself be a command separator or quote in tmux's command language.
+      if (keys.some(key => !isTerminalControlKey(key))) throw this.invalidCarrier()
+      const quoted = keys.map(key => '"' + key.replace(/[^a-z0-9-]/gi, c => '\\' + c.charCodeAt(0).toString(8).padStart(3, '0')) + '"')
+      await this.guarded(target, 'send-keys -t ' + target.pane_id + ' -- ' + quoted.join(' '))
+      return
+    }
     await this.run(['send-keys', '-t', name, ...(this.privateScope ? ['--'] : []), ...keys])
   }
 
   async isAlive(name: string): Promise<boolean> {
+    const target = await this.original?.(name)
+    if (target !== undefined) return !!target && !target.dead
     try {
       const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_dead}'])
       return stdout.trim() === '0'
@@ -303,6 +339,8 @@ exec ${paneCommand}
   }
 
   private async hasSession(name: string): Promise<boolean> {
+    const target = await this.original?.(name)
+    if (target !== undefined) return target !== null
     try {
       await this.run(['has-session', '-t', name])
       return true
@@ -315,26 +353,42 @@ exec ${paneCommand}
     return readTmuxControlState(endpoint)
   }
 
-  async paneCommand(name: string): Promise<string | null> {
+  // tmux can reuse both IDs after a server restart. Recheck inside the command that acts on
+  // the pane, including the server PID. Only validated IDs, generated buffer names and fixed commands enter it.
+  private guardedArgs(target: TmuxProcessCarrier, command: string): string[] {
+    const observed = '#{pid}.#{pane_pid}.#{session_name}.#{session_id}.#{pane_id}.#{pane_dead}'
+    const expected = [target.server_pid, target.pane_pid, target.session_name, target.session_id, target.pane_id, Number(target.dead)].join('.')
+    return ['-N', 'if-shell', '-F', '-t', target.pane_id, '#{==:' + observed + ',' + expected + '}',
+      command, 'display-message -p ' + CARRIER_CHANGED]
+  }
+
+  private async guarded(target: TmuxProcessCarrier, command: string): Promise<string> {
+    const { stdout } = await this.run(this.guardedArgs(target, command), true)
+    if (stdout.trim() === CARRIER_CHANGED) throw this.invalidCarrier()
+    return stdout
+  }
+
+  private async paneField(name: string, field: string): Promise<string | null> {
+    const target = await this.original?.(name)
+    if (target === null) return null
+    if (target) {
+      const result = await this.guarded(target, "display-message -p -t " + target.pane_id + " '#{" + field + "}'")
+      return result.trim() || null
+    }
     try {
-      // tmux 对不存在的 target 也会以 exit 0 返回空输出(不抛错),所以用是否有内容来判定,
-      // 而不是依赖 catch。
-      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_current_command}'])
-      const trimmed = stdout.trim()
-      return trimmed.length > 0 ? trimmed : null
+      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{' + field + '}'])
+      return stdout.trim() || null
     } catch {
       return null
     }
   }
 
+  async paneCommand(name: string): Promise<string | null> {
+    return this.paneField(name, 'pane_current_command')
+  }
+
   async panePipe(name: string): Promise<string | null> {
-    try {
-      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_pipe}'])
-      const trimmed = stdout.trim()
-      return trimmed.length > 0 ? trimmed : null
-    } catch {
-      return null
-    }
+    return this.paneField(name, 'pane_pipe')
   }
 
   /** No prefix selection, full-server enumeration or terminal contents. Not stop/ownership proof. */
@@ -380,6 +434,12 @@ exec ${paneCommand}
   }
 
   async killSession(name: string): Promise<void> {
+    const target = await this.original?.(name)
+    if (target === null) return
+    if (target) {
+      await this.guarded(target, 'kill-pane -t ' + target.pane_id)
+      return
+    }
     try {
       await this.run(['kill-session', '-t', name])
     } catch {
@@ -388,7 +448,7 @@ exec ${paneCommand}
   }
 
   private run(args: string[], cLocale = false): Promise<{ stdout: string; stderr: string }> {
-    const env = this.clientEnv()
+    const env = this.clientEnv(args[0] === '-N' && !!this.original)
     return execFileAsync(this.tmuxBin, this.clientArgs(args), {
       env: cLocale ? { ...env, LC_ALL: 'C', LANG: 'C' } : env,
       timeout: this.commandTimeoutMs,
@@ -400,8 +460,8 @@ exec ${paneCommand}
     return this.privateScope ? ['-f', '/dev/null', '-S', this.privateScope.socketPath, ...args] : args
   }
 
-  private clientEnv(): Record<string, string> {
-    if (currentWorkerLaunch()) {
+  private clientEnv(registered = false): Record<string, string> {
+    if (registered || currentWorkerLaunch()) {
       // The first client can create a long-lived tmux server. Do not inherit the caller's execution environment.
       const env: Record<string, string> = {}
       for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TMUX_TMPDIR']) {
@@ -417,9 +477,14 @@ exec ${paneCommand}
   }
 
   /** `tmux load-buffer -b <name> -` 从 stdin 灌入内容,不把文本经过 shell 参数或临时文件。 */
-  private loadBufferFromStdin(bufferName: string, content: string): Promise<void> {
+  private loadBufferFromStdin(bufferName: string, content: string, target?: TmuxProcessCarrier): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.tmuxBin, this.clientArgs(['load-buffer', '-b', bufferName, '-']), { env: this.clientEnv() })
+      const args = target ? this.guardedArgs(target,
+        'load-buffer -b ' + bufferName + ' - ; paste-buffer -p -r -d -b ' + bufferName + ' -t ' + target.pane_id,
+      ) : ['load-buffer', '-b', bufferName, '-']
+      const child = spawn(this.tmuxBin, this.clientArgs(args), { env: this.clientEnv(!!target) })
+      let refused = false
+      if (target) child.stdout.on('data', () => { refused = true })
       let stderr = ''
       let settled = false
       let timer: ReturnType<typeof setTimeout>
@@ -441,7 +506,8 @@ exec ${paneCommand}
       child.on('error', (error) => finish(error))
       child.stdin.on('error', (error) => finish(error))
       child.on('close', (code) => {
-        if (code === 0) finish()
+        if (refused) finish(this.invalidCarrier())
+        else if (code === 0) finish()
         else finish(new Error(`tmux load-buffer exited with code ${code}: ${stderr}`))
       })
       try {

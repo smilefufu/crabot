@@ -81,6 +81,34 @@ export class PersonalWorkerPresences {
     if (!this.loaded) await this.mutex.run(() => this.load())
   }
 
+  // Do not charge a same-name replacement to the old Worker, or mistake a failed probe for exit.
+  async verifiedTerminal(name: string): Promise<TmuxProcessCarrier | null> {
+    if (!this.terminal) throw unknown()
+    await this.restore()
+    const matches = [...this.entries.values()].filter(({ record: { carrier } }) =>
+      carrier?.kind === 'tmux' && carrier.session_name === name)
+    const current = await this.terminal.readOptionalProcessCarrier(name)
+    if (matches.length === 0 && !current) return null
+    const entry = matches[0], target = entry?.record.carrier
+    if (matches.length !== 1 || target?.kind !== 'tmux') throw unknown()
+    const api = identity()
+    if (target.pane.owner !== api.inspectProcess(process.pid).owner) throw unknown()
+    if (!current) {
+      if (api.isProcessExited(target.pane.pid)) return null
+      throw unknown()
+    }
+    if (current.server_pid !== target.server.pid || current.pane_pid !== target.pane.pid
+      || current.session_id !== target.session_id || current.pane_id !== target.pane_id) throw unknown()
+    await this.verify()
+    if (this.entries.get(entry.record.incarnation_id) !== entry || entry.record.carrier !== target
+      || !api.sameProcess(target.server, originalProcess(current.server_pid))) throw unknown()
+    // execve replaces the bootstrap in the same pane process. Its kernel birth and parent cannot change.
+    if (current.dead) {
+      if (!api.isProcessExited(current.pane_pid)) throw unknown()
+    } else if (originalProcess(current.pane_pid, current.server_pid).started !== target.pane.started) throw unknown()
+    return current
+  }
+
   private async load(): Promise<void> {
     if (this.loaded) return
     const loaded = new Map<string, Entry>()

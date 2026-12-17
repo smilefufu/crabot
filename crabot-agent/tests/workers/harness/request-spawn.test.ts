@@ -72,7 +72,10 @@ describe('request spawn binds before any carrier side effect', () => {
       const deps = (harness as any).deps
       deps.now = () => new Date().toISOString()
       friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
-      const tmux = new TmuxDriver({ privateScope: { socketPath: path.join(root, 'worker.sock'), libraryPath: '' } })
+      const tmux: TmuxDriver = new TmuxDriver({
+        privateScope: { socketPath: path.join(root, 'worker.sock'), libraryPath: '' },
+        original: name => owner.verifiedTerminal(name),
+      })
       const owner = new PersonalWorkerPresences(ledger, async () => {}, tmux)
       deps.getPersonalWorkerPresences = () => owner
       const task = randomUUID(), desktop = randomUUID(), model = randomUUID()
