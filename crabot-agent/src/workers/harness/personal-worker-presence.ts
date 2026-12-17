@@ -70,17 +70,31 @@ export class PersonalWorkerPresences {
   private readonly mutex = new AsyncMutex()
   private readonly entries = new Map<string, Entry>()
   private loaded = false
+  private unverified = 0
 
   constructor(private readonly ledger: LedgerStore, private readonly verify: Check, private readonly terminal?: TmuxDriver) {}
+
+  // Read pre-existing terminal records before publishing a placeholder for a new first delivery.
+  async restore(): Promise<void> {
+    if (!this.loaded) await this.mutex.run(() => this.load())
+  }
 
   private async load(): Promise<void> {
     if (this.loaded) return
     const loaded = new Map<string, Entry>()
+    let unverified = 0
     for (const { managerKey, worker } of await this.ledger.listAllWorkers()) {
-      if (worker.external_presences === undefined) continue
       const records = worker.external_presences
-      if (!Array.isArray(records) || !records.length || worker.capacity_wait) throw new Error('Invalid Worker presence list')
-      for (const record of records) {
+      if (records !== undefined && (!Array.isArray(records) || !records.length || worker.capacity_wait)) {
+        throw new Error('Invalid Worker presence list')
+      }
+      for (const incarnation of worker.incarnations) {
+        if ((incarnation.impl === 'codex' || incarnation.impl === 'claude-code') && incarnation.state !== 'exited'
+          && !records?.some(record => record?.incarnation_id === incarnation.incarnation_id && record?.impl === incarnation.impl)) {
+          unverified++
+        }
+      }
+      for (const record of records ?? []) {
         if (loaded.size >= 3 || !validPresence(worker.worker_id, record) || loaded.has(record.incarnation_id)) {
           throw new Error('Invalid Worker presence')
         }
@@ -88,6 +102,7 @@ export class PersonalWorkerPresences {
       }
     }
     for (const [id, entry] of loaded) this.entries.set(id, entry)
+    this.unverified = unverified
     this.loaded = true
   }
 
@@ -107,23 +122,25 @@ export class PersonalWorkerPresences {
 
   async observeExit(worker: string, id: string): Promise<void> {
     await this.mutex.run(async () => {
+      await this.load()
       const entry = this.entries.get(id)
       if (entry && entry.worker === worker) await this.reclaim(entry)
     })
   }
 
-  async run<T>(attempt: Attempt, authorize: Check, action: () => Promise<T>): Promise<T> {
+  async run<T>(attempt: Attempt, authorize: Check, action: () => Promise<T>,
+    options: { onFull?: () => Error; cancelled?: (result: T) => boolean } = {}): Promise<T> {
     const { worker_id: worker, incarnation_id, impl } = attempt
     const entry = await this.mutex.run(async (): Promise<Entry> => {
       await this.verify()
       await this.load()
       if (this.entries.has(incarnation_id)) throw unknown()
-      if (this.entries.size === 3) {
+      if (this.entries.size + this.unverified >= 3) {
         for (const original of this.entries.values()) await this.reclaim(original)
       }
       await authorize()
       await this.verify()
-      if (this.entries.size >= 3) throw new RuntimeRpcError('CAPACITY_WAIT', '本实例三个外部 Worker 名额均已占用，本次尚未启动。')
+      if (this.entries.size + this.unverified >= 3) throw options.onFull?.() ?? new RuntimeRpcError('CAPACITY_WAIT', '本实例三个外部 Worker 名额均已占用，本次尚未启动。')
       const original = await this.ledger.findWorkerFromIndex(worker)
       const record: Presence = { incarnation_id, impl, phase: 'prepared' }
       if (!original || !validPresence(worker, record)) throw unknown()
@@ -168,7 +185,7 @@ export class PersonalWorkerPresences {
     const scope: { opening?: Launch } = { opening: lease }
     try {
       const result = await launch.run(scope, action)
-      if (!entry.record.carrier) throw unknown()
+      if (!entry.record.carrier && (attempted || !options.cancelled?.(result))) throw unknown()
       return result
     } finally {
       delete scope.opening

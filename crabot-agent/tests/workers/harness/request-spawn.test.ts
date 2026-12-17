@@ -1,6 +1,8 @@
 import { WorkerNotReadyError } from '../../../src/workers/implementation-selection.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn as startChild, type ChildProcess } from 'node:child_process'
+import { once } from 'node:events'
+import { PersonalWorkerPresences, currentWorkerLaunch } from '../../../src/workers/harness/personal-worker-presence.js'
 import { RpcCallError, sha256CanonicalJson } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
 import { buildWorkerTools } from '../../../src/manager/tools/worker-tools.js'
@@ -58,6 +60,124 @@ describe('request spawn binds before any carrier side effect', () => {
     params = { managerKey: key, title: 'owner task', prompt: '完整要求', workspace: path.join(root, 'b'), origin: { trigger_type: 'system', creator_friend_id: 'forged' }, report_to: { channel_id: 'wrong', session_id: 'wrong' }, target_session: { channel_id: 'wrong', session_id: 'wrong', type: 'private' }, principal_permissions: permissions }
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
+
+  function nativeWorkers() {
+    const deps = (harness as any).deps
+    const owner = new PersonalWorkerPresences(ledger, async () => {})
+    deps.getPersonalWorkerPresences = () => owner
+    deps.assertExecutionPolicy = (_impl: string, permissions: ResolvedPermissions) => {
+      if (permissions.storage?.access !== 'readwrite') throw Error('owner required')
+    }
+    deps.now = () => new Date().toISOString()
+    const children: ChildProcess[] = []
+    const native = vi.fn(async (spec: SpawnSpec) => {
+      const launch = currentWorkerLaunch()!
+      await launch.dispatch()
+      const child = startChild(process.execPath, ['-e', 'process.stdin.resume()'], { env: {}, stdio: ['pipe','ignore','ignore'] })
+      children.push(child)
+      await launch.bindProcess(child)
+      return { worker_id: spec.worker_id, incarnation_id: spec.incarnation_id, seq: 1, impl: 'codex', session_ref: randomUUID(),
+        initial_input: { disposition: 'accepted', control_state: 'running' } }
+    })
+    deps.adapters.set('codex', { ...deps.adapters.get('builtin'), implId: 'codex', spawn: native })
+    const dispose = () => Promise.all(children.map(async child => {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const exited = once(child, 'exit')
+      child.kill()
+      await exited
+    }))
+    return { deps, owner, children, native, dispose }
+  }
+
+  it('owns a native resume and independent query without reviving or replaying the first delivery', async () => {
+    const { children, native, deps, dispose } = nativeWorkers()
+    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    const adapter = deps.adapters.get('codex')
+    const open = async (parent: { worker_id: string; seq: number }, text: string, options: { incarnation_id: string; query_id?: string }) => {
+      const result = await native({ worker_id: parent.worker_id, incarnation_id: options.incarnation_id } as SpawnSpec)
+      return { ...result, seq: parent.seq + 1, query_id: options.query_id }
+    }
+    adapter.resume = vi.fn(open)
+    adapter.fork = vi.fn(open)
+    try {
+      const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'codex' }, caller)
+      const [first] = worker.incarnations
+      const exited = once(children[0], 'exit')
+      children[0].kill()
+      await exited
+      ;(harness as any).fireIncarnationTerminal({ ...first, worker_id: worker.worker_id })
+      await (harness as any).reviveIncarnation(key, worker, first, adapter, 'continue only')
+      await harness.queryWorker(worker.worker_id, 'only this question')
+      const latest = (await ledger.findWorker(worker.worker_id))!.worker
+      const [, resumed, fork] = latest.incarnations
+      expect(fork.forked_from).toBe(resumed.incarnation_id)
+      expect(latest.external_presences?.map(row => row.incarnation_id)).toEqual([resumed.incarnation_id, fork.incarnation_id])
+      expect(adapter.resume.mock.calls[0][1]).toContain('continue only')
+      expect(adapter.fork.mock.calls[0][1]).toContain('only this question')
+      expect(native).toHaveBeenCalledTimes(3)
+      expect(await new InputDeliveryStore(path.join(root, 'workers')).list(worker.worker_id)).toEqual([
+        expect.objectContaining({ state: 'delivered' }),
+      ])
+    } finally { await dispose() }
+  }, 30000)
+
+  it.each(['resume', 'query', 'handoff'] as const)('protects all three slots before a native %s or a source teardown', async operation => {
+    const { deps, native, dispose } = nativeWorkers()
+    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    const adapter = deps.adapters.get('codex'), entered = vi.fn(() => { throw Error('must not enter') })
+    Object.assign(adapter, { resume: entered, fork: entered })
+    const original = deps.adapters.get('builtin')
+    original.kill = entered
+    try {
+      const { worker } = await harness.spawnRequestWorker({ ...params, impl: 'codex' }, caller)
+      for (const title of ['second', 'third']) await harness.spawnRequestWorker({ ...params, title, impl: 'codex' }, caller)
+      if (operation === 'handoff') {
+        const { worker: sourceWorker } = await harness.spawnRequestWorker({ ...params, title: 'original' }, caller)
+        await expect((harness as any).handoffIncarnation(key, sourceWorker, sourceWorker.incarnations[0], 'codex', 'switch'))
+          .rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+        expect((await ledger.findWorker(sourceWorker.worker_id))!.worker.incarnations).toEqual(sourceWorker.incarnations)
+      } else if (operation === 'resume') {
+        await expect((harness as any).reviveIncarnation(key, worker, worker.incarnations[0], adapter, 'continue'))
+          .rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+      } else {
+        await expect(harness.queryWorker(worker.worker_id, 'only this question')).rejects.toThrow(/三个外部 Worker/)
+      }
+      expect(entered).not.toHaveBeenCalled()
+      expect(native).toHaveBeenCalledTimes(3)
+      expect((await ledger.listAllWorkers()).flatMap(x => x.worker.external_presences ?? [])).toHaveLength(3)
+      expect((await ledger.findWorker(worker.worker_id))!.worker.capacity_wait).toBeUndefined()
+    } finally { await dispose() }
+  }, 30000)
+
+  it('uses one original native delivery across a full personal instance, contention, and a freed slot', async () => {
+    const { children, native, dispose } = nativeWorkers()
+    const receipts = new InputDeliveryStore(path.join(root, 'workers'))
+    const p = { ...params, impl: 'codex' as const }
+    try {
+      for (const title of ['first', 'second', 'third']) await harness.spawnRequestWorker({ ...p, title }, caller)
+      await expect(harness.spawnRequestWorker(p, caller)).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+      expect(native).toHaveBeenCalledTimes(3)
+      const waiting = (await ledger.listAllWorkers()).find(item => item.worker.task.title === p.title)!.worker
+      expect(waiting.task.status).toBe('queued')
+      expect(waiting.incarnations).toEqual([])
+      expect(waiting.capacity_wait?.initial?.delivery_id).toBeTruthy()
+      expect(await receipts.list(waiting.worker_id)).toEqual([])
+      const exited = once(children[0], 'exit')
+      children[0].kill()
+      await exited
+      const attempts = await Promise.all([harness.spawnRequestWorker(p, caller), harness.spawnRequestWorker(p, caller)])
+      expect(attempts.map(result => result.status).sort()).toEqual(['existing', 'spawned'])
+      expect(native).toHaveBeenCalledTimes(4)
+      const latest = (await ledger.findWorker(waiting.worker_id))!.worker
+      expect(latest.origin).toEqual(waiting.origin)
+      expect(latest.report_to).toEqual(waiting.report_to)
+      expect(latest.capacity_wait).toBeUndefined()
+      expect(latest.external_presences).toMatchObject([{ impl: 'codex', phase: 'dispatching' }])
+      expect(await receipts.list(waiting.worker_id)).toMatchObject([{ state: 'delivered', delivery_id: waiting.capacity_wait!.initial!.delivery_id }])
+    } finally {
+      await dispose()
+    }
+  }, 30000)
 
   it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'revoked-during-connection', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed','pending-manager-notice'] as const)(
     'binds private first input to the real request, current authority and one original receipt: %s', async outcome => {

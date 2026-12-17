@@ -1,3 +1,5 @@
+import { launchPersonalSpawn } from './personal-external-client.js'
+import type { PersonalWorkerPresences } from './harness/personal-worker-presence.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError } from 'crabot-shared'
@@ -43,11 +45,11 @@ async function verifyOriginal({ spec, impl, frame, guard, worker, recheck }: Ori
   }
 }
 
-/** A source can be claimed once. The original input writer only creates its receipt when a slot has been secured. */
+/** A source can be claimed once. Only create the initial delivery after capacity was secured. */
 export async function openPersonalExternalSpawn(
-  transport: PersonalExternalWorkerTransport, sources: PersonalExternalWorkerSources, receipts: InputDeliveryStore,
-  original: OriginalSpawn,
-): Promise<{ sessionId: string; handle: IncarnationHandle }> {
+  transport: PersonalExternalWorkerTransport | { owner: PersonalWorkerPresences; start(): Promise<IncarnationHandle> },
+  sources: PersonalExternalWorkerSources, receipts: InputDeliveryStore, original: OriginalSpawn,
+): Promise<{ sessionId?: string; handle: IncarnationHandle }> {
   const { spec, impl, frame, deadline, now, originalDelivery } = original
   const { worker_id, incarnation_id } = spec
   const delivery_id = originalDelivery ?? randomUUID()
@@ -56,32 +58,53 @@ export async function openPersonalExternalSpawn(
   }
   const request = { operation: 'open', source: { kind: 'spawn' }, impl, worker_id, incarnation_id,
     initial: { kind: 'delivery', delivery_id, text: spec.prompt } } as const
-  const permission = { kind: frame.current.kind, source: requestSourceFor(frame.source) }
   let written = false
+  const begin = async () => {
+    const created = now()
+    const receipt = await receipts.create({
+      delivery_id, worker_id, manager_key: frame.request.manager_key, raw: false, text_preview: spec.prompt,
+      created_at: created, updated_at: created, deadline_at: new Date(deadline).toISOString(),
+      state: 'pending', phase: 'attempting', manager_notification: { status: 'not_required' },
+    })
+    written = true
+    if (receipt.state !== 'pending' || !isDeepStrictEqual(receipt, await receipts.get(worker_id, delivery_id))) {
+      throw new RuntimeRpcError('FORBIDDEN', '原首次投递收据已过期或无法读回。')
+    }
+    await verifyOriginal(original)
+  }
   try {
-    const result = await sources.during(request, deadline, async (challenge, action) => {
-      await verifyOriginal(original)
-      const reply = await transport.permission(permission, challenge, deadline)
-      if (!reply || !isDeepStrictEqual(reply.source, frame.current)) throw new RuntimeRpcError('FORBIDDEN', '原派工权限已变化。')
-      await verifyOriginal(original)
-      if (action === 'claim') {
-        await transport.connection(impl, challenge, deadline)
+    let handle: IncarnationHandle, sessionId: string | undefined
+    if ('owner' in transport) {
+      const check = async () => {
         await verifyOriginal(original)
-        const created = now()
-        const receipt = await receipts.create({
-          delivery_id, worker_id, manager_key: frame.request.manager_key, raw: false, text_preview: spec.prompt,
-          created_at: created, updated_at: created, deadline_at: new Date(deadline).toISOString(),
-          state: 'pending', phase: 'attempting', manager_notification: { status: 'not_required' },
-        })
-        written = true
-        if (receipt.state !== 'pending' || !isDeepStrictEqual(receipt, await receipts.get(worker_id, delivery_id))) {
-          throw new RuntimeRpcError('FORBIDDEN', '原首次投递收据已过期或无法读回。')
-        }
-        await verifyOriginal(original)
+        if (Date.parse(now()) >= deadline) throw new RuntimeRpcError('NOT_READY', '原首次投递已过期。')
       }
-    }, () => transport.call(request, deadline))
-    if (!('session_id' in result) || !result.initial_input) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '首次投递回执无法核实。')
-    const input = result.initial_input
+      handle = await launchPersonalSpawn(transport.owner, request, deadline, check, async () => {
+        await begin()
+        return transport.start()
+      })
+      if (handle.worker_id !== worker_id || handle.incarnation_id !== incarnation_id || handle.impl !== impl || handle.seq !== 1) {
+        throw new RuntimeRpcError('OUTCOME_UNKNOWN', '首次投递的原执行器无法核实。')
+      }
+    } else {
+      const permission = { kind: frame.current.kind, source: requestSourceFor(frame.source) }
+      const result = await sources.during(request, deadline, async (challenge, action) => {
+        await verifyOriginal(original)
+        const reply = await transport.permission(permission, challenge, deadline)
+        if (!reply || !isDeepStrictEqual(reply.source, frame.current)) throw new RuntimeRpcError('FORBIDDEN', '原派工权限已变化。')
+        await verifyOriginal(original)
+        if (action === 'claim') {
+          await transport.connection(impl, challenge, deadline)
+          await verifyOriginal(original)
+          await begin()
+        }
+      }, () => transport.call(request, deadline))
+      if (!('session_id' in result)) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '首次投递回执无法核实。')
+      sessionId = result.session_id
+      handle = { worker_id, incarnation_id, impl, seq: 1, session_ref: result.session_ref, initial_input: result.initial_input }
+    }
+    const input = handle.initial_input
+    if (!input) throw new RuntimeRpcError('OUTCOME_UNKNOWN', '首次投递回执无法核实。')
     if (input.disposition === 'accepted') {
       const settled = await receipts.settleDelivered(worker_id, delivery_id, now())
       if (settled.receipt.state !== 'delivered') throw new RuntimeRpcError('OUTCOME_UNKNOWN', '原首次输入未能在有效期内确认。')
@@ -91,8 +114,7 @@ export async function openPersonalExternalSpawn(
       await receipts.settleFailed(worker_id, delivery_id, { reason_code: 'delivery_attempt_failed',
         reason: '工具确认这次首次输入未贴入。', certainty: 'not_delivered' }, now())
     }
-    return { sessionId: result.session_id,
-      handle: { worker_id, incarnation_id, impl, seq: 1, session_ref: result.session_ref, initial_input: input } }
+    return { sessionId, handle }
   } catch (error) {
     if (!written) throw error
     const reason = '本次首次投递未取得可核实的结果。'

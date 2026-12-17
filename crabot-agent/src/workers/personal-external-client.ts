@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { RpcCallError, RpcError, type RpcClient, RuntimeRpcError } from 'crabot-shared'
+import type { PersonalWorkerPresences } from './harness/personal-worker-presence.js'
 import type { LedgerWorker } from './harness/ledger-types.js'
 import {
   parsePersonalExternalWorkerRequest,
@@ -42,6 +43,14 @@ function uncertain(operation: PersonalExternalWorkerRequest['operation']): Runti
   return operation === 'observe'
     ? new RuntimeRpcError('NOT_READY', '无法读取原外部 Worker 的当前状态。')
     : new RuntimeRpcError('OUTCOME_UNKNOWN', '本次操作的结果无法核实，请从原任务查看执行情况。')
+}
+
+// A normal adapter error cannot mint a waiting proof: only the owner's pre-launch capacity check can.
+export function launchPersonalSpawn<T>(owner: PersonalWorkerPresences, request: Open, deadline: number,
+  authorize: () => Promise<void>, start: () => Promise<T>): Promise<T> {
+  return owner.run(request, authorize, start, {
+    onFull: () => Date.now() < deadline ? new PersonalOpenAtCapacity(request) : uncertain('open'),
+  })
 }
 
 /** Use the current Agent's private connection once. Core owns the native session and every capacity decision. */

@@ -83,6 +83,19 @@ it('admits only one winner across sessions, counts idle children after restart a
   await expect(launch('a')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
 })
 
+it('counts older live terminals with no recorded OS identity without touching them or finished history', async () => {
+  await ledger.upsertWorker(manager('a'), 'a', prev => ({ ...prev!, incarnations: [
+    { seq: 1, impl: 'codex', session_ref: 'archived', started_at: prev!.updated_at, workspace: directory, state: 'exited' },
+    { seq: 2, impl: 'claude-code', session_ref: 'unverified', started_at: prev!.updated_at, workspace: directory, state: 'running' },
+  ] }))
+  const stale = await read('a')
+  await launch('b')
+  await launch('c')
+  await expect(launch('d')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  expect(await read('a')).toEqual(stale)
+  expect(children.size).toBe(2)
+})
+
 it('keeps attempts without an original carrier and never treats an empty process list as proof', async () => {
   for (const id of ['a', 'b', 'c']) {
     await expect(owner.run(original(id), current, async () => {
