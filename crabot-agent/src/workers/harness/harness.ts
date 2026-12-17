@@ -1,3 +1,4 @@
+import type { WorkerConnectionAdmission } from '../connections/admission.js'
 import { currentWorkerLaunch, type PersonalWorkerPresences } from './personal-worker-presence.js'
 import type { PersonalTaskAdmission } from './personal-task-admission.js'
 import { isDeepStrictEqual } from 'node:util'
@@ -729,6 +730,13 @@ export class ImplAlreadyUsedError extends Error {
   }
 }
 
+function launchConnection(admission?: WorkerConnectionAdmission) {
+  return {
+    ...(admission?.connectionMode ? { connection_mode: admission.connectionMode } : {}),
+    ...(admission && Object.keys(admission.env).length ? { connection_env: admission.env } : {}),
+  }
+}
+
 export interface HarnessDeps {
   getPersonalWorkerPresences?(): PersonalWorkerPresences | undefined
   getPersonalExternalWorker?(): PersonalExternalWorkerTransport | undefined
@@ -826,7 +834,7 @@ export interface HarnessDeps {
    * P6-B §6.5：operation-time connection admission（registry gate 之后、副作用之前）。
    * 返回的 env 注入 SpawnSpec.connection_env；dispose 在 spawn 收口后调用。
    */
-  readonly admitWorkerConnection?: (impl: WorkerImplId, operationLabel?: string) => Promise<import('../connections/admission.js').WorkerConnectionAdmission>
+  readonly admitWorkerConnection?: (impl: WorkerImplId, operationLabel?: string) => Promise<WorkerConnectionAdmission>
   readonly computerUseEnv?: (context: WorkerContext, execution: AgentCliExecutionRef) => Promise<Record<string, string>>
   readonly issueAgentCliCredential?: (context: {
     execution: AgentCliExecutionRef
@@ -1743,9 +1751,9 @@ export class WorkerHarness {
         await this.assertExecutionProtectionReady()
         if (personal) {
           if (!adapter.preflightProvision) throw new RuntimeRpcError('NOT_READY', '本机外部工具的配置尚未核实。')
-          await adapter.preflightProvision(workspace, caps, admission?.env)
+          await adapter.preflightProvision(workspace, caps, admission?.env, admission?.connectionMode)
         } else {
-          await adapter.provision(workspace, caps)
+          await adapter.provision(workspace, caps, admission?.connectionMode)
           await this.recordCliProvision(workerId, incarnationId, impl, caps, context.principal_permissions)
         }
         // builtin 注入:调用方显式传了就用它;没传(manager 的 spawn_worker 工具就不可能传——
@@ -1778,7 +1786,7 @@ export class WorkerHarness {
           origin: p.origin,
           principal_permissions: context.principal_permissions,
           builtin,
-          ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
+          ...launchConnection(admission),
           ...await this.executionEnv(impl, context, { kind: 'worker', worker_id: workerId, incarnation_id: incarnationId }),
         }
         // 失败归因只认 WorkerImplUnavailableError（能证明 impl 失效的 adapter 级错误）；
@@ -3212,7 +3220,7 @@ export class WorkerHarness {
         throw new Error('WorkerHarness.legacyContinuation: builtin target requires builtinSpawnDefaults')
       }
       // No context, HANDOFF, ledger, provision or spawn side effect precedes target preflight.
-      await targetAdapter.preflightProvision?.(workspace, caps)
+      await targetAdapter.preflightProvision?.(workspace, caps, undefined, admission?.connectionMode)
       const expiredAfterPreflight = this.expiredInboxDelivery(item, legacy.seq)
       if (expiredAfterPreflight) {
         if (admission) void admission.dispose().catch(() => {})
@@ -3310,7 +3318,7 @@ export class WorkerHarness {
       try {
         await this.assertExecutionProtectionReady()
         this.assertSynchronousInputDeadline(item.deadline_at ? Date.parse(item.deadline_at) : undefined, item.delivery_id)
-        await targetAdapter.provision(workspace, caps)
+        await targetAdapter.provision(workspace, caps, admission?.connectionMode)
         await this.recordCliProvision(worker.worker_id, incarnationId, targetImpl, caps, auth.principal_permissions)
         const expiredAfterProvision = this.expiredInboxDelivery(item, legacy.seq)
         if (expiredAfterProvision) {
@@ -3331,7 +3339,7 @@ export class WorkerHarness {
           principal_permissions: auth.principal_permissions,
           builtin,
           ...(this.isPersonalExternal(targetImpl) ? { execution_env: { CRABOT_ACTOR: 'agent' } } : {}),
-          ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
+          ...launchConnection(admission),
         }
         handle = await this.withPersonalLaunch(workerId, targetImpl, incarnationId, async () => {
           if (!await this.deps.validateLegacyContinuationAuth?.(auth)) throw new RuntimeRpcError('FORBIDDEN', '原接续授权已失效。')
@@ -3908,7 +3916,7 @@ export class WorkerHarness {
         const caps = this.deps.capabilityBundle ? await this.deps.capabilityBundle({ worker_id: worker.worker_id, impl: mainline.impl,
           principal_permissions: permissions ?? undefined }) : EMPTY_CAPABILITY_BUNDLE
         await this.assertExecutionProtectionReady()
-        await adapter.provision(boundWorkspace, caps)
+        await adapter.provision(boundWorkspace, caps, admission?.connectionMode, prevRef)
         await this.recordCliProvision(worker.worker_id, incarnationId, mainline.impl, caps, permissions)
       }
       if (item?.authorize) await item.authorize()
@@ -3937,6 +3945,7 @@ export class WorkerHarness {
           ...(worker.workspace_id ? { workspace: boundWorkspace } : {}),
           workspace_git: gitContext,
           ...(admission ? { connection_env: admission.env } : {}),
+          ...(admission?.connectionMode ? { connection_mode: admission.connectionMode } : {}),
           ...await this.executionEnv(mainline.impl, workerContext ?? {}, {
             kind: 'worker', worker_id: worker.worker_id, incarnation_id: incarnationId,
           }),
@@ -4168,7 +4177,7 @@ export class WorkerHarness {
       // tracked credential target 等确定性检查必须在 package / source stop 之前完成；preflightProvision
       // 不得写 workspace。正式 provision 仍在 source teardown 之后执行并重检，避免 TOCTOU 静默越界。
       await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
-      await newAdapter.preflightProvision?.(workspace, caps, admission?.env)
+      await newAdapter.preflightProvision?.(workspace, caps, admission?.env, admission?.connectionMode)
       const expiredAfterPreflight = this.expiredInboxDelivery(deadlineItem, source.seq)
       if (expiredAfterPreflight) {
         if (admission) void admission.dispose().catch(() => {})
@@ -4286,7 +4295,7 @@ export class WorkerHarness {
       if (deadlineItem?.authorize) await deadlineItem.authorize()
       await this.assertWorkerExecutionPolicy(worker.worker_id, targetImpl)
       this.assertSynchronousInputDeadline(deadlineItem?.deadline_at ? Date.parse(deadlineItem.deadline_at) : undefined, deadlineItem?.delivery_id)
-      await newAdapter.provision(workspace, caps)
+      await newAdapter.provision(workspace, caps, admission?.connectionMode)
       await this.recordCliProvision(worker.worker_id, targetIncarnationId, targetImpl, caps, principalPermissions)
       const expiredBeforeSpawn = this.expiredInboxDelivery(deadlineItem, source.seq)
       if (expiredBeforeSpawn) {
@@ -4309,7 +4318,7 @@ export class WorkerHarness {
         origin: worker.origin,
         principal_permissions: principalPermissions,
         builtin: builtinInjection,
-        ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
+        ...launchConnection(admission),
         ...targetExecutionEnv,
       })
     } catch (error) {
@@ -7994,7 +8003,7 @@ export class WorkerHarness {
         incarnation_id: forkIncarnationId,
         establishment_deadline_at: prep.receipt.establishment_deadline_at,
         ...(prep.implId === 'builtin' ? { workspace_instructions: forkInstructions } : {}),
-        ...(admission && Object.keys(admission.env).length > 0 ? { connection_env: admission.env } : {}),
+        ...launchConnection(admission),
         ...(!prep.personal ? await this.executionEnv(prep.implId, workerContext ?? {}, {
           kind: 'worker', worker_id: workerId, incarnation_id: forkIncarnationId,
         }) : {}),

@@ -151,6 +151,22 @@ describe('Worker input/continuation protection', () => {
     expect(f.resume.mock.calls[0][2]?.execution_env).toMatchObject({ FIXTURE: 'original', CRABOT_ACTOR: 'agent' })
   })
 
+  it('uses the newly admitted mode and the original reference for resume, then checks the side question independently', async () => {
+    let admin = false
+    const f = await fixture({ admitWorkerConnection: async () => ({
+      connectionMode: admin ? 'admin_provider' : 'existing_host',
+      env: admin ? { CODEX_HOME: 'fixture-home' } : {} as Record<string, string>, dispose: async () => {},
+    }) }, true)
+    const result = await f.harness.sendToWorker(workerId, 'resume', { managerKey: key })
+    expect(result.status).toBe('delivered')
+    expect(f.provision).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'existing_host', f.resume.mock.calls[0][0])
+    expect(f.resume.mock.calls[0][2]?.connection_mode).toBe('existing_host')
+    admin = true
+    await f.harness.queryWorker(workerId, 'side question', { managerKey: key })
+    expect(f.fork.mock.calls[0][2]).toMatchObject({ connection_mode: 'admin_provider', connection_env: { CODEX_HOME: 'fixture-home' } })
+    expect(f.provision).toHaveBeenCalledOnce()
+  })
+
   it('refuses resume provision after asynchronous capability preparation loses protection', async () => {
     let fail = () => {}
     const f = await fixture({ capabilityBundle: async () => { fail(); return { skills: [], mcp_servers: [] } } }, true)
@@ -234,6 +250,19 @@ describe('Worker input/continuation protection', () => {
     await expect(f.harness.queryWorker(workerId, 'original question', { managerKey: key }))
       .rejects.toMatchObject({ reason_code: 'fork_establishment_timeout', certainty: 'not_started' })
     expect(f.fork).not.toHaveBeenCalled()
+  })
+
+  it('preflights and launches the handoff target with the same admitted login source', async () => {
+    const f = await fixture({ admitWorkerConnection: async () => ({ connectionMode: 'existing_host', env: {}, dispose: async () => {} }) }, true)
+    const preflightProvision = vi.fn(async () => {}), provision = vi.fn(async () => {})
+    const spawn = vi.fn<Parameters<WorkerAdapter['spawn']>, ReturnType<WorkerAdapter['spawn']>>(async spec => ({
+      ...f.handle, impl: 'claude-code', session_ref: 'new-session', incarnation_id: spec.incarnation_id,
+    }))
+    f.adapters.set('claude-code', { ...f.adapter, implId: 'claude-code', preflightProvision, provision, spawn })
+    await f.harness.switchWorkerImpl(workerId, 'claude-code')
+    expect(preflightProvision).toHaveBeenCalledWith(expect.anything(), expect.anything(), {}, 'existing_host')
+    expect(provision).toHaveBeenCalledWith(expect.anything(), expect.anything(), 'existing_host')
+    expect(spawn.mock.calls[0][0].connection_mode).toBe('existing_host')
   })
 
   it('does not stop the old carrier or spawn a handoff target when target preflight loses protection', async () => {

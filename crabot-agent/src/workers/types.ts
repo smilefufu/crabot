@@ -238,6 +238,7 @@ export interface ForkOptions {
   readonly incarnation_id?: IncarnationId
   readonly establishment_deadline_at: string
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   /** Present only for builtin; CLI implementations discover their workspace instruction file natively. */
@@ -349,6 +350,7 @@ export interface SpawnSpec {
    * 只能来自 activation registry admission 的 translator 输出。
    */
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   readonly goal?: string
@@ -395,6 +397,7 @@ export interface ResumeOptions {
   readonly workspace?: Workspace
   readonly workspace_git?: WorkerWorkspaceGitContext
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   readonly incarnation_id?: IncarnationId
@@ -571,8 +574,8 @@ export interface WorkerAdapter {
    */
   connectionCapabilities?(): WorkerConnectionCapability[]
   /** 无副作用的 workspace/capability 前置检查；handoff 在触碰源化身前调用。 */
-  preflightProvision?(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>): Promise<void>
-  provision(ws: Workspace, caps: CapabilityBundle): Promise<void>
+  preflightProvision?(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>, connectionMode?: WorkerConnectionConfig['mode']): Promise<void>
+  provision(ws: Workspace, caps: CapabilityBundle, connectionMode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef): Promise<void>
   spawn(spec: SpawnSpec): Promise<IncarnationHandle>
   resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle>
   fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle>

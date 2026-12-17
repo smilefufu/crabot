@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { connectionCapabilitiesFor } from '../../src/workers/connections/registry.js'
 import { admitWorkerConnection } from '../../src/workers/connections/admission.js'
 import { ActivationRegistry } from '../../src/workers/activation-registry.js'
 import type { WorkerAdapter, WorkerImplementationRuntimeConfig } from '../../src/workers/types.js'
@@ -58,6 +59,7 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
       runtimeRoot: path.join(dir, 'runtime'),
     }
     const first = await admitWorkerConnection(registry, 'codex', deps)
+    expect(first.connectionMode).toBe('admin_provider')
     expect(first.env.CRABOT_WORKER_ADMIN_PROVIDER_KEY).toBe('sk-live')
     expect(first.env.CODEX_HOME).toBeTruthy()
     const codexHome = first.env.CODEX_HOME!
@@ -146,6 +148,7 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
     first()
     const a = await pending
     for (const [label, value] of [['a', a], ['b', b]] as const) {
+      expect(value.connectionMode).toBe('admin_provider')
       expect(value.env.CRABOT_WORKER_ADMIN_PROVIDER_KEY).toBe('test-' + label)
       expect(await fs.readFile(path.join(value.env.CODEX_HOME, 'config.toml'), 'utf8')).not.toContain('test-')
       value.assertCurrent!()
@@ -160,6 +163,24 @@ describe('admitWorkerConnection（P6-B §6.5 operation-time 解析）', () => {
     await registry.applyRuntimeConfig(desiredWithAdminProvider('rev-B'))
     expect(() => a.assertCurrent!()).toThrow(/revision changed/)
     expect(() => b.assertCurrent!()).toThrow(/revision changed/)
+  })
+
+  it('keeps the verified self-login mode even without an environment or a backend resolver call', async () => {
+    const registry = new ActivationRegistry(dir)
+    const adapter = fakeAdapter('0.146.0')
+    adapter.connectionCapabilities = () => connectionCapabilitiesFor('codex')
+    adapter.detect = async () => ({ installed: true, activated: true, credential_generation: 'fixture-login' })
+    registry.setAdapters(new Map([['codex', adapter]]))
+    const desired = desiredWithAdminProvider('rev-A')
+    desired.config.implementations.codex.connection = { mode: 'existing_host' }
+    await registry.applyRuntimeConfig({ config: desired.config, connection_revisions: {} })
+    const admission = await admitWorkerConnection(registry, 'codex', {
+      resolveAdminProviderConnection: async () => { throw new Error('unexpected backend access') }, runtimeRoot: dir,
+    })
+    expect(admission.connectionMode).toBe('existing_host')
+    expect(admission.env).toEqual({})
+    await registry.applyRuntimeConfig(desiredWithAdminProvider('rev-B'))
+    expect(() => admission.assertCurrent!()).toThrow(/revision changed/)
   })
 
   it('builtin / 无 connection 的 impl：零注入', async () => {

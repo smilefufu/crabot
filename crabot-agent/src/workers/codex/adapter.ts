@@ -94,6 +94,7 @@ import type {
   SendInputOptions,
   TraceCursor,
   WorkerAdapter,
+  WorkerConnectionConfig,
   WorkerProcessObservation,
   WorkerContractState,
   WorkerSubagentSummary,
@@ -153,6 +154,28 @@ function asTable(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {}
+}
+
+async function readManagedConfig(home: string, operation: string): Promise<Record<string, unknown>> {
+  try {
+    return asTable(parseToml(await fs.readFile(join(home, 'config.toml'), 'utf-8')))
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    throw new Error(`CodexWorkerAdapter.${operation}: managed runtime configuration cannot be read or parsed`)
+  }
+}
+
+// Only Crabot's task settings belong in this intermediate profile. The provider comes from admission.
+function assertAdminTaskSettings(config: Record<string, unknown>, project: string): void {
+  const generated = ['notify', 'hooks', 'features', 'projects', 'mcp_servers', 'developer_instructions']
+  const instructions = config.developer_instructions
+  const projects = asTable(config.projects), features = asTable(config.features)
+  if (Object.keys(config).some(key => !generated.includes(key)) || !config.notify || !config.hooks
+    || Object.keys(projects).length !== 1 || asTable(projects[project]).trust_level !== 'trusted'
+    || Object.keys(features).length !== 1 || features.hooks !== true
+    || (instructions !== workerTaskInstructions(false) && instructions !== workerTaskInstructions(true))) {
+    throw new Error('Codex 无法核实原任务配置的连接来源，已保留原文件，请改用新的任务。')
+  }
 }
 
 async function assertNoCodexHookSources(codexDir: string, operation = 'provision'): Promise<void> {
@@ -886,6 +909,41 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
   }
 
+  // Mode is supplied by admission. The previous CODEX_HOME is only a binding to verify, never a source selector.
+  private async checkPersonalConnection(
+    ws: Workspace, mode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef, env?: Record<string, string>,
+  ): Promise<void> {
+    if (!installedPersonalExecutionPlatform()) return
+    const mismatch = () => new Error('Codex 连接来源已变更或无法核实，不能沿用原会话。请核对后台模型或工具登录状态。')
+    if (!ws.runtime_root || !mode) throw mismatch()
+    const profile = join(ws.runtime_root, '.codex')
+    const admin = mode === 'admin_provider'
+    const home = env?.CODEX_HOME
+    if (env) {
+      const key = env[CODEX_ADMIN_PROVIDER_KEY_ENV]
+      if (admin && (!home || home === profile || !key)) throw mismatch()
+      if (!admin && (home || key)) throw mismatch()
+    }
+    if (prev) {
+      const meta = await this.readMetaFile(join(this.deps.dataDir, prev.worker_id), prev.seq)
+      const resident = this.runtimes.get(instanceKey(prev))
+      if (!meta?.codex_home || meta.session_id !== prev.session_ref || meta.runtime_root !== ws.runtime_root
+        || (resident && resident.codexHome !== meta.codex_home)
+        || meta.workspace_root !== ws.root || meta.workspace_id !== ws.workspace_id
+        || (admin ? meta.codex_home === profile : meta.codex_home !== profile)
+        || (home && home !== meta.codex_home)) throw mismatch()
+    }
+    if (!admin) return
+    for (const dir of home ? [profile, home] : [profile]) {
+      try {
+        await fs.lstat(join(dir, 'auth.json'))
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      }
+      throw new Error('Codex 原配置含有其他登录资料或无法核实，已保留原文件，请改用新的任务。')
+    }
+  }
+
   /**
    * admin_provider：把 provision 生成的 workspace CODEX_HOME 配置与 translator 的
    * runtime 配置合并（translator 的 model_provider/model/[model_providers.*] 胜出；
@@ -897,26 +955,29 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     runtimeCodexHome: string,
     operation: 'spawn' | 'resume' | 'fork',
   ): Promise<void> {
-    const readToml = async (file: string): Promise<Record<string, unknown>> => {
-      try {
-        return asTable(parseToml(await fs.readFile(file, 'utf-8')))
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return {}
-        throw new Error(`CodexWorkerAdapter.${operation}: managed runtime configuration cannot be read or parsed`)
-      }
-    }
     // 此目录会成为交互式 worker 实际使用的 CODEX_HOME；即便它来自 admin runtime，也不能
     // 让未知 hooks.json/plugins 与自动 trust 同时存在。
     await assertNoCodexHookSources(runtimeCodexHome, operation)
-    const provisioned = await readToml(join(workspaceCodexHome, 'config.toml'))
-    const translator = await readToml(join(runtimeCodexHome, 'config.toml'))
-    stripUntrustedCodexHookSources(translator)
-    // 根级标量：translator 的 model/model_provider 覆盖；provision 的 notify 等保留。
-    const merged: Record<string, unknown> = { ...provisioned, ...translator }
-    // table 级：model_providers 两边都是表——translator 的 crabot-admin 条目必须保留，
-    // provision 的宿主条目也保留（codex 只按 model_provider 指针选用，不冲突）。
-    if (provisioned.model_providers && translator.model_providers) {
-      merged.model_providers = { ...provisioned.model_providers as object, ...translator.model_providers as object }
+    const provisioned = await readManagedConfig(workspaceCodexHome, operation)
+    const translator = await readManagedConfig(runtimeCodexHome, operation)
+    let merged: Record<string, unknown>
+    if (installedPersonalExecutionPlatform()) {
+      // An independent fork uses the original task settings without running provision again.
+      assertAdminTaskSettings(provisioned, await fs.realpath(workspaceRoot))
+      const { model, model_provider, model_providers } = translator
+      const providers = asTable(model_providers)
+      const admitted = asTable(providers['crabot-admin'])
+      if (model_provider !== 'crabot-admin' || admitted.env_key !== CODEX_ADMIN_PROVIDER_KEY_ENV
+        || Object.keys(providers).length !== 1 || !model || !admitted.base_url) {
+        throw new Error('Codex 无法核实本次后台模型的连接来源，未启动工具。')
+      }
+      merged = { ...provisioned, model, model_provider, model_providers }
+    } else {
+      stripUntrustedCodexHookSources(translator)
+      merged = { ...provisioned, ...translator }
+      if (provisioned.model_providers && translator.model_providers) {
+        merged.model_providers = { ...provisioned.model_providers as object, ...translator.model_providers as object }
+      }
     }
     await writeSensitiveFileAtomic(join(runtimeCodexHome, 'config.toml'), stringifyToml(asTable(merged)))
     if (workspaceCodexHome !== runtimeCodexHome) {
@@ -924,7 +985,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
   }
 
-  async preflightProvision(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>): Promise<void> {
+  async preflightProvision(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>, connectionMode?: WorkerConnectionConfig['mode']): Promise<void> {
     this.assertActive()
     if (this.deps.managedTerminal || this.managedSession) {
       await this.deps.managedTerminal?.verify()
@@ -937,20 +998,26 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     assertHostExecutionAllowed()
     await verifyPrivateNativeRuntime(ws)
     if (!resolveBashPath()) throw new Error(BASH_NOT_FOUND_MESSAGE)
+    await this.checkPersonalConnection(ws, connectionMode, undefined, connectionEnv)
     if (ws.runtime_root) {
       const profile = join(nativeRuntimeRoot(ws), '.codex')
-      // Before the first provision there is no private config yet. The source supplies only root-marker policy.
-      const configured = await fs.stat(join(profile, 'config.toml')).then(() => profile, error => {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        return this.codexHomeSource
-      })
+      let configured = profile
+      if (connectionMode === 'admin_provider' && installedPersonalExecutionPlatform()) {
+        const previous = await readManagedConfig(profile, 'provision')
+        if (Object.keys(previous).length) assertAdminTaskSettings(previous, await fs.realpath(ws.root))
+      } else {
+        configured = await fs.stat(join(profile, 'config.toml')).then(() => profile, error => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          return this.codexHomeSource
+        })
+      }
       await assertCodexProjectConfiguration(ws, configured, connectionEnv)
     }
     assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, CODEX_CREDENTIAL_FILES, 'CodexWorkerAdapter.provision')
   }
 
-  async provision(ws: Workspace, caps: CapabilityBundle): Promise<void> {
+  async provision(ws: Workspace, caps: CapabilityBundle, connectionMode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef): Promise<void> {
     this.assertActive()
     if (this.deps.managedTerminal || this.managedSession) {
       await this.preflightProvision(ws, caps)
@@ -959,7 +1026,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     assertHostExecutionAllowed()
     const provisionRoot = nativeRuntimeRoot(ws), codexDir = join(provisionRoot, '.codex')
     // 已跟踪的 credential target 必须在任何 provision 写入前拒绝；ignore 必须先于敏感文件落盘。
-    await this.preflightProvision(ws, caps)
+    await this.preflightProvision(ws, caps, undefined, connectionMode)
+    if (prev) await this.checkPersonalConnection(ws, connectionMode, prev)
     assertHostExecutionAllowed()
     await fs.mkdir(codexDir, { recursive: true })
     await assertNoCodexHookSources(codexDir)
@@ -984,10 +1052,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 可能经符号链接到达,codex 内部按规范化后的路径比较)。
     const realRoot = await fs.realpath(ws.root)
 
-    // 隔离 CODEX_HOME 必须整份继承宿主登录态,不能只搬 auth.json:宿主 config.toml 里的
+    // 自登录必须同时继承原服务地址和登录态，后台连接只使用当次准入结果。宿主 config.toml 里的
     // model_provider / [model_providers.*].base_url 才是"请求发去哪"。只搬 key 不搬端点会
     // 让 worker 拿着自建镜像的 key 打官方 api.openai.com,报 401 invalid_api_key(生产实证)。
-    const config = await this.readHostConfig()
+    const admin = connectionMode === 'admin_provider' && !!installedPersonalExecutionPlatform()
+    const config = admin ? {} : await this.readHostConfig()
 
     config.notify = notify
     // Worker 的隔离 CODEX_HOME 只继承连接相关配置，不能把宿主 hooks 或可安装 hook 的插件
@@ -1030,12 +1099,14 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 一份过来,否则隔离出来的 CODEX_HOME 过不了鉴权。找不到就跳过(本机/CI 未 `codex
     // login`)——不阻塞 provision,登录态缺失会在真正 spawn 时体现为 codex 进程报错,不是
     // provision 的职责。
-    try {
-      const authRaw = await fs.readFile(join(this.codexHomeSource, 'auth.json'), 'utf-8')
-      const authPath = join(codexDir, 'auth.json')
-      await writeSensitiveFileAtomic(authPath, authRaw)
-    } catch {
-      // 忽略:本机未登录/测试环境本就没有 auth.json
+    if (!admin) {
+      try {
+        const authRaw = await fs.readFile(join(this.codexHomeSource, 'auth.json'), 'utf-8')
+        const authPath = join(codexDir, 'auth.json')
+        await writeSensitiveFileAtomic(authPath, authRaw)
+      } catch {
+        // 忽略:本机未登录/测试环境本就没有 auth.json
+      }
     }
 
     // codex-docs: skills 支持 .codex/skills/(项目级)或 ~/.codex/skills/(个人级);本方案下
@@ -1394,6 +1465,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     await this.assertTerminalAdmission()
     const carrier = this.deps.managedTerminal
     await verifyPrivateNativeRuntime(spec.workspace)
+    if (!carrier) await this.checkPersonalConnection(spec.workspace, spec.connection_mode, undefined, spec.connection_env ?? {})
     const seq = 1
     if (this.runtimes.has(instanceKey({ worker_id: spec.worker_id, seq }))) {
       throw new Error(`CodexWorkerAdapter.spawn: worker_id ${spec.worker_id} already spawned in this process`)
@@ -1683,6 +1755,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     }
     const workspace = runtimeWorkspace(prevRuntime)
     await verifyNativeBinding(workspace, opts?.workspace)
+    await this.checkPersonalConnection(workspace, opts?.connection_mode, prev, opts?.connection_env ?? {})
     const prevHandle: IncarnationHandle = { worker_id: prev.worker_id, incarnation_id: prev.incarnation_id, seq: prev.seq, impl: 'codex', session_ref: prev.session_ref }
     const { state: prevState } = await this.syncState(prevRuntime, prevHandle)
     if (prevState !== 'exited') {
@@ -1856,6 +1929,11 @@ export class CodexWorkerAdapter implements WorkerAdapter {
 
     const workspace = runtimeWorkspace(prevRuntime)
     await verifyNativeBinding(workspace, opts?.workspace)
+    try {
+      await this.checkPersonalConnection(workspace, opts.connection_mode, prev, opts.connection_env ?? {})
+    } catch (error) {
+      throw new ForkEstablishmentError('fork_create', safeProcessError(error), 'not_started')
+    }
     const personalWorkspace = installedPersonalExecutionPlatform() ? await fs.realpath(workspace.root) : undefined
     const dir = prevRuntime.dir
     let runtime!: Runtime

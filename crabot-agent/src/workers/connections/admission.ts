@@ -13,7 +13,7 @@ import { promises as fs, lstatSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { writeSensitiveFileAtomic } from '../provision/materialize.js'
 import type { ActivationRegistry } from '../activation-registry.js'
-import type { CLIWorkerImplId, WorkerImplId, WorkerImplementationStatus } from '../types.js'
+import type { CLIWorkerImplId, WorkerConnectionConfig, WorkerImplId, WorkerImplementationStatus } from '../types.js'
 import { findTranslator } from './registry.js'
 import { RuntimeFileSet } from './runtime-file.js'
 import type { ResolvedWorkerConnection } from './types.js'
@@ -23,6 +23,7 @@ export interface WorkerConnectionAdmission {
   readonly env: Record<string, string>
   /** 本次操作的 connection revision（spawn 前与 registry binding 最终比对用）。 */
   readonly connectionRevision?: string
+  readonly connectionMode?: WorkerConnectionConfig['mode']
   assertCurrent?(): void
   dispose(): Promise<void>
 }
@@ -101,21 +102,21 @@ export async function admitWorkerConnection(
         assertHome()
         return {
           env: { ...injection.env, CODEX_HOME: home },
-          connectionRevision: connection_revision, assertCurrent: assertHome,
+          connectionRevision: connection_revision, connectionMode: connection_mode, assertCurrent: assertHome,
           dispose: async () => {}, // worker 级持久，终态不清理（resume 依赖）
         }
       }
       const files = await RuntimeFileSet.create(deps.runtimeRoot, injection.runtimeFiles)
       return {
         env: { ...injection.env, CODEX_HOME: files.root },
-        connectionRevision: connection_revision, assertCurrent,
+        connectionRevision: connection_revision, connectionMode: connection_mode, assertCurrent,
         dispose: () => files.dispose(),
       }
     }
-    return { env: injection.env, connectionRevision: connection_revision, assertCurrent, dispose: async () => {} }
+    return { env: injection.env, connectionRevision: connection_revision, connectionMode: connection_mode, assertCurrent, dispose: async () => {} }
   }
 
   // native_account / existing_host：零注入，revision 由 registry 状态面给出
   const injection = translator.buildInjection({})
-  return { env: injection.env, connectionRevision: connection_revision, assertCurrent, dispose: async () => {} }
+  return { env: injection.env, connectionRevision: connection_revision, connectionMode: connection_mode, assertCurrent, dispose: async () => {} }
 }

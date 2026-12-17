@@ -6,6 +6,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { parse as parseToml, stringify as stringifyToml } from 'smol-toml'
 import { CodexWorkerAdapter, eventsFilePath, WorkerExitedError } from '../../src/workers/codex/adapter.js'
+import { findTranslator } from '../../src/workers/connections/registry.js'
 import { ForkEstablishmentError } from '../../src/workers/errors.js'
 import * as protection from '../../src/engine/execution-protection.js'
 import { TmuxDriver, type TmuxSessionSpec } from '../../src/workers/tmux/driver.js'
@@ -169,6 +170,12 @@ async function injectUntrustedCodexConfigSources(configPath: string): Promise<vo
   await fs.writeFile(configPath, stringifyToml(config), 'utf-8')
 }
 
+function admittedAdminModel() {
+  return findTranslator('codex', 'admin_provider')!.buildInjection({
+    connection: { format: 'openai-responses', endpoint: 'https://admin.invalid', model_id: 'approved', apikey: 'synthetic-admin-key' },
+  })
+}
+
 describe('CodexWorkerAdapter.provision', () => {
   let ws: string
   let codexHomeSource: string
@@ -286,6 +293,58 @@ describe('CodexWorkerAdapter.provision', () => {
     expect(await fs.readFile(trackedPath, 'utf-8')).toBe('user-owned\n')
     await expect(fs.access(path.join(codexDir, '.gitignore'))).rejects.toThrow()
     await expect(fs.access(path.join(ws, 'AGENTS.md'))).rejects.toThrow()
+  })
+
+  it('personal admin provision and spawn use only the admitted connection and generated task settings', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const workspace = { root: codexHomeSource, workspace_id: 'default', runtime_root: await fs.realpath(ws) }
+    const task = path.join(ws, '.codex'), active = path.join(ws, 'provider')
+    const adapter = new CodexWorkerAdapter({ dataDir: ws, codexHomeSource, tmux: new NoopTmux(), codexBin: 'unused', sessionDiscoveryTimeoutMs: 50 })
+    const caps = { skills: [], mcp_servers: [{ name: 'allowed', transport: 'stdio' as const, command: 'fixture-tool' }] }
+    const injection = admittedAdminModel()
+    const env = { ...injection.env, CODEX_HOME: active }
+    try {
+      await fs.mkdir(active)
+      await fs.writeFile(path.join(active, 'config.toml'), injection.runtimeFiles!['config.toml'])
+      await fs.writeFile(path.join(codexHomeSource, 'auth.json'), '{"token":"private-login"}')
+      await fs.writeFile(path.join(codexHomeSource, 'config.toml'), 'developer_instructions="private-pref"\n[model_providers.other]\nname="unrelated"')
+      await adapter.provision(workspace, caps, 'admin_provider')
+      await adapter.spawn({ worker_id: 'admin-test', prompt: 'start', workspace, connection_env: env, connection_mode: 'admin_provider' })
+      for (const home of [task, active]) {
+        await expect(fs.lstat(path.join(home, 'auth.json'))).rejects.toMatchObject({ code: 'ENOENT' })
+        const raw = await fs.readFile(path.join(home, 'config.toml'), 'utf8')
+        expect(raw).not.toMatch(/private-login|private-pref|unrelated|synthetic-admin-key/)
+        expect(parseToml(raw)).toMatchObject({ notify: expect.any(Array), mcp_servers: { allowed: { command: 'fixture-tool' } } })
+      }
+      const config = parseToml(await fs.readFile(path.join(active, 'config.toml'), 'utf8'))
+      expect(config.model).toBe('approved')
+      expect(config.model_providers).toEqual({ 'crabot-admin': expect.objectContaining({ base_url: 'https://admin.invalid' }) })
+      expect(await fs.readFile(path.join(codexHomeSource, 'auth.json'), 'utf8')).toBe('{"token":"private-login"}')
+    } finally { await adapter.dispose(); selected.mockRestore() }
+  })
+
+  it('personal preparation requires an explicit mode, skips host parsing for admin and preserves self-login endpoints', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const workspace = { root: codexHomeSource, workspace_id: 'default', runtime_root: await fs.realpath(ws) }
+    const caps = { skills: [], mcp_servers: [] }
+    const adapter = new CodexWorkerAdapter({ dataDir: ws, codexHomeSource })
+    const task = path.join(ws, '.codex')
+    try {
+      await fs.writeFile(path.join(codexHomeSource, 'config.toml'), '[invalid')
+      await expect(adapter.provision(workspace, caps)).rejects.toThrow('连接来源')
+      await expect(adapter.preflightProvision(workspace, caps, undefined, 'admin_provider')).resolves.toBeUndefined()
+      await expect(adapter.provision(workspace, caps, 'admin_provider')).resolves.toBeUndefined()
+      await expect(adapter.provision(workspace, caps, 'existing_host')).rejects.toThrow('not valid TOML')
+      const source = 'model_provider="original"\n[model_providers.original]\nbase_url="https://self.invalid"'
+      await fs.writeFile(path.join(codexHomeSource, 'config.toml'), source)
+      await fs.writeFile(path.join(codexHomeSource, 'auth.json'), '{"token":"self-login"}')
+      await adapter.provision(workspace, caps, 'existing_host')
+      const original = await fs.readFile(path.join(task, 'config.toml'), 'utf8')
+      expect(parseToml(original)).toMatchObject({ model_provider: 'original', model_providers: { original: { base_url: 'https://self.invalid' } } })
+      await expect(adapter.provision(workspace, caps, 'admin_provider')).rejects.toThrow('登录')
+      expect(await fs.readFile(path.join(task, 'config.toml'), 'utf8')).toBe(original)
+      expect(await fs.readFile(path.join(task, 'auth.json'), 'utf8')).toBe('{"token":"self-login"}')
+    } finally { await adapter.dispose(); selected.mockRestore() }
   })
 
   it('provision 把 codexHomeSource/auth.json 复制进 workspace 隔离出来的 .codex/auth.json', async () => {
@@ -1043,7 +1102,7 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
     const workspace = { root: workspaceRoot, workspace_id: 'default', runtime_root: runtime }
     const adapter = new CodexWorkerAdapter({ dataDir, tmux, codexHomeSource: path.join(dataDir, 'fixture-home') })
     try {
-      await adapter.provision(workspace, { skills: [], mcp_servers: [] })
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'existing_host')
       const config = parseToml(await fs.readFile(path.join(runtime, '.codex/config.toml'), 'utf8'))
       const [program, ...args] = config.notify as string[]
       const file = path.join(runtime, 'redirected.jsonl')
@@ -1071,11 +1130,11 @@ describe.skipIf(!tmuxAvailable)('CodexWorkerAdapter (tmux + mock CLI)', () => {
     const codexBin = codexBinFor([{ output: 'ok', exit: true }], '', { argvFile, rolloutFile })
     const adapter = new CodexWorkerAdapter({ dataDir, tmux, codexBin, sessionDiscoveryTimeoutMs: 500 })
     try {
-      await adapter.provision(workspace, { skills: [], mcp_servers: [] })
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'existing_host')
       const worker_id = 'codextest-' + randomUUID().slice(0, 8)
-      const first = await adapter.spawn({ worker_id, prompt: 'start', workspace })
+      const first = await adapter.spawn({ worker_id, prompt: 'start', workspace, connection_mode: 'existing_host' })
       await waitForState(adapter, first, 'exited')
-      const next = await adapter.resume({ worker_id, seq: 1, session_ref: session }, 'resume', { workspace })
+      const next = await adapter.resume({ worker_id, seq: 1, session_ref: session }, 'resume', { workspace, connection_mode: 'existing_host' })
       await waitForState(adapter, next, 'exited')
       const commands = (await fs.readFile(argvFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as string[])
       expect(commands).toHaveLength(2)
@@ -1816,6 +1875,35 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
     expect((turnRequest?.params.input as Array<{ text: string }>)[0].text).toContain('侧问问题')
   })
 
+  async function bindPersonalSession(mode: 'admin_provider' | 'existing_host') {
+    const runtime = await fs.realpath(await fs.mkdtemp(path.join(dataDir, 'private-runtime-')))
+    const workspace = { root: workspaceRoot, workspace_id: 'default', runtime_root: runtime }
+    const meta = path.join(dataDir, workerId, 'meta-1.json')
+    const home = mode === 'admin_provider' ? codexHome : path.join(runtime, '.codex')
+    await fs.writeFile(meta, JSON.stringify({ ...JSON.parse(await fs.readFile(meta, 'utf8')),
+      workspace_id: 'default', runtime_root: runtime, codex_home: home }))
+    return workspace
+  }
+
+  it('personal continuation refuses a source switch before copying login or starting the side question', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const requestFile = path.join(dataDir, 'switched-fork-requests.jsonl')
+    const adapter = new CodexWorkerAdapter({ dataDir, codexHomeSource: codexHome, tmux: new NoopTmux(),
+      codexBin: appServerBin('happy', 'FAKE_REQUEST_FILE=' + shQuote(requestFile)) })
+    const workspace = await bindPersonalSession('admin_provider')
+    const original = { worker_id: workerId, seq: 1, session_ref: parentSessionId }
+    try {
+      await adapter.detect()
+      await fs.writeFile(requestFile, '')
+      await fs.writeFile(path.join(codexHome, 'auth.json'), '{"token":"private-login"}')
+      await expect(adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'existing_host', original)).rejects.toThrow('连接来源')
+      expect(await fs.readdir(workspace.runtime_root)).toEqual([])
+      await expect(adapter.fork(original, 'question', { ...options(), workspace, connection_mode: 'existing_host', connection_env: {} }))
+        .rejects.toMatchObject({ stage: 'fork_create', certainty: 'not_started', message: expect.stringContaining('连接来源') })
+      expect(await fs.readFile(requestFile, 'utf8')).toBe('')
+    } finally { await adapter.dispose(); selected.mockRestore() }
+  })
+
   it.each([
     ['readOnly', true, true], ['workspaceWrite', true, true],
     ['dangerFullAccess', true, false], ['externalSandbox', true, false], ['missing', true, false],
@@ -1826,12 +1914,14 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
     const context = path.join(dataDir, 'fork-args.json')
     const args = `FAKE_QUERY_CONTEXT_FILE=${shQuote(context)} FAKE_FORK_SANDBOX=${policy} FAKE_FORK_CWD=${shQuote(sameCwd ? await fs.realpath(workspaceRoot) : dataDir)} FAKE_REQUEST_FILE=${shQuote(requestFile)} FAKE_PID_FILE=${shQuote(pidsFile)}`
     const adapter = new CodexWorkerAdapter({ dataDir, codexHomeSource: codexHome, tmux: new NoopTmux(), codexBin: appServerBin('happy', args) })
+    const workspace = await bindPersonalSession('existing_host')
+    await adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'existing_host')
     try {
       await adapter.detect()
       await fs.writeFile(requestFile, '')
       await fs.writeFile(pidsFile, '')
       const original = { worker_id: workerId, seq: 1, session_ref: parentSessionId }
-      const opening = adapter.fork(original, 'synthetic request', options())
+      const opening = adapter.fork(original, 'synthetic request', { ...options(), workspace, connection_mode: 'existing_host', connection_env: {} })
       if (allowed) {
         const handle = await opening
         await waitForState(adapter, handle, 'exited')
@@ -1848,6 +1938,48 @@ describe('CodexWorkerAdapter.fork — app-server', () => {
       const requests = (await fs.readFile(requestFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
       expect(requests.map(r => r.method)).toEqual(allowed ? ['thread/fork', 'turn/start'] : ['thread/fork'])
       expect(requests[0].params).toEqual({ threadId: parentSessionId, ephemeral: true, excludeTurns: true })
+    } finally { await adapter.dispose(); selected.mockRestore() }
+  })
+
+  it('personal side question reuses only the same admitted admin home and rejects mixed legacy profiles', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    const workspace = await bindPersonalSession('admin_provider')
+    const requestFile = path.join(dataDir, 'admin-fork-requests.jsonl')
+    const args = 'FAKE_FORK_SANDBOX=workspaceWrite FAKE_REQUEST_FILE=' + shQuote(requestFile)
+    const adapter = new CodexWorkerAdapter({ dataDir, tmux: new NoopTmux(), codexBin: appServerBin('happy', args) })
+    const original = { worker_id: workerId, seq: 1, session_ref: parentSessionId }
+    const injection = admittedAdminModel()
+    const params = () => ({ ...options(), workspace, connection_mode: 'admin_provider' as const, connection_env: { ...injection.env, CODEX_HOME: codexHome } })
+    const request = () => adapter.fork(original, 'question', params())
+    try {
+      await adapter.detect()
+      await fs.writeFile(requestFile, '')
+      await fs.writeFile(path.join(codexHome, 'config.toml'), injection.runtimeFiles!['config.toml'])
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'admin_provider', original)
+      const config = path.join(workspace.runtime_root, '.codex/config.toml')
+      const clean = await fs.readFile(config, 'utf8')
+      await fs.appendFile(config, '\n[model_providers.other]\nname="unrelated"')
+      await expect(request()).rejects.toMatchObject({ certainty: 'not_started' })
+      await expect(adapter.provision(workspace, { skills: [], mcp_servers: [] }, 'admin_provider', original)).rejects.toThrow('连接来源')
+      expect(await fs.readFile(config, 'utf8')).toContain('unrelated')
+      for (const mixed of ['profile="old-personal-choice"\n' + clean, clean + '\n[projects.unrelated]\ntrust_level="trusted"']) {
+        await fs.writeFile(config, mixed)
+        await expect(request()).rejects.toMatchObject({ certainty: 'not_started' })
+      }
+      await fs.writeFile(config, clean)
+      await expect(adapter.fork(original, 'question', { ...params(), connection_env: { ...injection.env, CODEX_HOME: dataDir } }))
+        .rejects.toMatchObject({ certainty: 'not_started' })
+      const auth = path.join(codexHome, 'auth.json')
+      await fs.writeFile(auth, '{"token":"legacy-account"}')
+      await expect(adapter.preflightProvision(workspace, { skills: [], mcp_servers: [] }, params().connection_env, 'admin_provider')).rejects.toThrow('登录')
+      await expect(request()).rejects.toMatchObject({ certainty: 'not_started' })
+      expect(await fs.readFile(auth, 'utf8')).toContain('legacy-account')
+      await fs.unlink(auth)
+      expect(await fs.readFile(requestFile, 'utf8')).toBe('')
+      await waitForState(adapter, await request(), 'exited')
+      const requests = (await fs.readFile(requestFile, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(requests.map(r => r.method)).toEqual(['thread/fork', 'turn/start'])
+      expect(requests[0].params.threadId).toBe(parentSessionId)
     } finally { await adapter.dispose(); selected.mockRestore() }
   })
 
