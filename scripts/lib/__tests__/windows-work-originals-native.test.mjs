@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 
 const require = createRequire(import.meta.url)
 const source = process.env.CRABOT_JOB_TEST_CORE_ROOT || path.resolve(import.meta.dirname, '../../..')
-const windows = { skip: process.platform !== 'win32' }
+const windows = { skip: process.platform !== 'win32' || !require(path.join(source, 'scripts/lib/process-identity.cjs')).openWindowsWorkJournal }
 test('Windows original quota journal has one private writer and never creates a missing published file', windows, t => {
   const n = require(path.join(source, 'scripts', 'lib', 'process-identity.cjs'))
   assert.equal(typeof n.openWindowsWorkJournal, 'function')

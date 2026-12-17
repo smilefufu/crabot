@@ -260,7 +260,7 @@ jobs:
           Copy-Item -Recurse dist, scripts, node_modules $TempDir
           $NativeDir = Join-Path $TempDir 'crabot-native/build/Release'
           New-Item -ItemType Directory -Force -Path $NativeDir | Out-Null
-          Copy-Item 'crabot-native/build/Release/crabot-native.node', 'crabot-native/build/Release/crabot-hidden-console.exe', 'crabot-native/build/Release/crabot-user-sandbox-owner.exe' $NativeDir
+          Copy-Item 'crabot-native/build/Release/crabot-native.node', 'crabot-native/build/Release/crabot-hidden-console.exe' $NativeDir
           New-Item -ItemType Directory -Force -Path (Join-Path $TempDir 'bin') | Out-Null
           Copy-Item 'crabot-native/build/Release/crabot.exe' (Join-Path $TempDir 'bin/crabot.exe')
           # 清理 scripts/lib/__tests__ 等 dev-only 测试目录；scripts/lib/node_modules 是运行时依赖必须保留
@@ -329,8 +329,6 @@ jobs:
           Copy-Item -Recurse $Runtime $TempDir
           Copy-Item scrapling-runtime.json $TempDir
           Copy-Item -Recurse .computer-use-runtime $TempDir
-          node --input-type=module -e "import { stageWindowsMxcPayload } from './scripts/desktop/windows-mxc-payload.mjs'; await stageWindowsMxcPayload(process.cwd(), process.argv[1])" "$TempDir"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           node .github/scripts/verify-release-payload.mjs "$TempDir"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

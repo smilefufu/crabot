@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const selected = process.env.CRABOT_JOB_TEST_CORE_ROOT
 const library = selected ? pathToFileURL(join(selected, 'scripts/lib/process-identity.cjs')).href : '../process-identity.cjs'
 const native = process.platform === 'win32' ? (await import(library)).default : undefined
-const windows = {skip: !native}
+const windows = { skip: !native?.createWindowsExecutionScope }
 const memory = 512 * 1024**2
 async function until(read, timeoutMessage = 'Timed out observing original Windows workload') {
   const deadline = Date.now() + 10000

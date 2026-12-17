@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
-const win = process.platform === 'win32'
+const win = process.platform === 'win32' && !!require('../process-identity.cjs').openWindowsSandboxSettings
 
 test('the original Windows addon exports settings pins and the helper only after a clean selected Core build', { skip: !win }, () => {
   const native = require('../process-identity.cjs')

@@ -212,14 +212,14 @@ test('fixed maintenance bootstrap carries the native loader and loads without an
   assert.equal(await fs.stat(path.join(root, '.desktop-build')).then(() => true, () => false), false)
 })
 
-test('Windows native receipts cover the fixed work launcher and the sandbox settings window', async () => {
+test('Windows native receipts cover the ordinary installer, launcher and cleanup programs', async () => {
   const module = { exports: {} }
   vm.runInNewContext(await fs.readFile(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8'), {
     module, process: { platform: 'win32' }, require: createRequire(import.meta.url),
   })
-  const files = module.exports.nativeFiles()
-  assert.ok(files.includes('crabot.exe'))
-  assert.ok(files.includes('crabot-user-sandbox-owner.exe'))
+  assert.deepEqual([...module.exports.nativeFiles()], [
+    'crabot-native.node', 'crabot.exe', 'crabot-copy-cleanup.exe', 'crabot-install-directory.exe', 'crabot-hidden-console.exe',
+  ])
 })
 
 test('Windows source ACL lookup handles case-sensitive worker environment snapshots', () => {

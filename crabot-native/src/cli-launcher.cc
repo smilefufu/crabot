@@ -194,13 +194,9 @@ static std::wstring Quote(const std::wstring& text) {
   }
   result.append(slashes * 2, L'\\'); return result + L'"';
 }
-#include "windows-mxc-launcher.h"
-#include "windows-work-observer-cli.h"
 static BOOL WINAPI ConsoleSignal(DWORD signal) { return signal == CTRL_C_EVENT || signal == CTRL_BREAK_EVENT; }
 int wmain(int argc, wchar_t** argv) {
   try {
-    if (argc > 1 && std::wstring(argv[1]) == L"_execution-user-work-observe") return windows_observer_cli::Run(argc, argv);
-    if (argc > 1 && std::wstring(argv[1]) == L"_execution-user-mxc-stdio") return windows_mxc_launcher::Run(argc, argv);
     if (argc > 1 && (std::wstring(argv[1]) == L"_execution-service" || std::wstring(argv[1]) == L"_execution-server"
       || std::wstring(argv[1]) == L"_execution-uplink" || std::wstring(argv[1]) == L"_execution-install"
       || std::wstring(argv[1]) == L"_execution-boot" || std::wstring(argv[1]) == L"_execution-user-prepare"

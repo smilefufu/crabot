@@ -31,7 +31,7 @@ async function fixture(t, scope = 'user') {
   for (const name of ['package.json', 'product-runtime.json']) await file(name, JSON.stringify({version}))
   for (const name of ['cli.mjs', 'bin/crabot.exe', '.product-runtime/node/node.exe', '.product-runtime/git/bin/bash.exe',
     '.product-runtime/git/cmd/git.exe', 'crabot-mcp-tools/dist/lsp/main.js', npxCli]) await file(name, name)
-  await file(mxc, await fs.readFile(fileURLToPath(new URL('../../../' + mxc, import.meta.url))))
+  if (scope !== 'fixed') await file(mxc, await fs.readFile(fileURLToPath(new URL('../../../' + mxc, import.meta.url))))
   await writeCoreRelease(stage, { schema_version: 1, platform: 'win32', arch: 'x64', commit: '1'.repeat(40), source_dirty: false, version })
   const id = digest(await fs.readFile(path.join(stage, 'core-files.json')))
   const coreRoot = scope === 'user' ? path.join(root, 'releases', id) : path.join(root, 'program', 'core')
@@ -162,48 +162,37 @@ test('a changed LSP program blocks only LSP and is detected again before the nex
   }
 })
 
-test('the fixed desktop authorizes creation only under its first install lock and the recovered Core uses that same installation', async t => {
-  const preparations = t.mock.method(registration, 'prepareDesktopWorkAccount', selection => selection.assertCurrent())
+test('the fixed Windows desktop binds its own data and CLI without requiring extra work materials', async t => {
+  const prepare = t.mock.method(registration, 'prepareDesktopWorkAccount', () => {})
   const f = await fixture(t, 'fixed')
-  const [{ arguments: [original, fresh] }] = preparations.mock.calls
-  assert.equal(fresh, true)
-  assert.throws(() => original.assertCurrent(), 'the installation lock was released')
-  await f.firstLaunch()
-  assert.deepEqual(preparations.mock.calls.map(c => c.arguments[1]), [true, false])
-  const material = await f.read()
-  t.mock.method(registration, 'recoverDesktopWorkAccount', (selection, generation) => {
-    selection.assertCurrent()
-    assert.equal(selection.installation_id, original.installation_id)
-    assert.equal(selection.owner, original.owner)
-    assert.equal(generation, f.generation)
-    return { held: 0, released: 0 }
-  })
-  assert.deepEqual(await material.recoverOriginals(), { held: 0, released: 0 })
-  await fs.writeFile(path.join(f.root, '.desktop-removal.json'), '{}')
-  await assert.rejects(material.recoverOriginals(), { code: 'CRABOT_DESKTOP_REMOVAL_PENDING' })
+  const first = desktop.readDesktopInstallation(f.root)
+  assert.equal(first.record.owner, f.mm.owner)
+  assert.equal(first.dataDir, f.dataDir)
+  assert.equal(await fs.readFile(path.join(f.root, 'bin/crabot.exe'), 'utf8'), 'bin/crabot.exe')
+  assert.deepEqual((await f.firstLaunch()).record, first.record)
+  assert.equal(prepare.mock.calls.length, 0)
+  const metadata = path.join(f.root, 'desktop-installation.json')
+  await fs.writeFile(metadata, JSON.stringify({ ...first.record, owner: 'S-1-5-21-1-2-3-1001' }))
+  await assert.rejects(f.firstLaunch(), { code: 'CRABOT_DESKTOP_INSTALLATION' })
 })
 
-test('a managed desktop retries an interrupted registration only under its own install lock', async t => {
-  const prepare = t.mock.method(registration, 'prepareDesktopWorkAccount', (selection, fresh) => {
-    selection.assertCurrent()
-    if (!fresh) throw Error('unverified private registration')
-  })
+test('a managed Windows desktop reopens the pinned Core and leaves unpublished work records untouched', async t => {
+  const prepare = t.mock.method(registration, 'prepareDesktopWorkAccount', () => {})
   const f = await fixture(t, 'fixed')
   const { readFirstLaunchPrograms } = await import('../desktop-first-launch.mjs')
   const resources = path.join(f.root, 'program/gui/resources')
   const pinText = JSON.stringify(JSON.parse(await fs.readFile(path.join(resources, 'desktop-release.json'), 'utf8'))) + '\n'
-  const reopen = () => readFirstLaunchPrograms({ resources, pinText })
   await fs.writeFile(path.join(f.dataDir, 'desktop-managed.json'), JSON.stringify({
     schema_version: 1, install_kind: 'desktop', admin_listen_host: '127.0.0.1'
   }))
-  assert.equal((await reopen()).initialized, true)
-  assert.equal(prepare.mock.calls.length, 1)
-  await fs.writeFile(path.join(f.root, 'app/work-quotas.pending.json'), '{}')
-  const warning = t.mock.method(console, 'warn', () => {})
-  assert.equal((await reopen()).initialized, true, 'management stays available')
-  assert.deepEqual(prepare.mock.calls.map(c => c.arguments[1]), [true, false])
-  assert.throws(() => prepare.mock.calls[1].arguments[0].assertCurrent())
-  assert.match(warning.mock.calls.at(-1).arguments[0], /工作额度/)
+  const pending = path.join(f.root, 'app/work-quotas.pending.json')
+  await fs.writeFile(pending, 'unpublished')
+  const reopened = await readFirstLaunchPrograms({ resources, pinText })
+  assert.equal(reopened.initialized, true)
+  assert.equal(reopened.coreRoot, f.coreRoot)
+  assert.equal(reopened.dataDir, f.dataDir)
+  assert.equal(await fs.readFile(pending, 'utf8'), 'unpublished')
+  assert.equal(prepare.mock.calls.length, 0)
 })
 
 test('only the original managed desktop generation may reconcile the quota journal', async t => {

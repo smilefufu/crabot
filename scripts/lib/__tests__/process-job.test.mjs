@@ -57,19 +57,27 @@ test('a refused assignment closes the fixture without creating a descendant', as
   assert.deepEqual(messages, [])
 })
 
-test('a job still owns and kills a detached descendant after the root exits', windowsOnly, async t => {
+test('a job ends its detached descendant after the root exits and preserves an unrelated copy of Node', windowsOnly, async t => {
   const job = native.createProcessJob()
   t.after(() => native.closeProcessJob(job))
   const descendant = await attachedRoot(root => native.assignProcessToJob(job, root.pid))
   assert.equal(native.inspectProcessJob(job), 1)
   assert.equal(native.isProcessExited(descendant), false)
 
+  const other = spawn(process.execPath, ['-e', 'process.stdin.resume(); process.stdout.write("ready")'],
+    { stdio: ['pipe', 'pipe', 'ignore'], timeout: 20000 })
+  const closed = once(other, 'exit')
+  t.after(async () => { other.stdin.end(); await closed })
+  const [ready] = await Promise.race([once(other.stdout, 'data'), closed])
+  assert.equal(ready?.toString(), 'ready')
+  const original = native.inspectProcess(other.pid)
   native.terminateProcessJob(job)
   // Termination is asynchronous: job accounting and process signaling settle separately.
   const end = Date.now() + 5000
   while ((native.inspectProcessJob(job) !== 0 || !native.isProcessExited(descendant)) && Date.now() < end) await delay(20)
   assert.equal(native.inspectProcessJob(job), 0)
   assert.equal(native.isProcessExited(descendant), true)
+  assert.ok(native.sameProcess(original, native.inspectProcess(other.pid)))
 })
 
 test('closing the job kills members that outlive the root', windowsOnly, async () => {
