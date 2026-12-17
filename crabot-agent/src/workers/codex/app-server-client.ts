@@ -1,3 +1,4 @@
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { join } from 'node:path'
 import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
@@ -234,6 +235,11 @@ export class CodexAppServerClient {
 
   notify(method: string, params: JsonObject): void {
     this.write({ method, params })
+  }
+
+  /** Only the query fork claims this process. Probes and read-only inspection are not side questions. */
+  bindPersonalWorker(): Promise<void> | undefined {
+    return currentWorkerLaunch()?.bindProcess(this.child)
   }
 
   /** A protocol disconnect is not process exit; keep observing the actual child object. */

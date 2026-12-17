@@ -1,3 +1,4 @@
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
 import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
@@ -1029,7 +1030,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       controlState: { kind: 'running' },
       stopBaseline,
       killed: false,
-      connectionEnv: spec.connection_env,
+      connectionEnv: currentWorkerLaunch() ? undefined : spec.connection_env,
     }
 
     await writeMetaAtomic(dir, seq, { seq, state: 'running', session_id: sessionId, workspace_root: spec.workspace.root, ...runtimeMeta(runtime) })
@@ -1165,7 +1166,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         // 复用上一化身的 workspace ⇒ 事件文件里已有它留下的 stop 事件,基线必须现读现算。
         stopBaseline,
         killed: false,
-        connectionEnv: opts?.connection_env,
+        connectionEnv: currentWorkerLaunch() ? undefined : opts?.connection_env,
       }
 
       await writeMetaAtomic(dir, seq, { seq, state: 'running', session_id: prev.session_ref, workspace_root: prevRuntime.workspaceRoot, ...runtimeMeta(runtime) })
@@ -1262,6 +1263,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     })
 
     let child: ChildProcess
+    const opening = currentWorkerLaunch()
     try {
       const instructionPrompt = `${workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace))}\n\n${QUERY_FORK_INSTRUCTION}`
       const args = [
@@ -1284,10 +1286,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         )
       }
       const shellCommand = `${forkBin} ${args.map(shQuote).join(' ')}`
-      const inheritedConnectionEnv = opts.connection_env ?? prevRuntime.connectionEnv ?? {}
+      const inheritedConnectionEnv = opening ? opts.connection_env : opts.connection_env ?? prevRuntime.connectionEnv ?? {}
       const execOpts = { cwd: prevRuntime.workspaceRoot, env: { ...buildScrubbedChildEnv(), [EVENTS_FILE_ENV]: forkEventsFile, ...inheritedConnectionEnv, ...await workspaceGitBridgeEnv(dir, runtime.seq, opts.workspace_git), ...opts.execution_env } }
 
       assertHostExecutionAllowed()
+      if (opening) await opening.dispatch()
       child = spawn(resolveNativeShellPath(), ['-c', shellCommand], {
         ...execOpts,
         detached: true,
@@ -1315,6 +1318,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       rejectEstablished = reject
     })
 
+    // Attach listeners before yielding to the ledger write: a short-lived CLI can exit immediately.
+    const binding = opening?.bindProcess(child)
     const appendOutput = (text: string) => {
       if (!text) return
       outputWrites = outputWrites.then(() => runtime.outputLog!.append(text))
@@ -1322,6 +1327,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const establish = (sessionId: string): Promise<void> => {
       if (establishing) return establishing
       establishing = (async () => {
+        if (binding) await binding
         validateSessionRef(sessionId)
         if (sessionId === prev.session_ref) {
           throw new Error('Claude Code fork reused the parent session id')
@@ -1417,6 +1423,10 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     }
     child.once('error', (error) => { void finish(null, error) })
     child.once('exit', (code) => { void finish(code) })
+    if (binding) void binding.catch(error => {
+      void terminateProcessTree(child)
+      rejectEstablished(new ForkEstablishmentError('fork_create', safeProcessError(error), 'unknown'))
+    })
 
     return establishedPromise
   }

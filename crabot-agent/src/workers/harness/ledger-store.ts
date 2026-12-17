@@ -1,11 +1,13 @@
 import { promises as fs, type BigIntStats } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { canonicalizeJson, sha256CanonicalJson } from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex'
 import { assertConversationRequestBinding } from './request-binding.js'
 import type { Incarnation, LedgerWorker, LegacyArchivedIncarnation, ManagerKey, WorkerLedger, RequestAwareWorkerLedgerFile } from './ledger-types'
 
+type Presence = NonNullable<LedgerWorker['external_presences']>[number]
 const FILE_SUFFIX = '.json'
 const LEDGER_CACHE_BYTES = 64 * 1024 * 1024
 interface CachedLedger {
@@ -72,6 +74,7 @@ export function isWorkerRetirable(worker: LedgerWorker | undefined, cutoff: numb
     && worker.task.status === 'closed'
     && Date.parse(worker.updated_at) < cutoff
     && !worker.incarnations.some(item => item.state !== 'exited')
+    && worker.external_presences === undefined
     && !worker.recovery_notices?.some(item => item.status === 'pending'),
   )
 }
@@ -141,11 +144,31 @@ export class LedgerStore {
     return this.mutateWorker(key, workerId, mutator, false)
   }
 
+  /** Same ledger and publication barrier as capacity_wait. Ordinary updates cannot lose a concurrent claim. */
+  async replaceExternalPresence(key: ManagerKey, workerId: string, original: Presence | undefined, next?: Presence): Promise<void> {
+    const id = original?.incarnation_id ?? next?.incarnation_id
+    await this.mutateWorker(key, workerId, worker => {
+      const entries = worker?.external_presences ?? []
+      const index = entries.findIndex(entry => entry.incarnation_id === id)
+      if (!worker || !id || !isDeepStrictEqual(entries[index], original) || (next && (worker.task.status === 'closed'
+        || worker.capacity_wait || next.incarnation_id !== id || original && original.impl !== next.impl))) {
+        throw new Error('[LedgerStore] External Worker presence changed')
+      }
+      const updated = [...entries]
+      if (next) updated[index < 0 ? entries.length : index] = next
+      else updated.splice(index, 1)
+      if (updated.length) worker.external_presences = updated
+      else delete worker.external_presences
+      return worker
+    }, false, true)
+  }
+
   private async mutateWorker(
     key: ManagerKey,
     workerId: string,
     mutator: (prev: LedgerWorker | undefined) => LedgerWorker | undefined,
     importingLegacy: boolean,
+    changingPresence = false,
   ): Promise<LedgerWorker | undefined> {
     await this.init()
     return this.getWorkerMutex(workerId).run(async () => this.getMutex(key).run(async () => {
@@ -156,11 +179,15 @@ export class LedgerStore {
       const workspaceBefore = prev?.workspace_id
       const statusBefore = prev?.task.status
       const capacityBefore = prev?.capacity_wait
+      const presenceBefore = structuredClone(prev?.external_presences)
       const previousRequest = canonicalizeJson(prev?.origin.request ?? null)
       const proposed = mutator(prev)
       const next = proposed?.origin.request ? structuredClone(proposed) : proposed
       if (!next) return undefined
       if (statusBefore === 'closed' && next.task.status !== 'closed') throw new Error(`[LedgerStore] closed Worker cannot reopen: ${workerId}`)
+      if (!changingPresence && !isDeepStrictEqual(presenceBefore, next.external_presences)) {
+        throw new Error('[LedgerStore] External Worker presence cannot be overwritten')
+      }
       assertWorkerLegacyShape(next)
       if (prev && previousRequest !== canonicalizeJson(next.origin.request ?? null)) throw new Error(`[LedgerStore] request binding is immutable; historical Workers cannot acquire it: ${workerId}`)
       if (prev?.legacy_source) {
@@ -194,7 +221,7 @@ export class LedgerStore {
       }
       if (index >= 0) ledger.workers[index] = next
       else ledger.workers.push(next)
-      await this.writeLedgerFile(key, ledger, Boolean(capacityBefore || next.capacity_wait))
+      await this.writeLedgerFile(key, ledger, Boolean(capacityBefore || next.capacity_wait || changingPresence))
       this.workerIndex.set(workerId, key)
       return next
     }))
@@ -414,7 +441,8 @@ export class LedgerStore {
       }
     }
     const physical: WorkerLedger | RequestAwareWorkerLedgerFile = aware ? { schema_version: 1, ledger } : ledger
-    await writeJsonAtomic(filePath, physical, aware, confirmPublication)
+    const occupied = ledger.workers.some(worker => worker.external_presences !== undefined)
+    await writeJsonAtomic(filePath, physical, aware || occupied || confirmPublication, confirmPublication || occupied)
     if (aware) this.requestAwareLedgers.add(key)
   }
 

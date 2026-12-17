@@ -1,3 +1,4 @@
+import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ConversationRequestBinding } from '../../manager/conversation-request.js'
 import type { ModuleId, FriendId, SessionId, TaskId } from '../../types'
 import type { IncarnationEndReason, IncarnationId, WorkerContractState, WorkerImplId, WorkspaceInstructionSnapshot, WorkspaceGitObservation } from '../types'
@@ -159,6 +160,14 @@ export interface LedgerWorker {
   }
   report_to: { channel_id: ModuleId; session_id: SessionId; thread_id?: string }
   incarnations: Incarnation[]
+  external_presences?: Array<{
+    incarnation_id: string
+    impl: 'codex' | 'claude-code'
+    phase: 'prepared' | 'dispatching'
+    carrier?:
+      | { kind: 'tmux'; session_name: string; session_id: string; pane_id: string; server: WorkerProcessIdentity; pane: WorkerProcessIdentity }
+      | { kind: 'process'; process: WorkerProcessIdentity }
+  }>
   capacity_wait?: {
     incarnation_id: string
     impl: 'codex' | 'claude-code'

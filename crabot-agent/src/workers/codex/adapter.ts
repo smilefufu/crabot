@@ -1,3 +1,4 @@
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, nativeHistorySourcePath, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
 import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
 import type { ManagedCodexObservation } from 'crabot-shared/dist/managed-codex-session.js'
@@ -1880,6 +1881,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         await this.mergeAdminProviderCodexHome(prevRuntime.workspaceRoot, join(prevRuntime.runtimeRoot, '.codex'), runtime.codexHome, 'fork')
       }
       await assertCodexProjectConfiguration(workspace, runtime.codexHome, opts.connection_env)
+      await currentWorkerLaunch()?.dispatch()
       client = new CodexAppServerClient({
         command: `${resolvedBin.cmd} app-server --stdio`,
         cwd: prevRuntime.workspaceRoot,
@@ -1951,6 +1953,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     let stage: 'fork_create' | 'query_submit' = 'fork_create'
     let turnAccepted = false
     try {
+      await client.bindPersonalWorker()
       await client.initialize(opts.establishment_deadline_at)
       const forkResult = asTable(await client.request('thread/fork', {
         // Keep thread/fork on protocol-agent-v3's three-field contract. The

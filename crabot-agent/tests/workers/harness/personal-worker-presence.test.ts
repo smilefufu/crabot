@@ -1,0 +1,209 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
+import { promises as fs } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { LedgerStore, isWorkerRetirable, managerKeyToFilename } from '../../../src/workers/harness/ledger-store.js'
+import type { LedgerWorker, ManagerKey } from '../../../src/workers/harness/ledger-types.js'
+import { PersonalWorkerPresences, currentWorkerLaunch } from '../../../src/workers/harness/personal-worker-presence.js'
+import { ClaudeCodeAdapter } from '../../../src/workers/claude-code/adapter.js'
+import { CodexWorkerAdapter } from '../../../src/workers/codex/adapter.js'
+import { TmuxDriver } from '../../../src/workers/tmux/driver.js'
+import { removeTmuxControlEndpoint, type TmuxControlEndpoint } from '../../../src/workers/tmux/control-monitor.js'
+
+const tmuxAvailable = spawnSync('tmux', ['-V']).status === 0
+let directory: string
+let ledger: LedgerStore
+let owner: PersonalWorkerPresences
+const children = new Set<ChildProcess>()
+const current = async () => {}
+const original = (worker_id: string, impl: 'codex' | 'claude-code' = 'codex') =>
+  ({ worker_id, impl, incarnation_id: randomUUID() })
+const manager = (id: string): ManagerKey => 'test::' + id as ManagerKey
+
+async function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  const exited = once(child, 'exit')
+  child.kill()
+  await exited
+}
+
+async function launch(id: string, impl?: 'codex' | 'claude-code') {
+  return owner.run(original(id, impl), current, async () => {
+    const open = currentWorkerLaunch()!
+    await open.dispatch()
+    const child = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { env: {}, stdio: ['pipe', 'ignore', 'ignore'] })
+    children.add(child)
+    await open.bindProcess(child)
+    return child
+  })
+}
+
+const read = async (id: string): Promise<LedgerWorker> => (await ledger.findWorker(id))!.worker
+
+beforeEach(async () => {
+  directory = await fs.mkdtemp(join(tmpdir(), 'three-worker-slots-'))
+  ledger = new LedgerStore(directory)
+  owner = new PersonalWorkerPresences(ledger, current)
+  for (const id of ['a', 'b', 'c', 'd']) {
+    const now = new Date().toISOString()
+    await ledger.upsertWorker(manager(id), id, () => ({
+      worker_id: id, manager_key: manager(id), task: { id, title: id, status: 'running', created_at: now },
+      origin: { trigger_type: 'message' }, report_to: { channel_id: 'test', session_id: id }, incarnations: [], updated_at: now,
+    }))
+  }
+})
+afterEach(async () => {
+  vi.restoreAllMocks()
+  await Promise.all([...children].map(stop))
+  children.clear()
+  await fs.rm(directory, { recursive: true, force: true })
+})
+
+it('admits only one winner across sessions, counts idle children after restart and reuses one proven exit', async () => {
+  const first = await launch('a')
+  await launch('b', 'claude-code')
+  const results = await Promise.allSettled([launch('c'), launch('d', 'claude-code')])
+  expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+  expect(results.find(r => r.status === 'rejected')).toMatchObject({ reason: { code: 'CAPACITY_WAIT' } })
+  expect(children.size).toBe(3)
+  const occupied = await read('a')
+  expect(occupied.external_presences).toMatchObject([{ impl: 'codex', phase: 'dispatching',
+    carrier: { kind: 'process', process: { pid: first.pid, parent: process.pid } } }])
+  expect(isWorkerRetirable({ ...occupied, task: { ...occupied.task, status: 'closed' } }, Infinity)).toBe(false)
+  ledger = new LedgerStore(directory)
+  owner = new PersonalWorkerPresences(ledger, current)
+  await expect(launch('a')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  await stop(first)
+  await launch('b')
+  expect((await read('a')).external_presences).toBeUndefined()
+  expect((await read('b')).external_presences).toHaveLength(2)
+  await expect(launch('a')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+})
+
+it('keeps attempts without an original carrier and never treats an empty process list as proof', async () => {
+  for (const id of ['a', 'b', 'c']) {
+    await expect(owner.run(original(id), current, async () => {
+      await currentWorkerLaunch()!.dispatch()
+      throw Error('interrupted')
+    })).rejects.toThrow('interrupted')
+    expect((await read(id)).external_presences).toEqual([{ impl: 'codex', incarnation_id: expect.any(String), phase: 'dispatching' }])
+  }
+  owner = new PersonalWorkerPresences(new LedgerStore(directory), current)
+  await expect(launch('d')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
+  expect(children.size).toBe(0)
+})
+
+it('does not start if preparing or confirming the dispatch failed, and does not free an uncertain write', async () => {
+  const invoked = vi.fn()
+  const real = fs.rename
+  const writes = vi.spyOn(fs, 'rename')
+  writes.mockRejectedValueOnce(Error('write failed'))
+  await expect(owner.run(original('a'), current, invoked)).rejects.toThrow('write failed')
+  expect(invoked).not.toHaveBeenCalled()
+  writes.mockImplementationOnce(real).mockImplementationOnce(async (from, to) => {
+    await real(from, to)
+    throw Error('publication uncertain')
+  })
+  await expect(owner.run(original('b'), current, async () => {
+    await currentWorkerLaunch()!.dispatch()
+    invoked()
+  })).rejects.toThrow('publication uncertain')
+  expect(invoked).not.toHaveBeenCalled()
+  expect((await read('b')).external_presences?.[0].phase).toBe('dispatching')
+})
+
+it('rejects revoked work before dispatch, and does not allow a replaced generation to launch or settle', async () => {
+  let active = true
+  owner = new PersonalWorkerPresences(ledger, async () => { if (!active) throw Error('replaced') })
+  const authorize = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(Error('revoked'))
+  await expect(owner.run(original('a'), authorize, async () => currentWorkerLaunch()!.dispatch())).rejects.toThrow('revoked')
+  expect((await read('a')).external_presences).toBeUndefined()
+  await expect(owner.run(original('b'), current, async () => {
+    active = false
+    await currentWorkerLaunch()!.dispatch()
+  })).rejects.toThrow('replaced')
+  expect((await read('b')).external_presences).toHaveLength(1)
+  await expect(launch('c')).rejects.toThrow('replaced')
+  expect(children.size).toBe(0)
+})
+
+it('rejects stale ordinary updates and corrupted presence records without deleting the originals', async () => {
+  const stale = await read('a')
+  await launch('a')
+  await expect(ledger.upsertWorker(manager('a'), 'a', () => stale)).rejects.toThrow(/presence/i)
+  const file = join(directory, managerKeyToFilename(manager('a')))
+  const value = JSON.parse(await fs.readFile(file, 'utf8'))
+  value.workers[0].external_presences[0].carrier.process.command = 'not allowed'
+  await fs.writeFile(file, JSON.stringify(value))
+  owner = new PersonalWorkerPresences(new LedgerStore(directory), current)
+  await expect(launch('b')).rejects.toThrow(/presence/i)
+  expect(children.size).toBe(1)
+})
+
+it.skipIf(process.platform === 'win32' || !tmuxAvailable)('records the exact tmux creation, never a later namesake, and requires kernel exit', async () => {
+  const driver = new TmuxDriver({ privateScope: { socketPath: join(directory, 'worker.sock'), libraryPath: '' } })
+  const id = original('a')
+  const spec = { name: 'crabot-w-a-1', cwd: directory, argv: ['/bin/cat'] }
+  const cleanups: TmuxControlEndpoint[] = []
+  owner = new PersonalWorkerPresences(ledger, current, driver)
+  try {
+    await owner.run(id, current, async () => { cleanups.push(await driver.newSession(spec)) })
+    const first = await driver.readProcessCarrier(spec.name)
+    const records = (await read('a')).external_presences
+    expect(records).toMatchObject([{ phase: 'dispatching', incarnation_id: id.incarnation_id, carrier: {
+      kind: 'tmux', session_name: spec.name, session_id: first.session_id, pane_id: first.pane_id,
+      server: { pid: first.server_pid }, pane: { pid: first.pane_pid, parent: first.server_pid },
+    } }])
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toEqual(records)
+    await driver.killSession(spec.name)
+    cleanups.push(await driver.newSession(spec))
+    const replacement = await driver.readProcessCarrier(spec.name)
+    expect(replacement.pane_pid).not.toBe(first.pane_pid)
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toEqual(records)
+    expect(await driver.readProcessCarrier(spec.name)).toEqual(replacement)
+    await driver.killSession(spec.name)
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toBeUndefined()
+  } finally {
+    await driver.killSession(spec.name)
+    for (const endpoint of cleanups) await removeTmuxControlEndpoint(endpoint)
+  }
+})
+
+it.each(['codex', 'claude-code'] as const)('binds and releases a real %s side question child, preserving the parent', async impl => {
+  const id = original('a', impl)
+  const parent = { worker_id: id.worker_id, seq: 1, session_ref: randomUUID() }
+  const workspace = join(directory, 'project'), codexHome = join(directory, 'codex')
+  for (const path of [workspace, codexHome, join(directory, id.worker_id)]) await fs.mkdir(path)
+  const metadata = join(directory, id.worker_id, 'meta-1.json')
+  const content = JSON.stringify({ seq: 1, state: 'running', workspace_root: workspace, session_id: parent.session_ref,
+    ...(impl === 'codex' ? { session_discovery: 'placeholder', codex_home: codexHome } : {}) })
+  await fs.writeFile(metadata, content)
+  const tmux = new TmuxDriver()
+  vi.spyOn(tmux, 'isAlive').mockResolvedValue(false)
+  const fixtures = join(__dirname, '../fixtures')
+  const adapter = impl === 'codex'
+    ? new CodexWorkerAdapter({ dataDir: directory, tmux, codexHomeSource: codexHome,
+      codexBin: "env FAKE_COMPLETION_DELAY_MS=300 node '" + join(fixtures, 'fake-codex-app-server.mjs') + "'" })
+    : new ClaudeCodeAdapter({ dataDir: directory, tmux, claudeConfigPath: join(directory, 'fake-claude.json'),
+      claudeBin: "env FAKE_FORK_DELAY_AFTER_INIT_MS=300 node '" + join(fixtures, 'fake-claude-fork.mjs') + "'" })
+  try {
+    if (impl === 'codex') await adapter.detect()
+    const handle = await owner.run(id, current, () => adapter.fork(parent, 'only this question', {
+      incarnation_id: id.incarnation_id, query_id: randomUUID(), establishment_deadline_at: new Date(Date.now() + 5000).toISOString(),
+    }))
+    expect(handle.session_ref).not.toBe(parent.session_ref)
+    const claim = (await read('a')).external_presences?.[0]
+    expect(claim).toMatchObject({ phase: 'dispatching', incarnation_id: id.incarnation_id, impl,
+      carrier: { kind: 'process', process: { parent: process.pid } } })
+    expect(await fs.readFile(metadata, 'utf8')).toBe(content)
+    await adapter.kill(handle)
+    await owner.observeExit('a', id.incarnation_id)
+    expect((await read('a')).external_presences).toBeUndefined()
+  } finally { await adapter.dispose() }
+})

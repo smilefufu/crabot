@@ -14,6 +14,7 @@ import { buildChildEnv, CORE_AGENT_RUNTIME_BEARER_ENV, scrubChildEnv } from '../
 import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import os from 'node:os'
 import { join } from 'node:path'
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import {
   appendTmuxControlDiagnostic,
@@ -29,6 +30,7 @@ const execFileAsync = promisify(execFile)
 
 /** tmux client commands must never hold a Manager tool open indefinitely. */
 export const DEFAULT_TMUX_COMMAND_TIMEOUT_MS = 15_000
+const CARRIER_FORMAT = '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'
 
 function normalizedPaneTerm(value: string | undefined): string {
   const term = value?.trim()
@@ -149,8 +151,11 @@ exec ${paneCommand}
     let sessionCreated = false
     try {
       assertHostExecutionAllowed()
-      await this.run([
+      const opening = currentWorkerLaunch()
+      if (opening) await opening.dispatch()
+      const { stdout } = await this.run([
         'new-session',
+        ...(opening ? ['-P', '-F', CARRIER_FORMAT] : []),
         '-d',
         '-s',
         spec.name,
@@ -167,6 +172,7 @@ exec ${paneCommand}
         pipeCmd,
       ])
       sessionCreated = true
+      if (opening) await opening.bindTmux(this, this.parseProcessCarrier(spec.name, stdout))
       await appendTmuxControlDiagnostic(spec.control_log_path, 'pipe_attached', {
         session_name: spec.name,
         pane_pipe: await this.panePipe(spec.name),
@@ -303,16 +309,22 @@ exec ${paneCommand}
 
   /** No prefix selection, full-server enumeration or terminal contents. Not stop/ownership proof. */
   async readProcessCarrier(name: string): Promise<TmuxProcessCarrier> {
-    const invalid = () => Object.assign(new Error('执行器tmux载体无法唯一核验，已保留维护保护。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
-    if (!/^crabot-w-[A-Za-z0-9_-]+$/.test(name)) throw invalid()
-    const format = '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'
-    const { stdout } = await this.run(['list-panes', '-s', '-t', '=' + name, '-F', format])
+    if (!/^crabot-w-[A-Za-z0-9_-]+$/.test(name)) throw this.invalidCarrier()
+    const { stdout } = await this.run(['list-panes', '-s', '-t', '=' + name, '-F', CARRIER_FORMAT])
+    return this.parseProcessCarrier(name, stdout)
+  }
+
+  private invalidCarrier(): Error {
+    return Object.assign(new Error('执行器tmux载体无法唯一核验，已保留维护保护。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
+  }
+
+  private parseProcessCarrier(name: string, stdout: string): TmuxProcessCarrier {
     const lines = stdout.replace(/\r?\n$/, '').split(/\r?\n/)
-    if (lines.length !== 1) throw invalid()
+    if (lines.length !== 1) throw this.invalidCarrier()
     const fields = lines[0].split('\t')
     const pid = (value: string) => /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) <= 2147483647
     if (fields.length !== 6 || fields[0] !== name || !/^\$[0-9]+$/.test(fields[1]) || !/^%[0-9]+$/.test(fields[2])
-      || !pid(fields[3]) || !['0', '1'].includes(fields[4]) || !pid(fields[5])) throw invalid()
+      || !pid(fields[3]) || !['0', '1'].includes(fields[4]) || !pid(fields[5])) throw this.invalidCarrier()
     return Object.freeze({ session_name: name, session_id: fields[1], pane_id: fields[2], pane_pid: Number(fields[3]),
       dead: fields[4] === '1', server_pid: Number(fields[5]) })
   }
