@@ -1,18 +1,11 @@
 import { isDeepStrictEqual } from 'node:util'
-import { inspectMacGuestControlParent, listenMacUserGuestWork } from './macos-user-guest-work-authority.js'
-import { launchMacGuestOrdinary } from './macos-user-guest-ordinary.js'
-import { startMacUserGuestIngress } from './macos-user-guest-ingress.js'
-import { macGuestRegisteredControl } from './macos-user-guest-registered-control.js'
-import { observeLinuxExecutionWorkspaceAnchor } from './execution-linux-workspace-anchor.js'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceBaseline, ExecutionResourceVector } from './execution-resource-types.js'
-import type { ExecutionControlContext, ExecutionSettingCheck } from './execution-control-dispatch.js'
+import type { ExecutionControlContext } from './execution-control-dispatch.js'
 import type { ExecutionControlStatus } from './execution-control-types.js'
-import type { LinuxUserCorePolicy } from './execution-managed-core-types.js'
-import type { UserSandboxChange, VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlLimits } from './execution-control-server.js'
 import type { LinuxExecutionResourceHelperPolicy, OpenSandboxCreationBinding } from './execution-opensandbox-types.js'
 import { DurableExecutionResourceLedger } from './durable-execution-resource-ledger.js'
@@ -31,14 +24,12 @@ import { ExecutionDomainMetadataOwner } from './execution-domain-metadata-owner.
 import { ExecutionControlAuthority } from './execution-control-authority.js'
 import { ExecutionControlDispatch } from './execution-control-dispatch.js'
 import { ExecutionControlServer } from './execution-control-server.js'
-import { ExecutionStartupControl, hasUnsettledExecutionWork } from './execution-startup-control.js'
+import { ExecutionStartupControl } from './execution-startup-control.js'
 import { ExecutionStartupServer } from './execution-startup-server.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { LinuxExecutionManagementNetwork } from './execution-linux-network.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import type { ExecutionPlatformStoreLimits } from './execution-platform-state-types.js'
-import { hasExecutionInstanceProvisionShape } from './execution-platform-state-types.js'
-import { executionAccountBinding } from './execution-account-binding.js'
 import { SqliteExecutionResourceLedger } from './sqlite-execution-resource-ledger.js'
 import { SqliteExecutionDomainRegistry } from './sqlite-execution-domain-registry.js'
 import { SqliteExecutionRecordJournal } from './sqlite-execution-record-journal.js'
@@ -70,7 +61,7 @@ type CoreConfiguration = ConstructorParameters<typeof LinuxExecutionManagedCoreL
 type Account = CoreConfiguration['account']
 type Native = ConstructorParameters<typeof LinuxExecutionManagedCoreAuthority>[0] & { inspectPeer(fd: number): WorkerProcessIdentity | null }
 interface SharedConfiguration {
-  deployment_mode?: 'system' | 'user'
+  deployment_mode?: 'system'
   state: string
   plans: string
   boot_id: string
@@ -97,11 +88,6 @@ type Storage = { kind: 'sqlite'; limits: ExecutionPlatformStoreLimits; coreId: s
 interface Dependencies {
   native: Native
   registry: { read(): ReadonlyArray<Account>; verifyAccount(account: Account): Pick<Account, 'uid' | 'gid' | 'user' | 'home'> }
-  captureUserPolicy?: ConstructorParameters<typeof LinuxExecutionManagedCoreLauncher>[2]['captureUserPolicy']
-  readUserSetting?(uid: number, running: LinuxUserCorePolicy): VerifiedUserSandboxSetting
-  userOwnerAvailable?(uid: number): boolean
-  saveUserSetting?(uid: number, running: LinuxUserCorePolicy, change: Readonly<UserSandboxChange>,
-    check: ExecutionSettingCheck, assertCurrent: () => void): Promise<VerifiedUserSandboxSetting>
   network: {
     anchor: WorkerProcessIdentity
     engine?(): WorkerProcessIdentity | null
@@ -135,32 +121,22 @@ export async function createLinuxExecutionServices(configuration: LinuxExecution
   })
 }
 
-/** Called by the fixed private VM guest Root only, separately from the Linux two-surface service. */
-export function createMacUserGuestExecutionServices(configuration: LinuxExecutionServiceConfiguration, dependencies: InstalledDependencies,
-  generation: string, assertOwner: () => void, python: string, root: string) {
-  if (configuration.deployment_mode !== 'user' || configuration.slot_pool || configuration.controls.length > 1
-    || configuration.programs.node !== process.execPath
-    || !/^[a-f0-9]{64}$/.test(dependencies.installedCoreId)) throw new ExecutionControlError('NOT_READY')
-  return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, {
-    kind:'sqlite', limits:configuration.state_limits, coreId:dependencies.installedCoreId,
-  }, { python, root })
-}
-
 /** Explicit old research-fixture composition. The fixed product entrypoint does not select JSON persistence. */
 export async function createLegacyLinuxExecutionServices(configuration: LegacyConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void) {
   return assembleLinuxExecutionServices(configuration, dependencies, generation, assertOwner, { kind: 'legacy', records: configuration.records })
 }
 
-async function assembleLinuxExecutionServices(configuration: SharedConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void, storage: Storage, guest?: { python: string; root: string }) {
+async function assembleLinuxExecutionServices(configuration: SharedConfiguration, dependencies: Dependencies, generation: string, assertOwner: () => void, storage: Storage) {
   assertOwner()
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || await dependencies.qualifyControl() !== true) throw new ExecutionControlError('NOT_READY')
   assertOwner()
   const c = configuration, d = dependencies
+  if (c.deployment_mode !== undefined && c.deployment_mode !== 'system') throw new ExecutionControlError('NOT_READY')
   if (c.slot_pool !== undefined && (!c.slot_pool || Object.keys(c.slot_pool).sort().join(',') !== 'core_wait_ms,slots'
     || !Array.isArray(c.slot_pool.slots))) throw new ExecutionControlError('NOT_READY')
   const poolSlots = c.slot_pool?.slots.map(copyLinuxExecutionPoolSlot), controlSlots = poolSlots?.filter(slot => slot.baseline.kind === 'control'),
     workSlots = poolSlots?.filter(slot => slot.baseline.kind === 'work')
-  if (c.slot_pool && (storage.kind !== 'sqlite' || c.deployment_mode === 'user' || c.baselines.length || c.controls.length || c.work_slots.length
+  if (c.slot_pool && (storage.kind !== 'sqlite' || c.baselines.length || c.controls.length || c.work_slots.length
     || !Number.isSafeInteger(c.work_slots_per_instance) || c.work_slots_per_instance! < 1 || c.work_slots_per_instance! > 64
     || !d.poolAccounts || d.provisioning || d.bootRepair || d.priorBootRecovery || !controlSlots?.length || controlSlots.length > 200
     || workSlots?.length !== controlSlots.length + 1 || poolSlots!.some(slot => slot.identity.boot_id !== c.boot_id)
@@ -197,17 +173,6 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
   const verifyAccount = (expected: Account): boolean => verifyIdentity(expected) && accounts().some(a => a.uid === expected.uid && a.enabled)
   const store = storage.kind === 'sqlite' ? new ExecutionPlatformState(c.state, storage.limits, assertOwner) : undefined
   const diagnostics = store ? new ExecutionManagedCoreDiagnostics(c.state, assertOwner) : undefined
-  let guestWork: Awaited<ReturnType<typeof listenMacUserGuestWork>> | undefined
-  let ordinary: Awaited<ReturnType<typeof launchMacGuestOrdinary>> | undefined
-  let ingress: ReturnType<typeof startMacUserGuestIngress> | undefined, guestPreparation: Promise<void> | undefined
-  let guestFailure: unknown
-  const closeGuest = async () => {
-    if (ingress) await ingress.close()
-    await guestPreparation
-    await guestWork?.close()
-    await ordinary?.close()
-    if (guestFailure instanceof ExecutionControlError && guestFailure.code === 'OUTCOME_UNKNOWN') throw guestFailure
-  }
   let admission: ExecutionResourceAdmission | undefined, platform: ExecutionOpenSandboxClient | undefined, backend: ExecutionOpenSandboxBackend | undefined
   try {
     const ledger = storage.kind === 'sqlite' ? new SqliteExecutionResourceLedger(store!, c.capacity, c.instance_limits, c.baselines, poolSlots?.map(slot => slot.baseline),
@@ -267,7 +232,6 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       bindings.set(item.account.uid, item)
     }
     const resolveLauncher = (uid: number): LinuxExecutionManagedCoreLauncher | undefined => {
-      if (guest) return undefined
       assertOwner()
       if (pool) {
         accounts() // Shared registry failure must not become a per-position error.
@@ -301,7 +265,6 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         const launcher = new LinuxExecutionManagedCoreLauncher({ ...item, deployment_mode: c.deployment_mode, account: { ...item.account, enabled: true }, node: c.programs.node,
           controller_entry: c.programs.controller, core_entry: c.programs.core }, journal, {
           native: d.native, ledger, assertOwner, qualifyInstallation: qualifyFixedInstallation,
-          captureUserPolicy: c.deployment_mode === 'user' ? d.captureUserPolicy : undefined,
           verifyAccount,objects, diagnose: value => { diagnostics?.report(value);return d.diagnose?.(value) },
           prepareParent: async (record, launch) => {
             assertControlProtection()
@@ -388,8 +351,7 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       if(!record.stop_requested||!isDeepStrictEqual(original,record))
         throw new ExecutionControlError('OUTCOME_UNKNOWN')
     })
-    const personalHistory = storage.kind === 'sqlite' && c.deployment_mode === 'user' && !guest
-    const trackHistory = !!pool || personalHistory
+    const trackHistory = !!pool
     const perInstance = trackHistory ? 2 * c.work_slots_per_instance! : 0
     let metadata: ExecutionDomainMetadataOwner | undefined
     function metadataOwner(): ExecutionDomainMetadataOwner {
@@ -400,20 +362,16 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       assertControlProtection();store.assertAvailable();verifyPrivateExecutionJournalDirectory(c.state)
       try { fs.mkdirSync(directory, { mode: 0o700 }) }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
-      const positions = personalHistory ? { personal: true as const } : { control_slots: controlSlots!.length, work_slots: workSlots!.length }
       metadata = new ExecutionDomainMetadataOwner({ directory, plans: c.plans, per_instance: perInstance,
-        maximum_records: storage.limits.records, ...positions }, { store, ledger, domains, slots, backend,
+        maximum_records: storage.limits.records, control_slots: controlSlots!.length, work_slots: workSlots!.length }, { store, ledger, domains, slots, backend,
         assertOwner: () => { assertOwner();return true }, assertQuiescent: record => coordinator.assertMetadataQuiescent(record) })
       return metadata
     }
     const coordinator = new ExecutionDomainCoordinator(ledger, domains, admission, backend, async context => {
       assertOwner()
-      if (!stateAvailable() || personalHistory && !metadata) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
+      if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
       if (network.verifyControl() !== true) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
-      if (c.deployment_mode === 'user' && hasUnsettledExecutionWork({ domains, ledger, slots },
-        context.owner.instance_id, context.owner.runtime_id)) return { state: 'not_ready', reason_codes: ['PRIOR_RUNTIME_UNSETTLED'] }
-      if (personalSettings && currentPolicy(context).policy !== 'enabled') throw new ExecutionControlError('NOT_READY')
       const status = await d.checkPolicy(context);assertOwner()
       if (!stateAvailable()) return { state: 'not_ready', reason_codes: ['STORAGE_UNAVAILABLE'] }
       if (workCpu && !workCpu.ready) return { state: 'not_ready', reason_codes: ['CONTROL_UNVERIFIED'] }
@@ -430,16 +388,11 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
         return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
       }
       assertOwner();return status
-    }, c.admission.wait_ms,trackHistory?{per_instance:perInstance,personal:personalHistory,pending:id=>metadataOwner().pending(id)}:undefined,
+    }, c.admission.wait_ms,trackHistory?{per_instance:perInstance,personal:false,pending:id=>metadataOwner().pending(id)}:undefined,
       trackHistory?{pending:id=>metadataOwner().pending(id),retire:(context,id)=>metadataOwner().retire(context,id),beforeCreate:id=>metadataOwner().beforeCreate(id),resume:id=>metadataOwner().resume(id)}:undefined,
       workCpu ? balanceWorkCpu : undefined)
     if (trackHistory && store) {
-      try { metadataOwner() }
-      catch (error) {
-        if (!personalHistory) throw error
-        assertControlProtection();store.assertAvailable();verifyPrivateExecutionJournalDirectory(c.state)
-        console.warn('[crabot-execution] 无法核实个人工作记录。保留原件，暂停新工作。请核对 crabot-execution.service，修复后重试正常停止。')
-      }
+      metadataOwner()
       for (const {instance_id} of store.list('instance')) {
         if (!metadata) break
         try{await metadata.beforeCreate(instance_id)}catch{
@@ -672,90 +625,25 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       }
       const history = metadataOwner()
       if (!domains.snapshot().domains.some(row => row.owner.instance_id === id) && !history.pending(id).length) return Promise.resolve()
-      if (!personalHistory) {
-        const targets = controlSlots!.map(slot => ({ parent: slot.parent, identity: slot.identity }))
-        return objects.qualifyCoreExit(targets, uid, d.native, idle).then(verify => history.afterCoreExit(id, verify))
-      }
-      const binding = bindings.get(uid)
-      const provision = store.read('provision', id)
-      if (!binding || binding.instance_id !== id || !provision || !hasExecutionInstanceProvisionShape(provision)
-        || provision.uid !== uid || provision.instance_id !== id || provision.phase !== 'prepared'
-        || provision.binding_sha256 !== executionAccountBinding(account)) throw new ExecutionControlError('NOT_READY')
-      const target = { parent: binding.launch.parent, identity: binding.launch.parent_identity }
-      const verifyPersonal = (): true => {
-        idle()
-        const controls = store.list('control_slot').filter(row => row.uid === uid || row.instance_id === id)
-        const cores = store.list('core').filter(row => row.uid === uid || row.instance_id === id)
-        if (!verifyAccount(binding.account) || target.identity.boot_id !== c.boot_id
-          || !isDeepStrictEqual(provision, store.read('provision', id))
-          || !isDeepStrictEqual(controls, [{ ...target, uid, instance_id: id, baseline_id: binding.baseline_id }])
-          || cores.length !== 1 || cores[0].baseline_id !== binding.baseline_id || cores[0].uid !== uid
-          || hasUnsettledExecutionWork({ domains, ledger, slots }, id)) throw new ExecutionControlError('NOT_READY')
-        return true
-      }
-      verifyPersonal()
-      const { parent, cgroup_path } = target.parent
-      return objects.qualifyPersonalCoreExit({ parent: { parent, cgroup_path }, identity: target.identity }, uid, d.native, verifyPersonal)
-        .then(verify => history.afterCoreExit(id, verify))
+      const targets = controlSlots!.map(slot => ({ parent: slot.parent, identity: slot.identity }))
+      return objects.qualifyCoreExit(targets, uid, d.native, idle).then(verify => history.afterCoreExit(id, verify))
     } : undefined
     const startup = new ExecutionStartupControl({ native: d.native, accounts, launchers: { get size() { return pool ? accounts().length : bindings.size }, get: resolveLauncher }, controlPool: pool,
       deployment_mode: c.deployment_mode, domains, ledger, slots, coordinator, assertOwner, assertControlProtection,
-      acquireStartGuard: c.deployment_mode === 'user'
-        ? () => require('../../scripts/lib/linux-user-preparation-owner.mjs').acquireLinuxUserPreparationOwner() : undefined,
       retireMetadata,
       prepareInstance: poolAccountProvisioner ? (uid, current) => poolAccountProvisioner.prepare(uid, current)
-        : provisioner ? (uid, current) => {
-          const prepared = provisioner.prepare(uid, current)
-          if (!guest || c.controls.length) return prepared
-          return prepared.then(result => {
-            startGuestIngress(uid, result.instance_id, current)
-            return result
-          })
-        } : undefined,
+        : provisioner ? (uid, current) => provisioner.prepare(uid, current) : undefined,
       recoverInstance: poolRecovery ? (uid, current) => poolRecovery.recover(uid, current)
         : recovery ? (uid, current) => recovery.recover(uid, current) : undefined,
       assertAvailable: async (peer, uid, method) => {
-        if (guest && (method === 'start_core' || method === 'stop_core')) throw new ExecutionControlError('UNAUTHORIZED')
         if (method !== 'stop_core' && diagnostics && !diagnostics.available) throw new ExecutionControlError('NOT_READY')
         await d.assertAvailable(peer, uid, method)
-        if (personalHistory && method === 'start_core') store!.assertAvailable()
         if (method === 'start_core' || method === 'stop_core') assertCurrentPoolBoot(uid)
         if (method === 'start_core' && pool) await verifyPreparedPoolAccount(uid)
       } })
-    const personalSettings = c.deployment_mode === 'user' && !guest
-    const currentPolicy = (context: ExecutionControlContext) => {
-      assertControlProtection()
-      const record = launchers.get(context.uid)?.snapshot()
-      if (!record || record.phase !== 'running' || record.uid !== context.uid || record.instance_id !== context.owner.instance_id
-        || record.birth?.controller.pid !== context.peer.parent || context.peer.owner !== String(record.uid)) {
-        throw new ExecutionControlError('STALE_INSTANCE')
-      }
-      if (!record.launch?.user_sandbox) throw new ExecutionControlError('NOT_READY')
-      return record.launch.user_sandbox
-    }
-    const readSetting = personalSettings ? (context: ExecutionControlContext) => {
-      if (!d.readUserSetting) throw new ExecutionControlError('NOT_READY')
-      const setting = d.readUserSetting(context.uid, currentPolicy(context))
-      assertControlProtection()
-      return setting
-    } : undefined
-    const saveSetting = personalSettings ? (context: ExecutionControlContext, change: Readonly<UserSandboxChange>, check: ExecutionSettingCheck) => {
-      if (!d.saveUserSetting) throw new ExecutionControlError('NOT_READY')
-      const policy = currentPolicy(context)
-      return d.saveUserSetting(context.uid, policy, change, check, () => {
-        if (!context.isCurrent() || !isDeepStrictEqual(policy, currentPolicy(context))) throw new ExecutionControlError('STALE_INSTANCE')
-      })
-    } : undefined
-    const ownerAvailable = personalSettings && d.saveUserSetting && d.userOwnerAvailable ? (context: ExecutionControlContext) => {
-      currentPolicy(context)
-      try { return d.userOwnerAvailable!(context.uid) === true } catch { return false }
-    } : undefined
     const controlServer = new ExecutionControlServer(generation, authority, fd => d.native.inspectPeer(fd),
-      new ExecutionControlDispatch(coordinator, readSetting, saveSetting, ownerAvailable), c.wire.control)
-    const startupServer = new ExecutionStartupServer(generation, startup, fd => {
-      const peer = d.native.inspectPeer(fd)
-      return guest && peer?.owner !== '0' ? null : peer
-    }, c.wire.startup)
+      new ExecutionControlDispatch(coordinator), c.wire.control)
+    const startupServer = new ExecutionStartupServer(generation, startup, fd => d.native.inspectPeer(fd), c.wire.startup)
     let admissionSuspended = false, bootStarts: Promise<void> | undefined
     const runBootStarts = async (invocationId: string) => {
       const repair = d.bootRepair ?? d.poolBoot
@@ -792,54 +680,8 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
     const suspendAdmission = () => {
       assertOwner();admissionSuspended = true;coordinator.suspendAdmission();startup.suspendStarts()
     }
-    function startGuestIngress(uid: number, id: string, current: () => void) {
-      if (!guest || guestPreparation || admissionSuspended) return
-      // Keep the one attempt for this Root even when revalidation or the connection fails.
-      guestPreparation = Promise.resolve().then(async () => {
-        current()
-        const control = bindings.get(uid)
-        if (!control || control.instance_id !== id) throw new ExecutionControlError('NOT_READY')
-        const ready = () => {
-          if (admissionSuspended || bindings.size !== 1 || bindings.get(uid) !== control) throw new ExecutionControlError('NOT_READY')
-          assertControlProtection();store!.assertAvailable()
-        }
-        const role = { uid:control.account.uid, gid:control.account.gid, dataDir:control.account.data_dir,
-          guestBoot:c.boot_id, limits:control.launch.limits }
-        const source = macGuestRegisteredControl(control,role,{
-          current:ready, accounts, verify:verifyAccount,
-          slot: () => {
-            const slots = store!.list('control_slot')
-            return slots.length === 1 ? slots[0] : null
-          },
-          baseline: () => ledger.getBaseline(control.baseline_id),
-          provision: () => {
-            const rows = store!.list('provision')
-            return rows.length === 1 ? rows[0] : null
-          },
-          core: () => store!.read('core',control.baseline_id),
-          workspace: () => resourceAccount(id)?.workspaces.get('default'),
-          observeWorkspace:observeLinuxExecutionWorkspaceAnchor, inspectParent:inspectMacGuestControlParent,
-        },0)
-        const service = startMacUserGuestIngress(guest.root,assertOwner)
-        ingress = service
-        const connection = await service.connection
-        if (connection.guestBoot !== c.boot_id) throw new ExecutionControlError('NOT_READY')
-        source.requireCurrent(0)
-        ordinary = await launchMacGuestOrdinary(guest.python,control,connection,source.requireCurrent,assertOwner)
-        ready()
-        guestWork = await listenMacUserGuestWork(ordinary.role,coordinator,c.wire.control,source.group)
-        source.requireCurrent(1)
-        ordinary.attach()
-      }).catch(async error => {
-        guestFailure = error
-        try { await ingress?.close(); await guestWork?.close(); await ordinary?.close() }
-        catch { guestFailure = new ExecutionControlError('OUTCOME_UNKNOWN') }
-        if (!admissionSuspended) console.error('[crabot-execution] mac_guest_work_unavailable：原客体连接、普通服务或控制额度未核实。请保留原盘，在管理后台查看故障并显式重试。')
-      })
-    }
-    if (guest && c.controls.length === 1) startGuestIngress(c.controls[0].account.uid, c.controls[0].instance_id, assertOwner)
     return { control: controlServer, startup: startupServer,
-      startBootInstances: (invocationId: string) => bootStarts ??= guest ? Promise.resolve() : runBootStarts(invocationId),
+      startBootInstances: (invocationId: string) => bootStarts ??= runBootStarts(invocationId),
       suspendAdmission,
       drainForShutdown: (deadline: number) => startup.drainForShutdown(deadline, c.helper.max_in_flight, assertCurrentPoolBoot),
       get diagnostics_available() { assertOwner();return diagnostics?.available ?? true },
@@ -848,12 +690,11 @@ async function assembleLinuxExecutionServices(configuration: SharedConfiguration
       try {
         assertOwner();admissionSuspended = true
         await bootStarts?.catch(() => {})
-        await closeGuest()
         admission!.close();backend!.close();assertOwner()
       } finally { store?.close() }
     } }
   } catch (error) {
-    try { await closeGuest();admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }
+    try { admission?.close();if (backend) backend.close();else platform?.close() } finally { store?.close() }
     throw error
   }
 }

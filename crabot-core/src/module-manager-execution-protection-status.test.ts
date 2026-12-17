@@ -5,7 +5,6 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { ExecutionProtectionStatus } from 'crabot-shared'
 import ModuleManager from './index.js'
-import { LinuxUserSandboxSettingAuthority } from './user-sandbox-setting-authority.js'
 import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
 import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
 
@@ -161,83 +160,6 @@ it('carries protection and desktop status through the actual registered Admin ch
   }
 }, 10000)
 
-it('rejects system settings changes, missing direct Admin identity and attempts to forward the setting action', async () => {
-  const f = fixture()
-  const request = { ...f.request, method: 'admin_user_sandbox_setting', params: { action: 'read' } }
-  for (const child of [undefined, { ...f.child }, f.child]) {
-    await expect(f.manager.dispatchRuntimeCall(request, undefined, child)).rejects.toHaveProperty('code', 'FORBIDDEN')
-  }
-  await expect(f.manager.dispatchRuntimeCall({ ...request, target: 20002 }, undefined, f.child)).rejects.toHaveProperty('code', 'FORBIDDEN')
-  expect(f.observe).not.toHaveBeenCalled()
-})
-
-it.skipIf(process.platform === 'win32')('writes and rereads the original settings file through the registered Admin child IPC', async () => {
-  const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-setting-ipc-')))
-  const script = path.join(directory, 'admin.mjs'), receipt = path.join(directory, 'result.json')
-  const shared = pathToFileURL(require.resolve('crabot-shared')).href
-  const binding = { installation_id: 'a0000000-0000-4000-8000-000000000001', owner_uid: process.getuid!(), machine_id: 'a'.repeat(32), data_dir: directory }
-  fs.writeFileSync(script, `
-    import { RpcClient, getProcessRpcPeer } from ${JSON.stringify(shared)}
-    import { randomUUID, createHash } from 'node:crypto'
-    import fs from 'node:fs'
-    const rpc = new RpcClient(), bearer = 'fixture-' + randomUUID()
-    const human = createHash('sha256').update(bearer).digest('hex')
-    const replies = []
-    let live
-    getProcessRpcPeer().handle(async ({ method, params, metadata }) => {
-      if (method === 'shutdown') { setImmediate(() => process.exit(0)); return {} }
-      if (method !== 'verify_user_sandbox_human' || metadata?.authorizationBearer !== bearer
-        || (params.challenge_id && params.challenge_id !== live)) throw Error('unexpected verification')
-      replies.push(params.challenge_id ? 'live HTTP challenge' : 'human login')
-      return { verified: true, human_session: human }
-    })
-    process.on('SIGTERM', () => process.exit(0))
-    try {
-      await rpc.callModuleManager('register', { module_id:'admin-web', module_type:'admin', version:'1.0.0',
-        protocol_version:'3.4.0', port:Number(process.env.Crabot_PORT), subscriptions:[] }, 'admin-web')
-      const call = params => rpc.callModuleManagerSensitive('admin_user_sandbox_setting', params, 'admin-web',
-        { authorizationBearer: bearer, timeoutMs: 5000 })
-      const before = await call({ action:'read' })
-      live = randomUUID()
-      const change = { challenge_id:live, expires_at:Date.now()+5000, installation_id:before.installation_id,
-        owner:before.owner, admin_runtime_id:process.env.CRABOT_MODULE_RUNTIME_ID, human_session:human, desired_policy:'disabled', expected_revision:before.settings_revision }
-      const unavailable = await call({ action:'confirm_disable',change }).then(() => 'unexpected success', error => error.code)
-      fs.writeFileSync(${JSON.stringify(path.join(directory, 'fixture-native-available'))}, '')
-      const confirmation = await call({ action:'confirm_disable',change })
-      const saved = await call({ action:'save',change,confirmation })
-      live = undefined
-      const current = await call({ action:'read' })
-      fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ before: before.settings_revision,
-        saved: saved.settings_revision, running: current.running_policy, desired: current.desired_policy, unavailable,
-        freshLogin: replies.includes('human login'), freshChallenge: replies.includes('live HTTP challenge') }))
-    } catch (error) { fs.writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ code:error.code || 'failed' })) }
-  `)
-  const definition = {
-    module_id: 'admin-web', module_type: 'admin' as const, entry: `"${process.execPath}" "${script}"`, cwd: directory,
-    auto_start: false, auto_restart: false, skip_health_check: false, start_priority: 1,
-  }
-  const authenticateOwner = vi.fn(async () => {})
-  const mm = new ModuleManager({ port: 19999, modules: [definition], shutdown_timeout: 0.1 }, directory, {
-    transport: 'ipc', observeUserSandboxProtection: async () => ({ ...status, deployment_mode: 'user', user_sandbox: {
-      platform: 'linux', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 0,
-      owner_verification: fs.existsSync(path.join(directory, 'fixture-native-available')) ? 'available' : 'unavailable' } }),
-    createUserSandboxSettingAuthority: requireCurrent => new LinuxUserSandboxSettingAuthority(directory, binding, 'enabled', {
-      assertOwner() {}, requireCurrent, authenticateOwner,
-    }),
-  }) as any
-  mm.modules.set('admin-web', { ...definition, status: 'stopped', port: mm.portAllocator.allocate('admin-web') })
-  try {
-    await mm.startModuleProcess('admin-web')
-    await vi.waitFor(() => expect(fs.existsSync(receipt)).toBe(true), { timeout: 7000 })
-    expect(JSON.parse(fs.readFileSync(receipt, 'utf8'))).toEqual({
-      before: 0, saved: 1, running: 'enabled', desired: 'disabled', unavailable: 'NOT_READY', freshLogin: true, freshChallenge: true,
-    })
-    expect(authenticateOwner).toHaveBeenCalledOnce()
-    expect(JSON.parse(fs.readFileSync(path.join(directory, 'user-sandbox-setting.json'), 'utf8'))).toMatchObject({
-      desired_policy: 'disabled', settings_revision: 1 })
-  } finally { await mm.stop(); fs.rmSync(directory, { recursive: true, force: true }) }
-}, 12_000)
-
 it.each(['admin-web', 'crabot-agent'] as const)('binds MCP status IPC to the original Admin and Agent through %s replacement', async changed => {
   const f = fixture(), adminPeer = {}, agentPeer = { call: vi.fn() }
   const agent = { pid: process.pid, exitCode: null, signalCode: null }
@@ -263,42 +185,3 @@ it.each(['admin-web', 'crabot-agent'] as const)('binds MCP status IPC to the ori
   finish({ config_revision: 7, paused_server_names: ['git'] })
   await expect(pending).rejects.toHaveProperty('code', 'FORBIDDEN')
 })
-
-it('only gives the verified local pipe the user-mode policy and leaves Admin IPC separate', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-local-user-sandbox-'))
-  const observeSystem = vi.fn(async () => status)
-  const userStatus = {
-    ...status, deployment_mode: 'user', reason_codes: [],
-    user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'disabled', settings_revision: 2, owner_verification: 'available' },
-  } as const
-  const observeUser = vi.fn(async () => ({ ...userStatus, reason_codes: [] }))
-  const manager = new ModuleManager({ port: 19999, modules: [] }, directory, {
-    transport: 'ipc', observeExecutionProtection: observeSystem, observeUserSandboxProtection: observeUser,
-  }) as any
-  fixtures.push({ directory, manager })
-  await manager.start()
-  const control = require('../../scripts/lib/runtime-control.cjs')
-  const request = { target: 19999, source: 'untrusted', method: 'get_local_user_sandbox_status', params: {} }
-  await expect(manager.dispatchRuntimeCall(request, undefined, { pid: process.pid })).rejects.toHaveProperty('code', 'FORBIDDEN')
-  await expect(control.callRuntimeControl(directory, { ...request, target: 20001 })).rejects.toHaveProperty('code', 'FORBIDDEN')
-  await expect(control.callRuntimeControl(directory, { ...request, params: { uid: 1 } })).rejects.toHaveProperty('code', 'INVALID_PARAMS')
-  await expect(control.callRuntimeControl(directory, { ...request, method: 'get_execution_protection_status' })).rejects.toHaveProperty('code', 'FORBIDDEN')
-  await expect(control.callRuntimeControl(directory, request)).resolves.toEqual(userStatus)
-  expect(observeUser).toHaveBeenCalledOnce()
-  expect(observeSystem).not.toHaveBeenCalled()
-}, 10_000)
-
-it('does not consult the system backend for a local user status query', async () => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-local-system-sandbox-'))
-  const observe = vi.fn(async () => status)
-  const manager = new ModuleManager({ port: 19999, modules: [] }, directory, {
-    transport: 'ipc', observeExecutionProtection: observe,
-  })
-  fixtures.push({ directory, manager })
-  await manager.start()
-  const control = require('../../scripts/lib/runtime-control.cjs')
-  await expect(control.callRuntimeControl(directory, {
-    target: 19999, source: 'untrusted', method: 'get_local_user_sandbox_status', params: {},
-  })).resolves.toBeNull()
-  expect(observe).not.toHaveBeenCalled()
-}, 10_000)

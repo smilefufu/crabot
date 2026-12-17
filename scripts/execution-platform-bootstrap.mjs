@@ -15,6 +15,7 @@ try {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 3
     || !['server', 'uplink'].includes(role) || typeof process.execve !== 'function') throw new Error('unverified role')
   const installed = await verifyExecutionInstallation(root), runtime = product.loadProductRuntime(root, { required: true })
+  if (installed.deployment_mode !== 'system') throw new Error('unverified deployment mode')
   if (process.execPath !== installed.programs.node) throw new Error('unverified runtime')
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
   stage = 'verify_original_anchor'
@@ -24,7 +25,7 @@ try {
     import('../crabot-core/dist/execution-installed-profile.js'), import('../crabot-core/dist/execution-installed-units.js')])
   const profileBytes = fs.readFileSync(path.join(root, 'execution-profile.json'))
   const profile = parseLinuxExecutionInstalledProfile(JSON.parse(profileBytes.toString('utf8')))
-  const units = renderLinuxExecutionUnits(root, profile, python, installed.deployment_mode)
+  const units = renderLinuxExecutionUnits(root, profile, python)
   const objects = new PrivateExecutionJournal(state, 'object-capacity.json', 8192).initial
   const scope = objects.platform
   if (scope?.parent !== 'crabot-execution.slice' || scope.cgroup_path !== '/crabot.slice/crabot-execution.slice') throw new Error('unverified parent')

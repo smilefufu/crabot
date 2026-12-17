@@ -48,18 +48,13 @@ test('default first launch creates only external data and reopen uses the same d
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })
-test('reopening a Mac install keeps the original data and detached preparation records', mac, async t => {
-  const f = fixture(t), originalLoad = f.options.load
-  f.options.load = async name => {
-    assert.notEqual(name, 'macos-vm-installation.mjs')
-    assert.notEqual(name, 'macos-seatbelt-installation.mjs')
-    return originalLoad(name)
-  }
+test('reopening a Mac install keeps the original data without extra dialogs', mac, async t => {
+  const f = fixture(t)
   const selected = await exports.prepareMacAppData(f.options)
-  const retained = ['macos-vm-initialization.json', 'macos-native-initialization.json', 'human.txt']
-  for (const file of retained) writeFileSync(join(selected, file), 'original evidence', { flag: 'wx' })
+  const marker = join(selected, 'human.txt')
+  writeFileSync(marker, 'original evidence', { flag: 'wx' })
   assert.equal(await exports.prepareMacAppData(f.options), selected)
-  for (const file of retained) assert.equal(readFileSync(join(selected, file), 'utf8'), 'original evidence')
+  assert.equal(readFileSync(marker, 'utf8'), 'original evidence')
   assert.deepEqual(f.selected, [selected, selected])
   assert.equal(f.messages.length, 1)
 })

@@ -39,13 +39,6 @@ async function fixture(t, missingTray = false, installer = false, pair, omitted 
   else await asar.createPackage(source, archive)
   return archive
 }
-test('ordinary GUI verifies the same maintenance entries without a personal sandbox registration', async t => {
-  const archive = await fixture(t, false, false, undefined,
-    ['macos-seatbelt-installation.mjs', 'macos-managed-release.cjs', 'windows-work-registration.cjs',
-      'windows-work-originals.cjs', 'windows-work-observer.cjs'].map(file => 'dist/bootstrap/scripts/lib/' + file))
-  verifyDesktopAsar(asar, archive, 'darwin')
-  verifyDesktopAsar(windowsFilesystem(archive), archive, 'win32')
-})
 function windowsFilesystem(archive) {
   // Execute the installed ASAR filesystem unchanged, using Windows path APIs.
   // The actual archive/header is produced by ASAR; no Electron or business Core runs.

@@ -1,9 +1,0 @@
-[Unit]
-Description=Crabot private Mac guest host connection
-DefaultDependencies=no
-Before=sockets.target
-
-[Socket]
-ListenStream=vsock::43871
-Accept=yes
-MaxConnections=1

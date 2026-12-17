@@ -16,8 +16,6 @@ import { isExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
 import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
-  'verify_user_sandbox_human',
-  'admin_user_sandbox_setting',
   'agent_builtin_shell',
   'agent_mcp',
   'get_mcp_call_admission_status',
@@ -147,13 +145,6 @@ test('ordinary call rejects a sensitive method before network I/O or trace creat
   )
 })
 
-test('personal setting login verification rejects ordinary transport before tracing or network I/O', async () => {
-  const trace = { startSpan: () => { throw new Error('trace must not start') }, endSpan: () => {} }
-  await assert.rejects(new RpcClient().call(1, 'verify_user_sandbox_human', {}, 'module-manager', {
-    traceStore: trace, traceId: 'fixture',
-  }), (error: unknown) => (error as { code?: string }).code === 'SENSITIVE_RPC_REQUIRES_NO_TRACE_TRANSPORT')
-})
-
 test('workspace relocation RPCs cannot use ordinary traced transport', async () => {
   const client = new RpcClient(), trace = { startSpan: () => { throw new Error('trace must not start') }, endSpan: () => {} }
   for (const method of ['resume_workspace_relocation_recovery_web', 'verify_workspace_relocation_recovery_release', 'verify_workspace_relocation_recovery_finalization', 'prepare_workspace_relocation_recovery_completion', 'verify_workspace_relocation_recovery_runtime', 'verify_workspace_relocation_recovery_root', 'verify_workspace_relocation_recovery_request', 'verify_workspace_relocation_recovery_admission', 'verify_workspace_relocation_finalization', 'prepare_workspace_relocation_completion', 'resume_workspace_relocation_web', 'verify_workspace_relocation_request', 'quiesce_workspace_relocation_web', 'verify_workspace_relocation_coordinator', 'capture_workspace_relocation_processes', 'capture_workspace_relocation_workers', 'stop_workspace_relocation_workers', 'prepare_workspace_relocation_worker_stops', 'complete_workspace_relocation_worker_stops']) await assert.rejects(client.call(1, method, { intent_id: 'fixed' }, 'forged-source', {
@@ -205,46 +196,6 @@ test('get_agent_config puts bearer only in Authorization on sensitive transport'
     assert.equal(capturedBody.includes('forged-audit-source'), true)
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()))
-  }
-})
-
-test('sensitive local controls never use HTTP or standalone control, and the HTTP listener has no corresponding methods', async () => {
-  const methods = ['admin_user_sandbox_setting', 'verify_user_sandbox_human'] as const
-  let server!: http.Server, requests = 0, calls = 0
-  class Probe extends ModuleBase {
-    protected async onStart() { for (const method of methods) this.registerMethod(method, () => { calls++; return {} }) }
-    protected async onStop() {}
-    protected get listenHost() { return '127.0.0.1' }
-    protected createServer(handler: http.RequestListener) {
-      server = http.createServer((req, res) => { requests++; handler(req, res) })
-      return server
-    }
-  }
-  const module = new Probe({ moduleId: 'probe', moduleType: 'probe', port: 0, version: '1', protocolVersion: '1' })
-  const transport = process.env.CRABOT_RPC_TRANSPORT
-  delete process.env.CRABOT_RPC_TRANSPORT
-  try {
-    await module.start()
-    const port = (server.address() as { port: number }).port
-    for (const mode of ['http', 'ipc']) {
-      process.env.CRABOT_RPC_TRANSPORT = mode
-      for (const method of methods) {
-        await assert.rejects(new RpcClient(port).callModuleManagerSensitive(method, {}, 'probe', { authorizationBearer: 'fixture-only' }),
-          (error: RpcError) => error.code === 'FORBIDDEN')
-      }
-    }
-    assert.equal(requests, 0)
-    for (const method of methods) {
-      const res = await fetch('http://127.0.0.1:' + port + '/' + method, { method: 'POST', body: '{}' })
-      assert.equal(res.status, 404)
-      await res.text()
-    }
-    assert.equal(calls, 0)
-  } finally {
-    if (transport === undefined) delete process.env.CRABOT_RPC_TRANSPORT
-    else process.env.CRABOT_RPC_TRANSPORT = transport
-    server?.closeAllConnections()
-    await module.stop()
   }
 })
 

@@ -683,20 +683,8 @@ static napi_value ReleaseLock(napi_env env, napi_callback_info info) {
 #include "process-tree-observation.h"
 #include "program-references.h"
 
-#ifdef __APPLE__
-#include "macos-user-vm-original.h"
-#endif
-
 static napi_value Initialize(napi_env env, napi_value exports) {
   napi_property_descriptor methods[] = {
-#ifdef __APPLE__
-    {"inspectMacOriginalFile", nullptr, InspectMacOriginalFile, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"lockMacOriginalWriter", nullptr, LockMacOriginalWriter, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"macOriginalMachineBinding", nullptr, MacOriginalMachineBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"inspectMacVmOriginal", nullptr, InspectMacOriginalFile, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"lockMacVmWriter", nullptr, LockMacOriginalWriter, nullptr, nullptr, nullptr, napi_default, nullptr},
-    {"macVmMachineBinding", nullptr, MacOriginalMachineBinding, nullptr, nullptr, nullptr, napi_default, nullptr},
-#endif
 #ifdef _WIN32
     {"readWindowsFixedProxy", nullptr, ReadWindowsFixedProxy, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"replaceDesktopUninstallEntry", nullptr, ReplaceDesktopUninstall, nullptr, nullptr, nullptr, napi_default, nullptr},

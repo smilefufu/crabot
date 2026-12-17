@@ -8,11 +8,10 @@ import { isQualifiedLinuxExecutionArchitecture, parseLinuxExecutionInstalledProf
 import { executionUnitNames, linuxExecutionControlArgument, renderLinuxExecutionUnits } from './execution-installed-units.js'
 import { recoverInstalledExecutionCatalog } from './execution-installed-catalog.js'
 import { LinuxExecutionServiceAuthority } from './execution-linux-service-authority.js'
-import type { LinuxUserBaseAnchorFacts } from './linux-user-execution-base-anchor.js'
 import { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 import { ExecutionPlatformState } from './execution-platform-state.js'
 import { PrivateExecutionJournal } from './private-execution-journal.js'
-import { createLinuxExecutionServices, createMacUserGuestExecutionServices } from './execution-linux-service.js'
+import { createLinuxExecutionServices } from './execution-linux-service.js'
 import { ExecutionOpenSandboxClient } from './execution-opensandbox-client.js'
 import { ExecutionControlError } from './execution-control-protocol.js'
 import { installedExecutionProvisioning } from './execution-installed-provisioning.js'
@@ -29,20 +28,15 @@ import { isDeepStrictEqual } from 'node:util'
 
 type Dependencies = Parameters<typeof createLinuxExecutionServices>[1]
 interface InstalledRuntime {
-  deployment_mode?: 'system' | 'user'
+  deployment_mode?: 'system'
   root: string
   core_id: string
   python: string
   programs: Parameters<typeof createLinuxExecutionServices>[0]['programs'] & { helper: string }
   native: Dependencies['native']
   registry: Dependencies['registry']
-  captureUserPolicy?: Dependencies['captureUserPolicy']
-  readUserSetting?: Dependencies['readUserSetting']
-  userOwnerAvailable?: Dependencies['userOwnerAvailable']
-  saveUserSetting?: Dependencies['saveUserSetting']
   uplink: { uid: number; gid: number }
   qualifyInstallation: Dependencies['qualifyInstallation']
-  personalBase?: { anchor: LinuxUserBaseAnchorFacts; qualify: Dependencies['qualifyInstallation']; backendQualified: boolean }
   assertAvailable: Dependencies['assertAvailable']
   boot?: ExecutionBootContext
 }
@@ -76,23 +70,12 @@ export function isInstalledDomainCreationProfile(id: string): boolean {
 }
 
 /** Actual installed Root composition, called only under the two-surface listener's original OS lock. */
-export function createInstalledLinuxExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
-  return assembleInstalledServices(input,generation,assertOwner,createLinuxExecutionServices)
-}
-
-/** The private guest uses the same original local Root writer and keeps its administrator recovery publication. */
-export function createInstalledMacGuestExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
-  if (input.deployment_mode !== 'user' || process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) return invalid()
-  return assembleInstalledServices(input,generation,assertOwner,(configuration,dependencies,id,current) =>
-    createMacUserGuestExecutionServices(configuration,dependencies,id,current,input.python,input.root),true)
-}
-
-async function assembleInstalledServices(input: InstalledRuntime, generation: string, assertOwner: () => void, createServices: typeof createLinuxExecutionServices, retainGuestUnknown = false) {
+export async function createInstalledLinuxExecutionServices(input: InstalledRuntime, generation: string, assertOwner: () => void) {
   assertOwner()
   let stage = 'verify_platform'
   try {
-    if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) return invalid()
-    if (input.personalBase && (input.deployment_mode !== 'user' || input.boot)) return invalid()
+    if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0
+      || (input.deployment_mode !== undefined && input.deployment_mode !== 'system')) return invalid()
     const { root, programs, native, registry } = input
     stage = 'verify_capacity_profile'
     const profileBytes = read(path.join(root, 'execution-profile.json'), 32768, false)
@@ -137,7 +120,6 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
       await authorities.get('engine')!.claim()
       assertOwner()
     }
-    if (input.personalBase && !isDeepStrictEqual(authorities.get('anchor')!.currentResourceFacts(), input.personalBase.anchor)) return invalid()
     stage = 'verify_object_capacity'
     const capacity = new LinuxExecutionObjectCapacity(state, assertOwner)
     await capacity.verifyProtection();assertOwner()
@@ -173,7 +155,6 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
     const peer = (name: LinuxExecutionPlatformServiceRole): WorkerProcessIdentity | null => authorities.get(name)!.current()
     const checkBackendProtection = async (): Promise<Omit<ExecutionControlStatus, 'owner'>> => {
       assertOwner()
-      if (input.personalBase?.backendQualified === false) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
       if (!isQualifiedLinuxExecutionArchitecture(process.arch)) return { state: 'not_ready', reason_codes: ['PROFILE_UNQUALIFIED'] }
       await Promise.all(['engine', 'server', 'uplink'].map(name => authorities.get(name as LinuxExecutionPlatformServiceRole)!.claim()));assertOwner()
       if (!peer('engine') || !peer('server') || !peer('uplink')) return { state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'] }
@@ -212,11 +193,8 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
         },
         assertAvailable: (plan: { account: ReturnType<Dependencies['registry']['read']>[number] }) => {
           assertOwner()
-          if (input.deployment_mode === 'user') registry.verifyAccount(plan.account)
-          else {
-            const { assertSystemControlAvailable } = require('../../scripts/lib/system-context.mjs')
-            assertSystemControlAvailable(plan.account)
-          }
+          const { assertSystemControlAvailable } = require('../../scripts/lib/system-context.mjs')
+          assertSystemControlAvailable(plan.account)
         },
       } : undefined
       const priorBootRecovery: Dependencies['priorBootRecovery'] = !pooled && recoveryMaterial ? {
@@ -224,7 +202,7 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
       } : undefined
       const poolPriorBootRecovery: Dependencies['poolPriorBootRecovery'] = pooled&&recoveryMaterial ? {...recoveryMaterial,
         historicalNode:source=>poolGeneration!.historicalNode(programs.node,source)} : undefined
-      const services = await createServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
+      const services = await createLinuxExecutionServices({ state, plans: state + '/plans', boot_id: objects.platform.identity.boot_id,
         deployment_mode: input.deployment_mode,
         programs, capacity: profile.capacity, instance_limits: catalog.instance_limits, baselines: catalog.baselines,
         work_slots: catalog.work_slots, controls: catalog.controls, slot_pool: catalog.slot_pool,work_slots_per_instance:profile.work_slots_per_instance,
@@ -235,21 +213,19 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
           inventory: { account: id => catalog.resources.get(id),
             profile: id => isInstalledDomainCreationProfile(id) ? profile.workload : undefined } },
         admission: profile.admission, wire: profile.wire, state_limits: profile.state_limits }, {
-        native, registry, captureUserPolicy: input.captureUserPolicy, readUserSetting: input.readUserSetting,
-        saveUserSetting: input.saveUserSetting, userOwnerAvailable: input.userOwnerAvailable, network: { anchor, engine: () => peer('engine'), backend: () => {
-          if (input.personalBase?.backendQualified === false) return null
+        native, registry, network: { anchor, engine: () => peer('engine'), backend: () => {
           const engine = peer('engine'), server = peer('server'), uplink = peer('uplink')
           return engine && server && uplink ? { engine, server, uplink, ...input.uplink } : null
         } },
         qualifyControl: async () => { assertOwner();return peer('control')?.pid === process.pid && !!peer('anchor') },
         qualifyInstallation: async () => {
           // This gate is used by the Core launcher and account provisioner. Work admission checks the backend separately.
-          const result = await (input.personalBase?.qualify ?? input.qualifyInstallation)();assertOwner()
+          const result = await input.qualifyInstallation();assertOwner()
           return result === true && read(path.join(root, 'execution-profile.json'), 32768, false).equals(profileBytes)
         },
         checkPolicy: checkBackendProtection,
         assertAvailable: input.assertAvailable,
-        coordinateBootAutostart: input.deployment_mode === 'user' ? undefined : (targets, current, run) => {
+        coordinateBootAutostart: (targets, current, run) => {
           const { coordinateSystemBootAutostart } = require('../../scripts/lib/system-boot-autostart.mjs')
           return coordinateSystemBootAutostart(objects.platform.identity.boot_id, targets, current, run)
         },
@@ -260,8 +236,7 @@ async function assembleInstalledServices(input: InstalledRuntime, generation: st
       }, generation, assertOwner)
       return { ...services, close: async () => { try { await services.close() } finally { inspection.close() } } }
     } catch (error) { inspection.close();throw error }
-  } catch (error) {
-    if (retainGuestUnknown && error instanceof ExecutionControlError && error.code === 'OUTCOME_UNKNOWN') throw error
+  } catch {
     throw Object.assign(new ExecutionControlError('NOT_READY'), { root_stage: stage })
   }
 }

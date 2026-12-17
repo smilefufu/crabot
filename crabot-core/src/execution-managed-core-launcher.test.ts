@@ -269,7 +269,7 @@ describe('Core owned by an original platform control lease', () => {
     expect(f.ledger.used()).toEqual({ memory_bytes: 134217728, pids: 32 })
   })
 
-  it.each(['reserved', 'missing', 'uid', 'gid', 'binding', 'boot', 'startup', 'pool', 'budget', 'blocked', 'missing-api', 'personal'] as const)(
+  it.each(['reserved', 'missing', 'uid', 'gid', 'binding', 'boot', 'startup', 'pool', 'budget', 'blocked', 'missing-api'] as const)(
     'rejects an unqualified %s binding before any startup intent', async problem => {
       const f = poolFixture(problem !== 'reserved')
       const ref = (f.configuration as typeof f.configuration & { pool_lease: ExecutionControlPoolLease }).pool_lease
@@ -283,95 +283,19 @@ describe('Core owned by an original platform control lease', () => {
       if (problem === 'budget') Object.assign(f.ledger, { getPoolBaseline: () => ({ ...f.baseline, commitment_resources: { ...f.baseline.commitment_resources, pids: 1 } }) })
       if (problem === 'blocked') Object.defineProperty(f.ledger, 'persistenceBlocked', { get: () => true })
       if (problem === 'missing-api') Object.assign(f.deps, { ledger: { getBaseline: () => null } })
-      if (problem === 'personal') { Object.assign(f.configuration, { deployment_mode: 'user' }); f.configuration.account.port_offset = 0; Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) }) }
       expect(() => f.make()).toThrow('NOT_READY')
       expect(f.calls).toEqual([]); expect(f.writes).toEqual([])
     })
 })
 
-function personalFixture() {
-  const f = fixture()
-  Object.assign(f.configuration, { deployment_mode: 'user' })
-  Object.assign(f.configuration.account, { port_offset: 0, registration_binding: 'a'.repeat(64) })
-  const policy = { registration_binding: 'a'.repeat(64), policy: 'disabled', settings_revision: 1 }
-  const captureUserPolicy = vi.fn(() => policy)
-  Object.assign(f.deps, { captureUserPolicy })
-  return { ...f, policy, captureUserPolicy }
-}
-
 describe('fixed root managed Core launch slot', () => {
-  it('records the original personal choice before dispatch and keeps it through recovery and stop', async () => {
-    const f = personalFixture(), original = { ...f.policy }
-    const launcher = f.make(), birth = await launcher.start()
-    expect(f.captureUserPolicy).toHaveBeenCalledWith(f.configuration.account.uid)
-    expect(f.writes[0]).toMatchObject({ phase: 'starting', launch: { user_sandbox: original } })
-    Object.assign(f.policy, { policy: 'enabled', settings_revision: 2 })
-    expect(launcher.snapshot().launch?.user_sandbox).toEqual(original)
-    const recovered = f.make()
-    expect(recovered.snapshot().launch?.user_sandbox).toEqual(original)
-    expect(f.captureUserPolicy).toHaveBeenCalledOnce()
-    const args = f.calls.find(call => call.args.includes('StartTransientUnit'))!.args
-    expect(args.join('|')).not.toContain(original.registration_binding)
-    expect(args).toContain('CRABOT_PORT_OFFSET=0')
-    expect(args.join('|')).toContain('MemorySwapMax|t|0')
-    expect(args.join('|')).toContain('NoNewPrivileges|b|true')
-    expect(launcher.lookup(birth.instance_id)).toEqual(birth)
-    await recovered.stop(birth.startup_id)
-    expect(f.writes.find(r => r.phase === 'stopping')?.launch?.user_sandbox).toEqual(original)
-    expect(recovered.snapshot()).toMatchObject({ phase: 'idle', launch: null })
-    const next = await recovered.start()
-    expect(next.startup_id).not.toBe(birth.startup_id)
-    expect(recovered.snapshot().launch?.user_sandbox).toEqual({ ...original, policy: 'enabled', settings_revision: 2 })
-    expect(f.captureUserPolicy).toHaveBeenCalledTimes(2)
-    await recovered.stop(next.startup_id)
-  })
-  it.each(['missing', 'failed', 'changed', 'uppercase', 'zero', 'unsafe', 'extra', 'policy'])(
-    'refuses a %s personal startup policy before writing or launching', async problem => {
-      const f = personalFixture()
-      if (problem === 'missing') Object.assign(f.deps, { captureUserPolicy: undefined })
-      if (problem === 'failed') f.captureUserPolicy.mockImplementation(() => { throw new Error('private path') })
-      if (problem === 'changed') f.policy.registration_binding = 'b'.repeat(64)
-      if (problem === 'uppercase') f.policy.registration_binding = 'A'.repeat(64)
-      if (problem === 'zero') f.policy.settings_revision = 0
-      if (problem === 'unsafe') f.policy.settings_revision = Number.MAX_SAFE_INTEGER + 1
-      if (problem === 'extra') Object.assign(f.policy, { bypass: true })
-      if (problem === 'policy') f.policy.policy = 'maybe'
-      await expect(f.make().start()).rejects.toThrow('NOT_READY')
-      expect(f.writes).toEqual([])
-      expect(f.calls.some(c => c.args.includes('StartTransientUnit'))).toBe(false)
-    })
-  it('does not reinterpret an old running personal Core using a newer preference', async () => {
-    const f = personalFixture()
-    const birth = await f.make().start()
-    delete f.saved().launch!.user_sandbox
-    const recovered = f.make()
-    expect(recovered.snapshot().launch).not.toHaveProperty('user_sandbox')
-    await recovered.stop(birth.startup_id)
-    expect(f.captureUserPolicy).toHaveBeenCalledOnce()
-  })
-  it('rejects personal settings in system storage and any launch configuration', async () => {
-    const f = fixture(), injected = { registration_binding: 'a'.repeat(64), policy: 'disabled', settings_revision: 1 }
-    await f.make().start()
-    Object.assign(f.saved().launch!, { user_sandbox: injected })
-    expect(() => f.make()).toThrow('NOT_READY')
-    delete f.saved().launch!.user_sandbox
-    Object.assign(f.configuration.launch, { user_sandbox: injected })
-    expect(() => f.make()).toThrow('NOT_READY')
-  })
   it.each([undefined, 'system'])('keeps offset zero invalid for the %s employee launcher', mode => {
     const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })
     f.configuration.account.port_offset = 0
     expect(() => f.make()).toThrow('NOT_READY')
     expect(f.calls).toHaveLength(0); expect(f.writes).toHaveLength(0)
   })
-  it.each([100, -100, 1, 9900, NaN])('refuses personal offset %s without creating a startup intent', offset => {
-    const f = fixture(); Object.assign(f.configuration, { deployment_mode: 'user' })
-    Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
-    f.configuration.account.port_offset = offset
-    expect(() => f.make()).toThrow('NOT_READY')
-    expect(f.calls).toHaveLength(0); expect(f.writes).toHaveLength(0)
-  })
-  it.each(['desktop', null, true, {}, ''])('does not infer a deployment mode from an unknown value %j', mode => {
+  it.each(['desktop', 'user', null, true, {}, ''])('does not infer a deployment mode from an unknown value %j', mode => {
     const f = fixture(); Object.assign(f.configuration, { deployment_mode: mode })
     expect(() => f.make()).toThrow('NOT_READY')
   })
@@ -382,15 +306,6 @@ describe('fixed root managed Core launch slot', () => {
     expect(launcher.lookup(birth.instance_id)).toBeUndefined()
     expect(launcher.snapshot().phase).toBe('running')
     expect(f.calls.filter(call => call.args[0] === 'stop')).toHaveLength(0)
-  })
-  it.each([undefined, '', 'a'.repeat(63), 'A'.repeat(64), null])('requires the personal original registration binding %j', binding => {
-    const f = fixture(); Object.assign(f.configuration, { deployment_mode: 'user' })
-    Object.assign(f.configuration.account, { port_offset: 0, registration_binding: binding })
-    expect(() => f.make()).toThrow('NOT_READY'); expect(f.writes).toHaveLength(0); expect(f.calls).toHaveLength(0)
-  })
-  it('does not allow a personal registration marker to change an employee launch binding', () => {
-    const f = fixture(); Object.assign(f.configuration.account, { registration_binding: 'a'.repeat(64) })
-    expect(() => f.make()).toThrow('NOT_READY')
   })
   it('diagnoses dispatch uncertainty without exposing raw errors or replaying start', async () => {
     const f = fixture();f.failCommand('StartTransientUnit')

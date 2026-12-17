@@ -243,8 +243,8 @@ export async function prepareConvertedSystemExecutionPlatform(root, assertConver
 async function prepareFixedExecutionPlatform(root, installed, recoverInstances, upgrade, assertConversion) {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0) fail()
   const deployment_mode = installed?.deployment_mode
-  if (!['system', 'user'].includes(deployment_mode) || deployment_mode === 'user' && (upgrade || assertConversion)) fail()
-  if (recoverInstances && (deployment_mode === 'system' ? recoverInstances.kind !== 'pool' : recoverInstances.kind === 'pool')) fail('boot_driver_unverified')
+  if (deployment_mode !== 'system') fail()
+  if (recoverInstances && recoverInstances.kind !== 'pool') fail('boot_driver_unverified')
   assertExecutionHostMountNamespace()
   const [{ default: native }, { acquireExecutionPlatformOwner }, { ExecutionPlatformInstallJournal, executionInstallFile, prepareExecutionPlatform },
     { parseLinuxExecutionInstalledProfile }, { renderLinuxExecutionUnits, executionUnitNames, renderLinuxExecutionBootUnit, executionBootUnitName },
@@ -262,9 +262,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   const imageSet = parseExecutionImages(JSON.parse(imageBytes.toString('utf8')), profile)
   const runtime = product.loadProductRuntime(root, { required: true })
   const python = fs.realpathSync(path.join(runtime.pythonHome, 'bin/python3.12'))
-  const units = renderLinuxExecutionUnits(root, profile, python, deployment_mode)
-  const registry = deployment_mode === 'system' ? new SystemRegistry()
-    : new (await import('../../crabot-core/dist/linux-user-installation-registry.js')).LinuxUserInstallationRegistry(installed.core_id)
+  const units = renderLinuxExecutionUnits(root, profile, python)
+  const registry = new SystemRegistry()
   const binding = { core_id: installed.core_id, profile_sha256: digest(profileBytes), boot_id: read('/proc/sys/kernel/random/boot_id', 64, false).toString().trim() }
   let owner, bootCoordinator, stage = 'preflight'
   const assert = () => {
@@ -302,11 +301,11 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
   const files = [...persistentConfig, 'host-netns.json']
   const diskFacts = list => fingerprint(list.map(name => ({ name, ...stat(state + '/' + name), sha256: digest(read(state + '/' + name, 32768, name !== 'uplink-etc/resolv.conf')) })))
   const budgets = { platform: profile.platform, infrastructure: profile.infrastructure, helpers: profile.helpers }
-  const sizing = deployment_mode === 'system' ? sizeLinuxExecutionSlotPools({ capacity: profile.capacity,
+  const sizing = sizeLinuxExecutionSlotPools({ capacity: profile.capacity,
     core_peak: { memory_bytes: profile.core_budget.memory_bytes, pids: profile.core_budget.pids }, work_baseline: profile.work_baseline,
     work_commitment: { memory_bytes: profile.workload.work.memory_bytes + profile.workload.auxiliary.memory_bytes,
-      pids: profile.workload.work.pids + profile.workload.auxiliary.pids } }) : null
-  const controls = sizing?.control_slots ?? 99, slots = sizing?.work_slots ?? controls * profile.work_slots_per_instance
+      pids: profile.workload.work.pids + profile.workload.auxiliary.pids } })
+  const controls = sizing.control_slots, slots = sizing.work_slots
   const counts = executionInstallObjectCounts(slots, controls, profile.helper_concurrency)
   const sliceText = budget => '# Managed by Crabot: fixed execution capacity.\n[Unit]\nDescription=Crabot execution capacity\nDefaultDependencies=no\n\n[Slice]\nMemoryAccounting=yes\nCPUAccounting=yes\nTasksAccounting=yes\nMemoryMax=' + budget.memory_bytes
     + '\nMemorySwapMax=0\nTasksMax=' + budget.pids + '\nCPUQuota=' + budget.nano_cpus / 10000000 + '%\nCPUQuotaPeriodSec=100ms\n';
@@ -406,7 +405,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       ...a, limits: profile.services[kind], parent: { ...role(parent), ...budgets[parent] }, parent_identity: objects()[parent].identity }, assert))
     const peer = await authorities.get(kind).claim();assert()
     if (!peer || peer.pid !== Number(f.MainPID) || !/^[a-f0-9]{32}$/.test(f.InvocationID)) fail('service_unverified')
-    if (kind === 'engine' && deployment_mode === 'system') {
+    if (kind === 'engine') {
       const { assertInstalledEngineMountView } = await import('../../crabot-core/dist/execution-linux-network.js')
       try {
         assertInstalledEngineMountView(peer.pid, true, () => {
@@ -477,7 +476,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     else if (step === 'credentials') { create(state + '/platform-key.json', { version: 1, api_key: randomBytes(32).toString('hex') });create(state + '/uplink-account.json', { version: 1, ...account() }) }
     else if (step === 'configuration') {
       for (const name of ['plans', 'provision-results', 'engine-data', 'uplink-etc', 'uplink-run']) directory(state + '/' + name, name === 'uplink-etc' ? 0o755 : name === 'uplink-run' ? 0o555 : 0o700)
-      if (deployment_mode === 'system') directory(state + '/pool-account-results', 0o700)
+      directory(state + '/pool-account-results', 0o700)
       for (const [target, mode] of runtimeDirectories) directory(target, mode)
       const key = JSON.parse(read(state + '/platform-key.json', 1024).toString()).api_key
       create(state + '/daemon.json', daemonConfig(root))
@@ -523,10 +522,9 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     assert()
     const current = await verifyExecutionInstallation(root)
     if (current.core_id !== installed.core_id || current.deployment_mode !== deployment_mode || profile.arch !== currentExecutionImageArch()) fail()
-    if (deployment_mode === 'system') registry.authority()
+    registry.authority()
     const entries = registry.read()
-    if (deployment_mode === 'user') for (const entry of entries) registry.verifyAccount(entry)
-    if (deployment_mode === 'system' && !recoverInstances && !upgrade) {
+    if (!recoverInstances && !upgrade) {
       const store = new SystemOperationStore(registry), m = store.maintenance()
       if (m?.operation === 'conversion') {
         if (!assertConversion) fail('maintenance_unverified')
@@ -540,7 +538,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       }
     }
     assertInitialExecutionHost(root, profile, imageSet)
-    if (deployment_mode === 'system') await assertSystemWorkspaceMountSupport(root)
+    await assertSystemWorkspaceMountSupport(root)
     assert();return binding
   }
   const restoreBoot = async first => {
@@ -564,7 +562,6 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const hostFile = state + '/host-netns.json', objectFile = state + '/object-capacity.json'
     let priorNetwork, priorCapacity, blockedUids = []
     const blockedAccounts = () => {
-      if (deployment_mode === 'user') return []
       const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
       if (!maintenance || maintenance.phase === 'completed' && maintenance.unsettled.length === 0) return []
       const job = operations.read(operations.file(maintenance.id), true)
@@ -589,7 +586,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }
     const bootPreflight = async context => {
       stage = 'boot_preflight';assert()
-      if (deployment_mode === 'system') {
+      {
         const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
         if (maintenance?.phase === 'running' && (maintenance.operation === 'upgrade' && maintenance.stage === 'platform_target_boot_recovery'
           || maintenance.operation === 'conversion' && maintenance.stage === 'target_platform_boot_recovery')) {
@@ -731,7 +728,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
       }} : {}),
       preflightInterrupted: async (context, source) => {
         assert()
-        if (deployment_mode === 'system') {
+        {
           const operations = new SystemOperationStore(registry), maintenance = operations.maintenance()
           operations.assertIdle()
           if (maintenance) {
@@ -768,7 +765,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
         return original === undefined && name !== 'instances' && name !== 'backend_images' ? null : bootFacts(name, context)
       },
     }, assert, sourceBootSha256)
-    if (deployment_mode === 'system' && !bootCoordinator && !current && initial.binding.boot_id !== binding.boot_id && await executionManagerState() === 'starting') {
+    if (!bootCoordinator && !current && initial.binding.boot_id !== binding.boot_id && await executionManagerState() === 'starting') {
       const bootUnit = await activeExecutionBootInvocation()
       assert()
       if (bootUnit?.pid === process.pid) {
@@ -800,7 +797,7 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     const sourceBinding = { boot_id: binding.boot_id, core_id: plan.source.id, profile_sha256: source.digest }
     if (original?.binding.core_id !== sourceBinding.core_id || original.binding.profile_sha256 !== sourceBinding.profile_sha256
       || continuing && previous.target.binding.boot_id !== binding.boot_id) fail('maintenance_unverified')
-    const poolGeneration=deployment_mode==='system'?executionPoolGeneration(first,{read:()=>original},sourceBinding,owned):null
+    const poolGeneration=executionPoolGeneration(first,{read:()=>original},sourceBinding,owned)
     const poolStock=poolGeneration?readExecutionPoolStock(state,source.profile,sourceBinding,poolGeneration,installed.programs.node,owned):null
     if(poolStock)readExecutionPoolStock(state,profile,sourceBinding,poolGeneration,installed.programs.node,owned)
     const poolFacts=poolStock?poolGeneration.facts(poolStock.first,poolStock.stock):null
@@ -956,31 +953,8 @@ async function prepareFixedExecutionPlatform(root, installed, recoverInstances, 
     }, apply, verify: async (step, original) => { stage = step;assert();if (!isDeepStrictEqual(await observe(step), original)) fail();assert() } }
     let result
     if (recoverInstances) result = await restoreBoot(journal)
-    else {
-      if (deployment_mode === 'user') {
-        const { prepareLinuxUserExecutionPlatformPrefix } = await import('../../crabot-core/dist/execution-platform-install.js')
-        const { linuxUserBaseFile, prepareLinuxUserBaseAnchor } = await import('../../crabot-core/dist/linux-user-execution-base-anchor.js')
-        // The full immutable selection was verified immediately before taking this writer.
-        await prepareLinuxUserExecutionPlatformPrefix(journal, { ...driver, preflight: async () => { assert();return binding } }, assert)
-        stage = 'user_base_anchor'
-        const original = await prepareLinuxUserBaseAnchor(linuxUserBaseFile, () => journal.read(), binding, {
-          assertIdle: async () => {
-            const facts = await show(executionUnitNames.anchor)
-            if (facts.MainPID !== '0' || facts.ControlGroup || facts.InvocationID && !/^0{32}$/.test(facts.InvocationID)) fail('user_base_anchor_unverified')
-          },
-          start: () => apply('anchor'), observe: () => serviceFacts('anchor'),
-        }, assert)
-        driver.apply = async step => {
-          if (step !== 'anchor') return apply(step)
-          stage = 'anchor'
-          const current = await serviceFacts('anchor')
-          if (!isDeepStrictEqual(current, original)) fail('user_base_anchor_unverified')
-          return current
-        }
-      }
-      result = await prepareExecutionPlatform(journal, driver, assert)
-    }
-    if (deployment_mode === 'system' && !recoverInstances) {
+    else result = await prepareExecutionPlatform(journal, driver, assert)
+    if (!recoverInstances) {
       stage = 'pool_preparation';assert()
       const [{ ExecutionSlotPoolPreparationJournal, prepareInstalledExecutionSlotPools }, { installedExecutionSlotPoolNative }] = await Promise.all([
         import('../../crabot-core/dist/execution-slot-pool-preparation.js'), import('../../crabot-core/dist/execution-installed-slot-pool-native.js'),

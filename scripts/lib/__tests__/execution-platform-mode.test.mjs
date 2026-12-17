@@ -62,15 +62,15 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('.execution-images/work.tar', 'x'); write('.execution-runtime/server/opensandbox_server/services/docker/security/apparmor.profile', 'fixture')
   write('python/bin/python3.12', 'fixture-not-executed')
   write('scripts/lib/product-runtime.cjs', 'module.exports={loadProductRuntime:()=>({pythonHome:process.env.FIXTURE_ROOT+"/python"})}')
-  write('scripts/lib/cli-location.cjs', `module.exports={assertSelectedCli:root=>({id:'a'.repeat(64),coreRoot:root,scope:process.env.SCENARIO==='selection-changed'?'system':process.env.MODE})}`)
-  write('scripts/lib/root-execution-installation.mjs', prefix + `export const verifyExecutionInstallation=async()=>({core_id:'a'.repeat(64),deployment_mode:scenario==='mode-changed'?'system':mode})`)
+  write('scripts/lib/cli-location.cjs', `module.exports={assertSelectedCli:root=>({id:'a'.repeat(64),coreRoot:root,scope:process.env.SCENARIO==='selection-changed'?'user':process.env.MODE})}`)
+  write('scripts/lib/root-execution-installation.mjs', prefix + `export const verifyExecutionInstallation=async()=>({core_id:'a'.repeat(64),deployment_mode:scenario==='mode-changed'?'user':mode})`)
   write('scripts/lib/system-execution-installation.mjs', 'export const verifySystemExecutionInstallation=()=>{throw Error("unexpected system verifier")}')
   write('scripts/lib/system-registry.mjs', prefix + `export class SystemRegistry{
     constructor(){mark('system-registry')}authority(){mark('system-authority')}read(){return scenario.includes('registered')?[{uid:1001}]:[]}
     verifyAccount(){mark('system-account')}
   };export const resolveLinuxAccount=()=>{throw Error('unexpected account scan')}`)
   write('scripts/lib/system-operation.mjs', prefix + `export class SystemOperationStore{
-    constructor(){mark('system-maintenance');if(mode==='user')throw Error('employee store used for personal installation')}
+    constructor(){mark('system-maintenance');if(mode!=='system')throw Error('non-system store rejected')}
     maintenance(){return scenario==='registered-valid'?{id:'fixed',operation:'upgrade'}:scenario==='boot-blocked'?{phase:'running',operation:'upgrade',stage:'platform_target_boot_recovery'}:null}
     file(){return 'fixed'}read(){return scenario==='registered-valid'?{plan:{kind:'upgrade',target:{id:'a'.repeat(64)}},boot_id:'b0000000-0000-4000-8000-000000000001',progress:{results:[{stopped:true,state:'stopped'}]}}:null}
     assertIdle(){mark('system-idle');if(scenario==='interrupted-blocked')throw Object.assign(Error('busy'),{code:'MAINTENANCE'})}
@@ -86,26 +86,16 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   write('crabot-core/dist/execution-platform-owner.js', prefix + `export const acquireExecutionPlatformOwner=()=>{mark('owner');if(scenario==='initial'||scenario.includes('registered'))stop();return {assertOwner(){},release(){mark('released')}}}`)
   write('crabot-core/dist/execution-platform-install.js', prefix + `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
     read(){return {binding:{boot_id:'b0000000-0000-4000-8000-000000000002'},steps:[]}}
-  };export const prepareExecutionPlatform=()=>{if(scenario.startsWith('pool-')){mark('full-platform');return {}};stop()};
-    export const prepareLinuxUserExecutionPlatformPrefix=(_journal,_driver,owner)=>{owner();mark('user-base-prefix')}`)
-  write('crabot-core/dist/linux-user-execution-base-anchor.js', prefix + `export const linuxUserBaseFile='/var/lib/crabot-execution/user-base.json';
-    export const prepareLinuxUserBaseAnchor=(file,_read,_binding,_driver,owner)=>{
-      owner();if(file!==linuxUserBaseFile)throw Error('unexpected personal anchor record');mark('user-base-anchor');
-      if(scenario==='pool-anchor-unknown')throw Object.assign(Error('unknown original anchor'),{install_reason:'user_base_anchor_unknown'});
-      return {pid:42}
-    }`)
+  };export const prepareExecutionPlatform=()=>{if(scenario.startsWith('pool-')){mark('full-platform');return {}};stop()};`)
   write('crabot-core/dist/execution-installed-profile.js', 'export const parseLinuxExecutionInstalledProfile=x=>x')
   write('crabot-core/dist/execution-slot-pool-plan.js', 'export const sizeLinuxExecutionSlotPools=()=>({control_slots:3,work_slots:4})')
   write('crabot-core/dist/execution-slot-pool-preparation.js', prefix + `export class ExecutionSlotPoolPreparationJournal{
     constructor(file,profile,binding,owner){owner();if(file!=='/var/lib/crabot-execution/pool-preparation.json')throw Error('wrong pool record');mark('pool-journal')}
   };export const prepareInstalledExecutionSlotPools=async(j,p,b,store,driver,owner)=>{owner();mark('pool-barrier');if(scenario==='pool-failed')throw Object.assign(Error('unknown pool'),{code:'OUTCOME_UNKNOWN'})}`)
   write('crabot-core/dist/execution-installed-slot-pool-native.js', prefix + 'export const installedExecutionSlotPoolNative=()=>{mark("pool-native");return {}}')
-  write('crabot-core/dist/execution-installed-units.js', prefix + 'export const renderLinuxExecutionUnits=(_root,_profile,_python,selected)=>{if(selected!==mode)throw Error("incorrect installed unit mode");return {}};export const executionUnitNames={};export const renderLinuxExecutionBootUnit=()=>"fixed";export const executionBootUnitName="fixed.service"')
+  write('crabot-core/dist/execution-installed-units.js', prefix + 'export const renderLinuxExecutionUnits=(_root,_profile,_python,selected)=>{if(selected!==undefined&&selected!=="system")throw Error("incorrect installed unit mode");return {}};export const executionUnitNames={};export const renderLinuxExecutionBootUnit=()=>"fixed";export const executionBootUnitName="fixed.service"')
   write('crabot-core/dist/execution-platform-state.js', prefix + 'export class ExecutionPlatformState{assertAvailable(){mark("persistent-state-proof");stop()}close(){}}')
   write('crabot-core/dist/execution-linux-service-authority.js', 'export class LinuxExecutionServiceAuthority{}')
-  write('crabot-core/dist/linux-user-installation-registry.js', prefix + `export class LinuxUserInstallationRegistry{
-    constructor(id){mark('personal-registry:'+id)}read(){return [{uid:1001,autostart:false}]}verifyAccount(){mark('personal-account');if(scenario==='account-changed')throw Object.assign(Error('account'),{code:'ACCOUNT_UNVERIFIED'})}
-  }`)
   write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>first')
   write('crabot-core/dist/execution-opensandbox-creation.js', 'export class OpenSandboxCreationJournal{}')
   write('crabot-core/dist/execution-domain-deletion-source.js', 'export class ExecutionDomainDeletionSource{constructor(){throw Error("unexpected deletion operation")}}')
@@ -132,25 +122,18 @@ function run(t, mode, scenario = 'initial', entry = 'prepare') {
   return observed
 }
 
-test('personal preparation verifies its registered accounts before taking the platform writer, without employee maintenance', t => {
-  const r = run(t, 'user'); assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r))
-  assert.deepEqual(r.events, ['personal-registry:' + 'a'.repeat(64), 'personal-account', 'owner'])
-})
 test('system preparation preserves the authority and maintenance checks for an empty registry', t => {
   const r = run(t, 'system'); assert.equal(r.code, 'FIXTURE_STOP')
   assert.deepEqual(r.events, ['system-registry', 'system-authority', 'system-maintenance', 'mount-probe', 'owner'])
 })
-test('system refuses unavailable constrained binds before taking ownership, personal installation stays independent', t => {
+test('system refuses unavailable constrained binds before taking ownership', t => {
   const blocked = run(t, 'system', 'mount-unsupported')
   assert.equal(blocked.reason, 'workspace_mount_unavailable')
   assert.equal(blocked.events.at(-1), 'mount-probe')
   assert.ok(!blocked.events.includes('owner'))
-  const personal = run(t, 'user', 'mount-unsupported')
-  assert.ok(personal.events.includes('owner'))
-  assert.ok(!personal.events.includes('mount-probe'))
 })
 test('host capacity identifies each measured shortfall before the writer, preserving the original refusal', t => {
-  const r = run(t, 'user', 'host-capacity-short')
+  const r = run(t, 'system', 'host-capacity-short')
   assert.equal(r.code, 'CRABOT_EXECUTION_INSTALL_UNVERIFIED'); assert.equal(r.reason, 'host_reserve_insufficient')
   assert.ok(!r.events.includes('owner'))
   assert.deepEqual(r.shortfalls, {
@@ -161,46 +144,37 @@ test('host capacity identifies each measured shortfall before the writer, preser
 })
 test('host capacity distinguishes missing, zero and sufficient measurements without changing admission', t => {
   for (const scenario of ['host-capacity-unknown', 'host-capacity-empty']) {
-    const r = run(t, 'user', scenario)
+    const r = run(t, 'system', scenario)
     assert.equal(r.reason, 'host_reserve_insufficient'); assert.deepEqual(r.shortfalls ?? {}, {})
     assert.ok(!r.events.includes('owner'))
   }
-  const zero = run(t, 'user', 'host-capacity-zero')
+  const zero = run(t, 'system', 'host-capacity-zero')
   assert.deepEqual(zero.shortfalls, { memory_bytes: { actual: 0, required: 12 * 2 ** 30 } })
-  const enough = run(t, 'user', 'host-capacity-enough')
+  const enough = run(t, 'system', 'host-capacity-enough')
   assert.equal(enough.code, 'FIXTURE_STOP'); assert.ok(enough.events.includes('owner')); assert.equal(enough.shortfalls, undefined)
 })
 test('registered system accounts still require the original stopped upgrade results', t => {
   const r = run(t, 'system', 'registered-unverified'); assert.equal(r.reason, 'maintenance_unverified'); assert.ok(!r.events.includes('owner'))
   const valid = run(t, 'system', 'registered-valid'); assert.equal(valid.code, 'FIXTURE_STOP'); assert.ok(valid.events.includes('system-account')); assert.ok(valid.events.includes('owner'))
 })
-for (const scenario of ['mode-changed', 'selection-changed', 'account-changed']) test('personal preparation refuses ' + scenario + ' before taking a writer or creating host effects', t => {
-  const r = run(t, 'user', scenario); assert.notEqual(r.code, 'FIXTURE_STOP'); assert.ok(!r.events.includes('owner')); assert.ok(!r.events.includes('system-maintenance'))
+for (const scenario of ['mode-changed', 'selection-changed']) test('system preparation refuses ' + scenario + ' before taking a writer or creating host effects', t => {
+  const r = run(t, 'system', scenario); assert.notEqual(r.code, 'FIXTURE_STOP'); assert.ok(!r.events.includes('owner'))
 })
-test('the employee adapter refuses an explicitly personal installation before platform inspection', t => {
+test('the system adapter accepts system and refuses non-system installations before platform inspection', t => {
   const r = run(t, 'user', 'initial', 'system-adapter'); assert.equal(r.code, 'CRABOT_EXECUTION_INSTALL_UNVERIFIED'); assert.deepEqual(r.events, [])
 })
-for (const mode of ['', 'desktop', 'unknown']) test('the shared driver refuses an unverified deployment mode ' + JSON.stringify(mode), t => {
+for (const mode of ['', 'user', 'desktop', 'unknown']) test('the shared driver refuses an unverified deployment mode ' + JSON.stringify(mode), t => {
   const r = run(t, mode); assert.equal(r.code, 'CRABOT_EXECUTION_INSTALL_UNVERIFIED'); assert.deepEqual(r.events, [])
 })
-test('personal boot recovery retains the persistent-state proof without constructing employee maintenance', t => {
-  const r = run(t, 'user', 'boot', 'recover'); assert.equal(r.code, 'FIXTURE_STOP'); assert.ok(r.events.includes('persistent-state-proof')); assert.ok(r.events.includes('released')); assert.ok(!r.events.includes('system-maintenance'))
-})
-for(const mode of ['system','user'])test(mode+' refuses a mismatched boot driver before loading private state or taking the writer',t=>{
-  const r=run(t,mode,'wrong-boot-driver','recover')
-  assert.equal(r.reason,'boot_driver_unverified');assert.deepEqual(r.events,[])
+test('system refuses a mismatched boot driver before loading private state or taking the writer', t => {
+  const r = run(t, 'system', 'wrong-boot-driver', 'recover')
+  assert.equal(r.reason, 'boot_driver_unverified'); assert.deepEqual(r.events, [])
 })
 test('system boot recovery still rejects an unverified maintenance coordinator before persistent effects', t => {
   const r = run(t, 'system', 'boot-blocked', 'recover'); assert.equal(r.reason, 'maintenance_unverified'); assert.ok(r.events.includes('system-maintenance')); assert.ok(!r.events.includes('persistent-state-proof'))
 })
-test('personal interrupted recovery still verifies the original source, without employee idle checks', t => {
-  const r = run(t, 'user', 'interrupted', 'recover'); assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r)); assert.ok(r.events.includes('original-interrupted-proof')); assert.ok(!r.events.includes('system-idle')); assert.ok(!r.events.includes('system-maintenance'))
-})
 test('system interrupted recovery still requires idle maintenance before checking the original source', t => {
   const r = run(t, 'system', 'interrupted-blocked', 'recover'); assert.equal(r.code, 'MAINTENANCE'); assert.ok(r.events.includes('system-idle')); assert.ok(!r.events.includes('original-interrupted-proof'))
-})
-test('personal boot completion does not arm employee autostart or inspect its manager state', t => {
-  const r = run(t, 'user', 'autostart', 'recover'); assert.equal(r.code, 'FIXTURE_STOP'); assert.ok(r.events.includes('released')); assert.ok(!r.events.includes('employee-autostart')); assert.ok(!r.events.includes('armed'))
 })
 test('system initial pool barrier runs under the original writer before control start', t => {
   const r = run(t, 'system', 'pool-ready')
@@ -211,15 +185,4 @@ test('unknown initial pool preparation retains its stage and releases the writer
   const r = run(t, 'system', 'pool-failed')
   assert.equal(r.code, 'OUTCOME_UNKNOWN', JSON.stringify(r));assert.equal(r.stage, 'pool_preparation')
   assert.deepEqual(r.events.slice(-6), ['owner', 'full-platform', 'pool-journal', 'pool-native', 'pool-barrier', 'released'])
-})
-test('personal preparation never switches to the system resource-pool initializer', t => {
-  const r = run(t, 'user', 'pool-ready')
-  assert.equal(r.code, 'FIXTURE_STOP', JSON.stringify(r));assert.equal(r.stage, 'control_start')
-  assert.ok(!r.events.some(value => value.startsWith('pool-')))
-  assert.deepEqual(r.events.slice(-5), ['owner', 'user-base-prefix', 'user-base-anchor', 'full-platform', 'released'])
-})
-test('personal preparation retains an unknown base anchor before any full backend effects', t => {
-  const r = run(t, 'user', 'pool-anchor-unknown')
-  assert.equal(r.reason, 'user_base_anchor_unknown', JSON.stringify(r))
-  assert.ok(!r.events.includes('full-platform')); assert.ok(r.events.includes('released'))
 })

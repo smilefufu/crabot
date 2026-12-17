@@ -6,11 +6,11 @@ import { isDeepStrictEqual } from 'node:util'
 import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ExecutionResourceLedger } from './execution-resource-ledger.js'
 import type { ExecutionControlPoolLease } from './execution-resource-types.js'
-import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord, LinuxUserCorePolicy } from './execution-managed-core-types.js'
+import type { LinuxExecutionManagedCoreBirth, LinuxExecutionManagedCoreDiagnostic, LinuxExecutionManagedCoreLaunch, LinuxExecutionManagedCoreRecord } from './execution-managed-core-types.js'
 import type { ExecutionControllerProof } from './execution-startup-types.js'
 import { LinuxExecutionManagedCoreAuthority } from './execution-managed-core-authority.js'
 import type { PrivateExecutionJournal } from './private-execution-journal.js'
-import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord, copyLinuxUserCorePolicy } from './execution-managed-core-record.js'
+import { assertExecutionManagedCoreLaunch, copyExecutionManagedCoreRecord } from './execution-managed-core-record.js'
 import { controlUuid, ExecutionControlError } from './execution-control-protocol.js'
 import type { LinuxExecutionObjectCapacity } from './execution-linux-object-capacity.js'
 
@@ -20,7 +20,7 @@ interface Native {
   inspectProcessArguments(pid: number): string[]
 }
 interface Configuration {
-  deployment_mode?: 'system' | 'user'
+  deployment_mode?: 'system'
   pool_lease?: ExecutionControlPoolLease
   baseline_id: string
   instance_id: string
@@ -28,17 +28,16 @@ interface Configuration {
   node: string
   controller_entry: string
   core_entry: string
-  launch: Omit<LinuxExecutionManagedCoreLaunch, 'startup_id' | 'unit' | 'user_sandbox'>
+  launch: Omit<LinuxExecutionManagedCoreLaunch, 'startup_id' | 'unit'>
   wait_ms: number
 }
 interface Dependencies {
   native: Native
   ledger: Pick<ExecutionResourceLedger, 'getBaseline'>
-    & Partial<Pick<ExecutionResourceLedger, 'getPoolBaseline' | 'snapshot' | 'persistenceBlocked' | 'markControlSlotUnknown'>>
+    & Partial<Pick<ExecutionResourceLedger, 'getPoolBaseline' | 'persistenceBlocked' | 'snapshot' | 'markControlSlotUnknown'>>
   assertOwner(): void
   qualifyInstallation(): Promise<boolean>
   verifyAccount(account: Account): boolean
-  captureUserPolicy?(uid: number): LinuxUserCorePolicy
   prepareParent(record: LinuxExecutionManagedCoreRecord, launch: Configuration['launch'], assertCurrent: () => void): Promise<boolean>
   objects?: LinuxExecutionObjectCapacity
   diagnose?(value: LinuxExecutionManagedCoreDiagnostic): void
@@ -108,9 +107,9 @@ export class LinuxExecutionManagedCoreLauncher {
     const mode = c.deployment_mode === undefined ? 'system' : c.deployment_mode
     if (!controlUuid(c.baseline_id) || !/^[a-f0-9]{64}$/.test(c.instance_id) || !a || !positive(a.uid) || a.uid > 0xfffffffe
       || !Number.isSafeInteger(a.gid) || a.gid < 0 || a.gid > 0xfffffffe || typeof a.user !== 'string' || !/^[^\s\x00-\x1f\x7f/:.-][^\s\x00-\x1f\x7f/:]{0,255}$/.test(a.user)
-      || !['system', 'user'].includes(mode) || !canonical(a.home) || !canonical(a.data_dir) || !Number.isSafeInteger(a.port_offset)
-      || (mode === 'user' ? a.port_offset !== 0 : a.port_offset < 100 || a.port_offset > 20000 || a.port_offset % 100 !== 0)
-      || (mode === 'user' ? typeof a.registration_binding !== 'string' || !/^[a-f0-9]{64}$/.test(a.registration_binding) : a.registration_binding !== undefined)
+      || mode !== 'system' || !canonical(a.home) || !canonical(a.data_dir) || !Number.isSafeInteger(a.port_offset)
+      || a.port_offset < 100 || a.port_offset > 20000 || a.port_offset % 100 !== 0
+      || a.registration_binding !== undefined
       || typeof a.enabled !== 'boolean' || typeof a.autostart !== 'boolean'
       || c.instance_id !== createHash('sha256').update(String(a.uid) + '\0' + a.data_dir).digest('hex')
       || ![c.node, c.controller_entry, c.core_entry].every(canonical) || !positive(c.wait_ms) || c.wait_ms > 90000) unavailable()
@@ -118,8 +117,8 @@ export class LinuxExecutionManagedCoreLauncher {
     this.record = copyExecutionManagedCoreRecord(journal.initial, {
       baseline_id: c.baseline_id, instance_id: c.instance_id, uid: a.uid,
       parent: c.launch.parent, identity: c.launch.parent_identity,
-    }, c.node, a.registration_binding)
-    if (c.pool_lease !== undefined && (mode !== 'system' || !this.hasBudget())) unavailable()
+    }, c.node)
+    if (c.pool_lease !== undefined && !this.hasBudget()) unavailable()
     dependencies.assertOwner()
   }
 
@@ -189,12 +188,6 @@ export class LinuxExecutionManagedCoreLauncher {
       stage = 'verify_capacity';await this.checkCapacity();this.dependencies.assertOwner()
       assertCurrent()
       stage = 'persist_starting'
-      if (c.deployment_mode === 'user') {
-        try { launch.user_sandbox = copyLinuxUserCorePolicy(this.dependencies.captureUserPolicy?.(a.uid), a.registration_binding) }
-        catch { return unavailable() }
-        this.dependencies.assertOwner()
-        assertCurrent()
-      }
       this.save({ ...this.record, phase: 'starting', launch })
       stage = 'dispatch_start'
       await command('/usr/bin/busctl', ['--system', '--', 'call', 'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager',

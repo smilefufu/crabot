@@ -136,7 +136,7 @@ jobs:
           node --test scripts/lib/__tests__/system-*.test.mjs
           node --test scripts/lib/__tests__/desktop-session.test.mjs
           node --test scripts/desktop/__tests__/windows-payload.test.mjs
-          node --test --test-name-pattern "Windows desktop|Windows native receipts" scripts/lib/__tests__/windows-execution-material.test.mjs scripts/lib/__tests__/source-native.test.mjs
+          node --test scripts/lib/__tests__/source-native.test.mjs
           (cd scripts/lib && node node_modules/vitest/vitest.mjs run __tests__/check.test.mjs __tests__/mm-probe.test.mjs --maxWorkers=1 --minWorkers=1)
       - name: Workspace files and interrupted recovery regressions
         if: matrix.suite == 'regression'

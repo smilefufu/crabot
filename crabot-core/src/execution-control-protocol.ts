@@ -1,6 +1,4 @@
 import { isExecutionTaskWorkspaceBinding } from 'crabot-shared/dist/agent-builtin-shell.js'
-import { isAdminUserSandboxSettingParams, isVerifiedUserSandboxSetting,
-  type UserSandboxChange, type VerifiedUserSandboxSetting } from 'crabot-shared/dist/user-sandbox-setting.js'
 import type { ExecutionControlCreateRequest, ExecutionControlRequest, ExecutionControlOutput } from './execution-control-types.js'
 
 import { ExecutionControlError } from './execution-control-error.js'
@@ -10,13 +8,6 @@ export const controlUuid = (value: unknown): value is string => typeof value ===
 export const controlId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(value)
 export const controlInteger = (value: unknown, minimum = 0): value is number => Number.isSafeInteger(value) && (value as number) >= minimum
 const invalid = (): never => { throw new ExecutionControlError('INVALID_REQUEST') }
-
-export function matchesSavedSetting(value: unknown, change: Readonly<UserSandboxChange>): value is VerifiedUserSandboxSetting {
-  return isVerifiedUserSandboxSetting(value) && value.owner === change.owner && value.installation_id === change.installation_id
-    && value.desired_policy === change.desired_policy
-    && (value.settings_revision === change.expected_revision + 1
-      || change.desired_policy === 'enabled' && value.settings_revision === change.expected_revision)
-}
 
 type DomainCreation = Omit<ExecutionControlCreateRequest, 'version' | 'id' | 'generation' | 'method'>
 
@@ -57,15 +48,6 @@ export function parseExecutionControlRequest(value: unknown): ExecutionControlRe
   const base = ['version','id','generation','method']
   let fields: string[]
   switch (input.method) {
-    case 'confirm_disable_user_sandbox':
-      if (input.id !== 1 || !isAdminUserSandboxSettingParams({ action: 'confirm_disable', change: input.change })) return invalid()
-      fields = ['change']
-      break
-    case 'save_user_sandbox_setting':
-      if (input.id !== 1 || !isAdminUserSandboxSettingParams({ action: 'save', change: input.change })) return invalid()
-      fields = ['change']
-      break
-    case 'read_user_sandbox_setting':
     case 'get_status': fields = []; break
     case 'create_domain': {
       const { version, id, generation, method, ...creation } = input

@@ -103,7 +103,7 @@ test('Linux personal selection cannot override the server registry or a lost ins
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { ...originalPlatform, value: 'linux' })
   t.after(() => Object.defineProperty(process, 'platform', originalPlatform))
-  const root = '/opt/crabot-user-sandbox', coreRoot = path.join(root, 'releases', coreId)
+  const root = '/home/person/.crabot', coreRoot = path.join(root, 'releases', coreId)
   const selected = { root, coreRoot, id: coreId, scope: 'user', selected: true }
   const exists = fs.existsSync
   let server = false

@@ -326,70 +326,6 @@ describe('restricted root-owned startup surface',()=>{
     const actor=f.control.authorize(f.peer);f.peer.started='replacement'
     expect(()=>f.control.revalidate(actor)).toThrow('UNAUTHORIZED')
   })
-  it.each(['held','leased'] as const)('starts only personal management over %s work without returning any resources', async kind => {
-    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
-    f[kind]()
-    const retireMetadata = vi.fn(async () => {})
-    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard, retireMetadata })
-    const call = (method: string) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
-      parseExecutionStartupRequest({ ...base, method }))
-    await expect(call('get_core')).resolves.toMatchObject({ phase: 'idle', work_settled: false })
-    await expect(call('start_core')).resolves.toMatchObject({ phase: 'running', startup_id: startup, work_settled: false })
-    await expect(call('get_core')).resolves.toMatchObject({ phase: 'running', work_settled: false })
-    expect(f.calls).toEqual(['start62001'])
-    expect(guard.assertOwner).toHaveBeenCalled()
-    expect(guard.release).toHaveBeenCalledOnce()
-    expect(f.coordinator.stopInstance).not.toHaveBeenCalled()
-    expect(retireMetadata).not.toHaveBeenCalled()
-  })
-  it('keeps personal management available during a local retirement failure and preserves the verified stop', async () => {
-    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
-    const retireMetadata = vi.fn(async () => { throw new Error('original domain plan unavailable') })
-    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user', acquireStartGuard: () => guard, retireMetadata })
-    const call = (request: object) => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
-      parseExecutionStartupRequest({ ...base, ...request }))
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    await expect(call({ method: 'start_core' })).resolves.toMatchObject({ phase: 'running', work_settled: true })
-    expect(f.dependencies.assertAvailable).toHaveBeenCalledTimes(2)
-    await expect(call({ method: 'stop_core', startup_id: startup })).resolves.toMatchObject({ phase: 'idle', work_settled: true })
-    expect(f.calls).toEqual(['start62001', 'stop62001', 'work' + f.instance(62001)])
-    expect(retireMetadata).toHaveBeenCalledTimes(2)
-    expect(warning).toHaveBeenCalledTimes(2)
-    expect(guard.release).toHaveBeenCalledOnce()
-  })
-  it.each(['installation', 'storage', 'network', 'peer', 'work', 'no-guard'] as const)(
-    'refuses personal management when %s is unverified after retirement fails', async fault => {
-      const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
-      const unavailable = () => { throw new Error('original start authority unavailable') }
-      const retireMetadata = vi.fn(async () => {
-        if (fault === 'installation') f.dependencies.assertAvailable.mockImplementation(unavailable)
-        if (fault === 'storage') f.dependencies.ledger.persistenceBlocked = true
-        if (fault === 'network') f.dependencies.assertControlProtection.mockImplementation(unavailable)
-        if (fault === 'peer') f.expire()
-        if (fault === 'work') f.pending()
-        throw new Error('original domain plan unavailable')
-      })
-      vi.spyOn(console, 'warn').mockImplementation(() => {})
-      const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: 'user',
-        acquireStartGuard: fault === 'no-guard' ? undefined : () => guard, retireMetadata })
-      const result = control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
-        parseExecutionStartupRequest({ ...base, method: 'start_core' }))
-      await expect(result).rejects.toThrow(fault === 'peer' ? 'STALE_INSTANCE' : 'NOT_READY')
-      expect(retireMetadata).toHaveBeenCalledOnce()
-      expect(f.calls).toEqual([])
-    })
-  it.each(['no-guard','pending','occupied','blocked','system'])('does not start management with %s', async problem => {
-    const f = fixture(), guard = { assertOwner: vi.fn(), release: vi.fn() }
-    f.held()
-    if (problem === 'pending') f.pending()
-    if (problem === 'occupied') f.records[0].phase = 'stopping'
-    if (problem === 'blocked') f.dependencies.ledger.persistenceBlocked = true
-    const control = new ExecutionStartupControl({ ...f.dependencies, deployment_mode: problem === 'system' ? 'system' : 'user',
-      acquireStartGuard: problem === 'no-guard' ? undefined : () => guard })
-    await expect(control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
-      parseExecutionStartupRequest({ ...base, method: 'start_core' }))).rejects.toThrow('NOT_READY')
-    expect(f.calls).toEqual([])
-  })
   it.each(['domain','commitment','lease'] as const)('keeps old %s ownership separate from live work and siblings', kind => {
     const f = fixture(), owner = { instance_id: f.instance(62001), runtime_id: 'old' }
     const record = { owner, state: 'unknown' }
@@ -498,38 +434,4 @@ describe('restricted root-owned startup surface',()=>{
     {method:'start_core',command:'id'},{method:'stop_core'},{method:'stop_core',startup_id:'old'},{path:'/tmp'}])('rejects malformed or expanded startup frames %j',change=>{
     expect(()=>parseExecutionStartupRequest({...base,...change})).toThrow('INVALID_REQUEST')
   })
-})
-it('holds the personal preparation writer from before startup checks through verified birth, including failures', async () => {
-  const f = fixture()
-  let held = false
-  const guard = {
-    assertOwner: vi.fn(() => { if (!held) throw new Error('preparation writer lost') }),
-    release: vi.fn(() => { held = false }),
-  }
-  const acquireStartGuard = vi.fn(() => {
-    if (held) throw new Error('administrator is preparing')
-    held = true
-    return guard
-  })
-  const control = new ExecutionStartupControl({ ...f.dependencies, acquireStartGuard })
-  const call = (method: 'get_core' | 'start_core') => control.call({ ...control.authorize(f.peer), isCurrent: f.isCurrent },
-    parseExecutionStartupRequest({ ...base, method }))
-  held = true
-  await expect(call('get_core')).resolves.toMatchObject({ phase: 'idle' })
-  await expect(call('start_core')).rejects.toThrow('NOT_READY')
-  expect(f.launchers.get(62001)!.start).not.toHaveBeenCalled()
-  expect(guard.release).not.toHaveBeenCalled()
-  held = false
-  f.dependencies.assertAvailable.mockImplementation(() => { expect(held).toBe(true) })
-  vi.mocked(f.launchers.get(62001)!.start).mockImplementationOnce(async current => {
-    expect(held).toBe(true)
-    held = false
-    current!()
-    throw new Error('continued after failed writer verification')
-  })
-  await expect(call('start_core')).rejects.toThrow('OUTCOME_UNKNOWN')
-  expect(guard.release).toHaveBeenCalledTimes(1)
-  await expect(call('start_core')).resolves.toMatchObject({ phase: 'running' })
-  expect(held).toBe(false)
-  expect(guard.release).toHaveBeenCalledTimes(2)
 })

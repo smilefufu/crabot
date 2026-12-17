@@ -4,7 +4,6 @@ import { createExecutionRpcSession } from './execution-rpc-session.js'
 import { ExecutionControlError, parseExecutionControlRequest } from './execution-control-protocol.js'
 import type { ExecutionControlRequest, ExecutionControlResult } from './execution-control-types.js'
 import { ExecutionControlWire } from './execution-control-wire.js'
-import { MacUserGuestChannels } from './macos-user-guest-channels.js'
 
 const generation = 'aeeb87be-cab1-45c1-a0d0-55da19ba751e'
 const limits = { inFlight: 2, frameBytes: 65536, pendingBytes: 131080, requestMs: 50 }
@@ -109,27 +108,4 @@ it('requires a current authenticated binding before installing a session', async
   const { left, right } = pair(); let received = 0; right.on('data', bytes => { received += bytes.length })
   expect(() => createExecutionRpcSession(left, generation, () => false, limits, parseExecutionControlRequest, mutation)).toThrow('SERVICE_UNAVAILABLE')
   await tick(); expect(received).toBe(0); expect(left.destroyed).toBe(true)
-})
-it('times out only the original logical connection, keeping its sibling usable with no replay', async () => {
-  const { left, right } = pair(), accepted: Duplex[] = [], requests: ExecutionControlRequest[] = []
-  const host = MacUserGuestChannels.host(left, () => true)
-  const guest = MacUserGuestChannels.guest(right, () => true, async stream => {
-    accepted.push(stream)
-    const wire = new ExecutionControlWire(stream, limits.frameBytes, limits.pendingBytes, value => {
-      const request = parseExecutionControlRequest(value); requests.push(request)
-      if (request.method === 'get_status') void wire.send({ version: 1, id: request.id, ok: true, result: status })
-    }, () => {})
-    cleanup.push(wire.close)
-  })
-  cleanup.push(() => host.close(), () => guest.close())
-  const a = createExecutionRpcSession(await host.open(), generation, () => true, limits, parseExecutionControlRequest, mutation)
-  const b = createExecutionRpcSession(await host.open(), generation, () => true, limits, parseExecutionControlRequest, mutation)
-  cleanup.push(a.close, b.close)
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
-  const pending = a.call(create), refusal = expect(pending).rejects.toThrow('OUTCOME_UNKNOWN')
-  await tick(); await vi.advanceTimersByTimeAsync(51); await refusal; await tick()
-  expect(accepted[0].destroyed).toBe(true); expect(accepted[1].destroyed).toBe(false)
-  expect(left.destroyed).toBe(false); expect(right.destroyed).toBe(false)
-  await expect(b.call({ method: 'get_status' })).resolves.toEqual(status)
-  expect(accepted).toHaveLength(2); expect(requests.filter(r => r.method === 'create_domain')).toHaveLength(1)
 })

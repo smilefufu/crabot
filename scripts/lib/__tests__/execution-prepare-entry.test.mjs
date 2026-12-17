@@ -19,8 +19,7 @@ function run(t, entry, mode, scenario = 'valid') {
   write('scripts/lib/execution-install-diagnostics.mjs', "export const executionInstallDiagnostic=()=> 'fixed install diagnostic';export const executionBootDiagnostic=()=> 'fixed boot diagnostic';")
   write('scripts/lib/execution-platform-prepare.mjs', prefix + `mark('prepared-graph');globalThis.preparationGraphReady=true;
     export const prepareExecutionPlatformForInstallation=async(root,installed)=>mark('prepare:'+installed.deployment_mode);
-    export const recoverExecutionPlatformForInstallation=async(root,installed,instances)=>{if(instances.kind!==(installed.deployment_mode==='system'?'pool':'permanent'))throw Error('wrong recovery');mark('recover:'+installed.deployment_mode)};`)
-  write('crabot-core/dist/execution-installed-boot-instances.js', prefix + `if(!globalThis.preparationGraphReady)throw Error('cold graph order');mark('boot-graph');export const installedBootInstances={kind:'permanent'};`)
+    export const recoverExecutionPlatformForInstallation=async(root,installed,instances)=>{if(instances.kind!=='pool')throw Error('wrong recovery');mark('recover:'+installed.deployment_mode)};`)
   write('crabot-core/dist/execution-installed-boot-pools.js', prefix + `if(!globalThis.preparationGraphReady)throw Error('cold graph order');mark('pool-graph');export const installedBootPools={kind:'pool'};`)
   const r = spawnSync(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/' + entry + '.mjs'), ...(scenario === 'argument' ? ['unexpected'] : [])], {
     env: { PATH: process.env.PATH, FIXTURE_ROOT: root, MODE: mode, SCENARIO: scenario, CRABOT_DEPLOYMENT_MODE: mode === 'user' ? 'system' : 'user' },
@@ -32,14 +31,19 @@ function run(t, entry, mode, scenario = 'valid') {
 
 // Actual fixed entry composition; installation integrity, Linux and Root are substitutes here.
 for (const entry of ['execution-install', 'execution-boot']) {
-  for (const mode of ['user', 'system']) test(entry + ' selects ' + mode + ' from the verified installation, ignoring caller mode', t => {
-    const r = run(t, entry, mode); assert.equal(r.status, 0, r.stderr)
+  test(entry + ' selects system from the verified installation, ignoring caller mode', t => {
+    const r = run(t, entry, 'system'); assert.equal(r.status, 0, r.stderr)
     assert.deepEqual(r.events, entry === 'execution-install'
-      ? ['verified', 'prepared-graph', 'prepare:' + mode]
-      : ['verified', 'prepared-graph', 'boot-graph', 'pool-graph', 'recover:' + mode])
+      ? ['verified', 'prepared-graph', 'prepare:system']
+      : ['verified', 'prepared-graph', 'pool-graph', 'recover:system'])
+  })
+  test(entry + ' refuses non-system verified installation before loading preparation or compiled Core', t => {
+    const r = run(t, entry, 'user'); assert.equal(r.status, 1)
+    assert.deepEqual(r.events, ['verified'])
+    assert.match(r.stderr, /fixed (install|boot) diagnostic/)
   })
   for (const scenario of ['ordinary-uid', 'argument', 'invalid-installation', 'interpreter']) test(entry + ' refuses ' + scenario + ' before loading preparation or compiled Core', t => {
-    const r = run(t, entry, 'user', scenario); assert.equal(r.status, 1)
+    const r = run(t, entry, 'system', scenario); assert.equal(r.status, 1)
     assert.deepEqual(r.events, ['ordinary-uid', 'argument'].includes(scenario) ? [] : ['verified'])
     assert.match(r.stderr, /fixed (install|boot) diagnostic/); assert.doesNotMatch(r.stderr, /private-error/)
   })

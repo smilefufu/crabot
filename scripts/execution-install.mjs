@@ -8,6 +8,7 @@ const root = path.resolve(fileURLToPath(new URL('../', import.meta.url)))
 try {
   if (process.platform !== 'linux' || process.getuid?.() !== 0 || process.geteuid?.() !== 0 || process.argv.length !== 2) throw new Error('unverified invocation')
   const installed = await verifyExecutionInstallation(root)
+  if (installed.deployment_mode !== 'system') throw new Error('unverified deployment mode')
   if (process.execPath !== installed.programs.node) throw new Error('unverified interpreter')
   const { prepareExecutionPlatformForInstallation } = await import('./lib/execution-platform-prepare.mjs')
   await prepareExecutionPlatformForInstallation(root, installed)

@@ -19,7 +19,7 @@ const leaseId = '77777777-7777-4777-8777-777777777777'
 const directories: string[] = []
 afterEach(() => { for (const folder of directories.splice(0)) fs.rmSync(folder, { recursive: true, force: true }) })
 
-function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, running = false, personal = false) {
+function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, running = false) {
   const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'crabot-prior-boot-source-')))
   directories.push(directory);fs.chmodSync(directory, 0o700)
   const profile = { work_parent: { memory_bytes: 800, pids: 128, nano_cpus: 1000000000 },
@@ -27,7 +27,6 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, runnin
     work_slots_per_instance: 2, core_wait_ms: 1000 } as LinuxExecutionInstalledProfile
   const account = { uid: 62002, gid: 62002, user: 'second', home: '/home/second',
     data_dir: '/home/second/.crabot/data-200', port_offset: 200, enabled: true, autostart: false }
-  if (personal) Object.assign(account, { port_offset: 0, data_dir: '/home/second/.crabot/data', registration_binding: 'a'.repeat(64) })
   const plan = installedExecutionInstancePlan(account, profile), parents = installedExecutionInstanceParents(plan, profile)
   const identity = { boot_id: oldBoot, cgroup_inode: '123', invocation_id: 'a'.repeat(32) }
   const owner = { instance_id: plan.instance_id, runtime_id: 'original-runtime' }
@@ -66,21 +65,6 @@ function fixture(change?: (rows: ExecutionPlatformStateChange[]) => void, runnin
 }
 
 describe('prior-boot settlement source is read-only ownership evidence', () => {
-  it.each(['personal', 'changed', 'system'])('checks the %s binding of the original personal startup', mode => {
-    const policy = { registration_binding: (mode === 'changed' ? 'b' : 'a').repeat(64), policy: 'disabled', settings_revision: 5 }
-    const f = fixture(rows => {
-      const row = rows.find(row => row.kind === 'core')!
-      if (row.kind === 'core') Object.assign(row.after!.launch!, { user_sandbox: policy })
-    }, true, mode !== 'system')
-    const bytes = fs.readFileSync(f.file)
-    try {
-      const read = () => readExecutionPriorBootSource(f.store, f.plan, f.profile, boot, node)
-      if (mode === 'personal') expect(read().core.launch?.user_sandbox).toEqual(policy)
-      else expect(read).toThrow()
-      expect(fs.readFileSync(f.file)).toEqual(bytes)
-    } finally { f.store.close() }
-  })
-
   it.each([false, true])('retains original active work with Core running=%s, without granting exit', running => {
     const f = fixture(undefined, running), bytes = fs.readFileSync(f.file)
     try {

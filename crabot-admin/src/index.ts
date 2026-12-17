@@ -14,12 +14,8 @@ import type { ConversationRequestSource } from 'crabot-shared'
 import type { VerifyMemoryAccessResult, VerifyMemoryRequestAccessResult } from 'crabot-shared'
 import { adminWebTransport } from './admin-web-transport.js'
 import { ManagedDesktopWeb } from './managed-desktop-web.js'
-import { verifiedBrowserOrigin } from './private-http-origin.js'
 import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
   type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
-import { UserSandboxSettingController } from './user-sandbox-setting.js'
-import { isUserSandboxChallengeId, type AdminUserSandboxSettingParams, type VerifyUserSandboxHumanParams,
-  type VerifyUserSandboxHumanResult, type VerifiedUserSandboxSetting, type UserSandboxOwnerConfirmation } from 'crabot-shared/dist/user-sandbox-setting.js'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
@@ -778,7 +774,6 @@ export class AdminModule extends ModuleBase {
   private webServer: NetServer | null = null
   private closeWebTransport?: () => void
   private managedDesktopWeb?: ManagedDesktopWeb
-  private userSandboxSettings?: UserSandboxSettingController
   private voiceFingerprint?: string
   private voiceGateway!: VoiceGateway
   private jwtSecret: string = ''
@@ -1126,7 +1121,6 @@ export class AdminModule extends ModuleBase {
     this.registerMethod('verify_workspace_relocation_recovery_request', this.handleVerifyWorkspaceRelocationRecoveryRequest.bind(this))
     this.registerMethod('verify_workspace_relocation_start', this.handleVerifyWorkspaceRelocationStart.bind(this))
     this.registerMethod('verify_workspace_relocation_job_query', this.handleVerifyWorkspaceRelocationJobQuery.bind(this))
-    this.registerMethod('verify_user_sandbox_human', this.handleVerifyUserSandboxHuman.bind(this))
     this.registerMethod('verify_workspace_relocation_request', this.handleVerifyWorkspaceRelocationRequest.bind(this))
     this.registerMethod('quiesce_workspace_relocation_web', this.handleQuiesceWorkspaceRelocationWeb.bind(this))
     this.registerMethod('prepare_workspace_relocation_completion', (params, context) => this.workspaceFinalizationAccess().prepare(params, context?.authorizationBearer))
@@ -1756,9 +1750,8 @@ export class AdminModule extends ModuleBase {
     const pathname = url.pathname
     const workspaceRequest = pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')
     const executionProtectionRequest = pathname === '/api/execution-protection/status'
-    const userSandboxSettingRequest = pathname === '/api/execution-protection/user/setting'
     const mcpCallStatusRequest = pathname === '/api/mcp-servers/runtime/call-status'
-    const humanExecutionRequest = executionProtectionRequest || userSandboxSettingRequest || mcpCallStatusRequest
+    const humanExecutionRequest = executionProtectionRequest || mcpCallStatusRequest
     if (humanExecutionRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
@@ -1766,15 +1759,6 @@ export class AdminModule extends ModuleBase {
     let onboardingHuman: string | undefined
 
     if (!this.cutoverActivated && (pathname === '/api/chat/messages' || pathname === '/api/chat/tasks' || pathname.startsWith('/api/chat/messages/') || pathname.startsWith('/api/chat/tasks/'))) {
-      const authorization = req.headers.authorization
-      if (this.managementOnly && req.method === 'POST' && pathname === '/api/chat/messages'
-        && authorization?.startsWith('Bearer ') && await this.verifyHumanToken(authorization.slice(7)).catch(() => null)) {
-        const status = await this.readExecutionProtectionStatus()
-        if (status?.deployment_mode === 'user' && status.state === 'not_ready' && status.user_sandbox.running_policy === 'enabled') {
-          sendJson(res, 503, { code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
-          return
-        }
-      }
       sendJson(res, 503, { error: 'Core Agent cutover is incomplete' })
       return
     }
@@ -1836,7 +1820,6 @@ export class AdminModule extends ModuleBase {
     }
 
     if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
-    if (userSandboxSettingRequest) return this.handleUserSandboxSettingHttp(req, res, url)
     if (mcpCallStatusRequest) return this.handleMcpCallStatusHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
@@ -3530,94 +3513,6 @@ export class AdminModule extends ModuleBase {
     } catch { return undefined }
   }
 
-  private async handleUserSandboxSettingHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-    if (req.method !== 'POST') {
-      res.setHeader('Allow', 'POST')
-      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '沙盒设置只接受提交请求。' })
-      return
-    }
-    if (url.search) {
-      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '沙盒设置无需查询参数。' })
-      return
-    }
-    if (!verifiedBrowserOrigin(req)) {
-      sendJson(res, 403, { code: 'FORBIDDEN', message: '请在当前管理后台提交沙盒设置。' })
-      return
-    }
-    const runtime = process.env.CRABOT_MODULE_RUNTIME_ID
-    const bearer = req.headers.authorization?.slice(7)
-    if (!runtime || !bearer) {
-      sendJson(res, 409, { code: 'NOT_READY', message: '此安装的本机沙盒设置暂不可用。' })
-      return
-    }
-    const lifetime = new AbortController()
-    const onClose = () => lifetime.abort()
-    res.once('close', onClose)
-    let controller: UserSandboxSettingController | undefined
-    try {
-      const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
-      if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user') {
-        throw new RpcError('FORBIDDEN', '此安装的执行保护不提供设置入口。')
-      }
-      const body = await this.readJsonBody<unknown>(req, 1024).catch(() => {
-        throw new RpcError('INVALID_PARAMS', '无法识别本次沙盒设置。')
-      })
-      if (this.userSandboxSettings) throw new RpcError('NOT_READY', '正在处理本机沙盒设置。')
-      const call = <R>(params: AdminUserSandboxSettingParams, timeoutMs: number): Promise<R> =>
-        this.rpcClient.callModuleManagerSensitive('admin_user_sandbox_setting', params, this.config.moduleId,
-          { authorizationBearer: bearer, timeoutMs })
-      controller = new UserSandboxSettingController({
-        read: () => call<VerifiedUserSandboxSetting>({ action: 'read' }, 4000),
-        confirmDisable: change => {
-          if (status.user_sandbox.owner_verification !== 'available') throw new RpcError('NOT_READY', '此安装的本人验证暂不可用。')
-          return call<UserSandboxOwnerConfirmation>({ action: 'confirm_disable', change }, change.expires_at - Date.now() + 1000)
-        },
-        save: async (change, confirmation) => {
-          try { return await call<VerifiedUserSandboxSetting>({ action: 'save', change, ...(confirmation ? { confirmation } : {}) },
-            change.expires_at - Date.now() + 1000) }
-          catch (error) {
-            if (['FORBIDDEN', 'NOT_READY', 'INVALID_PARAMS'].includes((error as { code?: string }).code ?? '')) throw error
-            throw new RpcError('OUTCOME_UNKNOWN', '请重新读取沙盒设置，核实本次保存结果。')
-          }
-        },
-      }, async challenge_id => { await call({ action: 'cancel', challenge_id }, 3000) })
-      this.userSandboxSettings = controller
-      const result = await controller.save(body, {
-        admin_runtime_id: runtime,
-        human_session: crypto.createHash('sha256').update(bearer).digest('hex'),
-        signal: lifetime.signal,
-        requireCurrent: async () => {
-          if (this.userSandboxSettings !== controller || process.env.CRABOT_MODULE_RUNTIME_ID !== runtime
-            || !(await this.verifyHumanToken(bearer)) || lifetime.signal.aborted) {
-            throw new RpcError('FORBIDDEN', '当前管理会话已失效。')
-          }
-        },
-      })
-      if (!res.destroyed) sendJson(res, 200, result)
-    } catch (error) {
-      if (res.destroyed) return
-      switch ((error as { code?: string }).code) {
-        case 'INVALID_PARAMS':
-          sendJson(res, 400, { code: 'INVALID_PARAMS', message: '无法识别本次沙盒设置。' })
-          break
-        case 'FORBIDDEN':
-          sendJson(res, 403, { code: 'FORBIDDEN', message: '本次沙盒设置未取得有效授权。' })
-          break
-        case 'NOT_READY':
-          sendJson(res, 409, { code: 'NOT_READY', message: '本次设置暂不可提交，请核验当前选择后重试。' })
-          break
-        case 'OUTCOME_UNKNOWN':
-          sendJson(res, 409, { code: 'OUTCOME_UNKNOWN', message: '无法核对本次保存结果，请重新读取最新沙盒状态。' })
-          break
-        default:
-          sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '本机沙盒设置服务暂不可用。' })
-      }
-    } finally {
-      if (this.userSandboxSettings === controller) this.userSandboxSettings = undefined
-      res.off('close', onClose)
-    }
-  }
-
   private async handleMcpCallStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     if (req.method !== 'GET') {
       res.setHeader('Allow', 'GET')
@@ -3862,28 +3757,6 @@ export class AdminModule extends ModuleBase {
   private async verifyHumanToken(token: string): Promise<JwtPayload | null> {
     const payload = await this.verifyAuthenticatedToken(token)
     return payload?.sub === 'admin' && !payload.agent_cli ? payload : null
-  }
-
-  private async handleVerifyUserSandboxHuman(params: VerifyUserSandboxHumanParams, context?: RpcHandlerContext): Promise<VerifyUserSandboxHumanResult> {
-    if (params && typeof params === 'object' && !Array.isArray(params) && Object.keys(params).join(',') === 'challenge_id') {
-      if (!isUserSandboxChallengeId(params.challenge_id)) throw new RpcError('INVALID_PARAMS', '无法识别本次沙盒设置挑战。')
-      const login = await this.verifyCurrentHumanLogin({}, context)
-      if (!this.userSandboxSettings?.isLiveChallenge(params.challenge_id, login.human_session, process.env.CRABOT_MODULE_RUNTIME_ID)) {
-        throw new RpcError('FORBIDDEN', '原沙盒设置请求已失效。')
-      }
-      return login
-    }
-    return this.verifyCurrentHumanLogin(params as Record<string, never>, context)
-  }
-
-  /** Read-only login identity; each caller retains its own task or setting authority. */
-  private async verifyCurrentHumanLogin(params: Record<string, never>, context?: RpcHandlerContext): Promise<{ verified: true; human_session: string }> {
-    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
-      throw new RpcError('INVALID_PARAMS', '人类会话核验不接受业务参数。')
-    }
-    const bearer = context?.authorizationBearer
-    if (!bearer || !await this.verifyHumanToken(bearer)) throw new RpcError('FORBIDDEN', '当前人类管理会话已失效。')
-    return { verified: true, human_session: crypto.createHash('sha256').update(bearer).digest('hex') }
   }
 
   private async handleVerifyWorkspaceRelocationJobQuery(

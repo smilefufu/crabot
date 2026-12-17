@@ -12,7 +12,6 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Socket } from 'node:net'
-import { UserSandboxSettingChannel, type CreateUserSandboxSettingAuthority } from './user-sandbox-setting-channel.js'
 import { waitForInitialModuleProtection } from './initial-module-protection-wait.js'
 import {
   type Request,
@@ -26,7 +25,6 @@ import {
   type ExecutionProtectionStatus,
   type GetExecutionProtectionStatusParams,
   type GetExecutionProtectionStatusResult,
-  type GetLocalUserSandboxStatusResult,
   isExecutionProtectionStatus,
   EXECUTION_PROTECTION_UNAVAILABLE,
   EXECUTION_PROTECTION_RETRY_MESSAGE,
@@ -240,8 +238,6 @@ export interface ModuleManagerOptions {
   assertExecutionReady?: () => Promise<void>
   allowDevelopmentAdminChat?: boolean
   observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
-  observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
-  createUserSandboxSettingAuthority?: CreateUserSandboxSettingAuthority
   /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
   agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
@@ -493,8 +489,6 @@ export class ModuleManager {
   private readonly initialModuleStartsUsed = new Set<ModuleId>()
   private readonly allowDevelopmentAdminChat: boolean
   private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
-  private readonly userSandboxSetting?: UserSandboxSettingChannel
-  private readonly observeUserSandboxProtection?: () => Promise<NonNullable<GetLocalUserSandboxStatusResult>>
   private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
   private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
   private readonly managedDesktopAdmin?: ExecutionManagedDesktopAdmin
@@ -512,11 +506,6 @@ export class ModuleManager {
     this.assertExecutionReady = options.assertExecutionReady
     this.allowDevelopmentAdminChat = options.allowDevelopmentAdminChat === true
     this.observeExecutionProtection = options.observeExecutionProtection
-    this.observeUserSandboxProtection = options.observeUserSandboxProtection
-    if (this.useIpc && !this.observeExecutionProtection && this.observeUserSandboxProtection && options.createUserSandboxSettingAuthority) {
-      try { this.userSandboxSetting = new UserSandboxSettingChannel(options.createUserSandboxSettingAuthority) }
-      catch { /* The private setting facility can be unavailable while management and diagnostics remain usable. */ }
-    }
     this.agentMcpDomains = options.agentMcpDomains
     this.agentMcpBroker = options.agentMcpBroker
     this.managedDesktopAdmin = this.agentMcpBroker && new ExecutionManagedDesktopAdmin(this.agentMcpBroker, dataDir)
@@ -568,7 +557,6 @@ export class ModuleManager {
     this.registerMethod('complete_workspace_relocation_worker_stops', this.handleCompleteWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
     this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
-    this.registerMethod('admin_user_sandbox_setting', this.handleAdminUserSandboxSetting.bind(this))
     this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
     this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
     this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
@@ -643,10 +631,6 @@ export class ModuleManager {
       this.localControl = await require('../../scripts/lib/runtime-control.cjs').startRuntimeControl({
         dataDir: this.dataDir, root: path.resolve(__dirname, '../..'), target: this.config.port,
         dispatch: (call: RuntimeRpcCall, origin: { pid: number }, bindings: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>) => {
-          if (call.method === 'get_local_user_sandbox_status') {
-            if (call.target !== this.config.port) throw new RuntimeRpcError('FORBIDDEN', 'Current local Module Manager is required')
-            return this.handleGetLocalUserSandboxStatus(call.params)
-          }
           if (call.target === this.config.port && ['register', 'register_core_agent', 'register_voice_runtime', 'unregister'].includes(call.method)) {
             const moduleId = (call.params as { module_id?: string })?.module_id
             if (!moduleId || this.processes.get(moduleId)?.pid !== origin.pid) {
@@ -719,15 +703,6 @@ export class ModuleManager {
   }
 
   private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, _envelopeId?: string): Promise<unknown> {
-    if (call.method === 'admin_user_sandbox_setting' && call.target !== this.config.port) {
-      throw new RuntimeRpcError('FORBIDDEN', '沙盒设置只接受原 Admin 到 Core 的直接请求。')
-    }
-    if (call.method === 'verify_user_sandbox_human') {
-      throw new RuntimeRpcError('FORBIDDEN', '固定 Core 连接的核验入口不可由模块转发。')
-    }
-    if (call.method === 'get_local_user_sandbox_status') {
-      throw new RuntimeRpcError('FORBIDDEN', 'Verified local runtime control is required')
-    }
     if (call.target === this.config.port) {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
@@ -735,7 +710,7 @@ export class ModuleManager {
         ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
           || call.method === 'agent_builtin_file' || call.method === 'get_execution_protection_status'
           || call.method === 'verify_admin_chat_execution_ready'
-          || call.method === 'managed_desktop' || call.method === 'admin_user_sandbox_setting') ? { runtimeChild } : {}),
+          || call.method === 'managed_desktop') ? { runtimeChild } : {}),
       })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
@@ -783,7 +758,6 @@ export class ModuleManager {
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise
     this.isShuttingDown = true
-    this.userSandboxSetting?.cancel()
     for (const initial of this.initialModuleStarts.values()) initial.controller.abort()
     this.stopPromise = this.performStop().catch((error) => {
       this.isShuttingDown = false
@@ -1081,19 +1055,6 @@ export class ModuleManager {
     return runtime?.module_type === 'channel' && runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID === 'channel-voice'
   }
 
-  private async handleGetLocalUserSandboxStatus(params: unknown): Promise<GetLocalUserSandboxStatusResult> {
-    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
-      throw new RuntimeRpcError('INVALID_PARAMS', 'User sandbox status accepts an empty request only')
-    }
-    const unavailable = () => new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Current user sandbox observation is unavailable')
-    if (this.isShuttingDown) throw unavailable()
-    const status = await this.observeUserSandboxProtection?.()
-    if (this.isShuttingDown) throw unavailable()
-    if (!status) return null
-    if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user') throw unavailable()
-    return status
-  }
-
   private requireCurrentAdmin(context?: RpcHandlerContext): () => void {
     const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin IPC is required')
     const child = context?.runtimeChild, state = child && this.childStates.get(child)
@@ -1134,48 +1095,6 @@ export class ModuleManager {
     return { ready: true }
   }
 
-  private async handleAdminUserSandboxSetting(params: unknown, context?: RpcHandlerContext) {
-    const assertAdmin = this.requireCurrentAdmin(context)
-    assertAdmin()
-    if (this.observeExecutionProtection || !this.observeUserSandboxProtection) throw new RuntimeRpcError('FORBIDDEN', '此安装不提供个人沙盒设置。')
-    const channel = this.userSandboxSetting
-    if (!channel) throw new RuntimeRpcError('NOT_READY', '此安装的本机沙盒设置暂不可用。')
-    const child = context!.runtimeChild!, runtime = this.modules.get('admin-web')!, state = this.childStates.get(child)!
-    const peer = this.runtimePeers.get(child), bearer = context?.authorizationBearer
-    const denied = () => new RuntimeRpcError('FORBIDDEN', '当前人类管理会话或连接已失效。')
-    if (!peer || !state.runtimeId || !bearer || bearer.length > 8192 || /[\r\n]/.test(bearer)) throw denied()
-    const human = crypto.createHash('sha256').update(bearer).digest('hex')
-    const assertCurrent = () => {
-      assertAdmin()
-      if (this.runtimePeers.get(child) !== peer || child.connected === false) throw denied()
-    }
-    return channel.call(params, {
-      peer, human, runtimeId: state.runtimeId, assertCurrent,
-      verifyInstallation: async needsOwnerVerification => {
-        assertCurrent()
-        const status = await this.observeUserSandboxProtection!().catch(() => null)
-        assertCurrent()
-        if (!isExecutionProtectionStatus(status) || status.deployment_mode !== 'user'
-          || (needsOwnerVerification && status.user_sandbox.owner_verification !== 'available')) {
-          throw new RuntimeRpcError('NOT_READY', '当前个人安装或本人验证暂不可核验。')
-        }
-      },
-      verifyHuman: async challengeId => {
-        assertCurrent()
-        const result = await peer.call<{ verified: true; human_session: string }>({ target: runtime.port, source: 'module-manager',
-          method: 'verify_user_sandbox_human', params: challengeId ? { challenge_id: challengeId } : {},
-          metadata: { authorizationBearer: bearer } }, 3000).catch(() => { throw denied() })
-        assertCurrent()
-        if (!result || Object.keys(result).sort().join(',') !== 'human_session,verified' || result.verified !== true
-          || result.human_session !== human) throw denied()
-      },
-      onDisconnect: cancel => {
-        for (const event of ['disconnect', 'exit', 'error']) child.on(event, cancel)
-        return () => { for (const event of ['disconnect', 'exit', 'error']) child.off(event, cancel) }
-      },
-    })
-  }
-
   private async handleGetExecutionProtectionStatus(
     params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
   ): Promise<GetExecutionProtectionStatusResult> {
@@ -1184,7 +1103,7 @@ export class ModuleManager {
     }
     const verify = this.requireCurrentAdmin(context)
     verify()
-    const observe = this.observeExecutionProtection ?? this.observeUserSandboxProtection
+    const observe = this.observeExecutionProtection
     const result: ExecutionProtectionStatus = observe ? await observe() : {
       deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: new Date().toISOString(),
     }
@@ -5490,8 +5409,7 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
-    if ((this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web'))
-      || (this.observeUserSandboxProtection && moduleId === 'crabot-agent')) {
+    if (this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web')) {
       try {
         const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
         if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })

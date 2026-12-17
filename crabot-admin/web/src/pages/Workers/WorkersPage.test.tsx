@@ -299,8 +299,7 @@ describe('WorkersPage（P6-B §13）', () => {
       unavailable_reason: 'RPC temporarily unavailable',
     })
     readProtection.mockResolvedValue({
-      deployment_mode: 'user', state: 'ready', reason_codes: [], core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
-      user_sandbox: { platform: 'darwin', desired_policy: 'enabled', running_policy: 'enabled', settings_revision: 1, owner_verification: 'unavailable' },
+      deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: '2026-12-03T03:00:00.000Z',
     } satisfies ExecutionProtectionStatus)
     const view = render(<MemoryRouter><ExecutionProtectionNoticeProvider><WorkersPage /></ExecutionProtectionNoticeProvider></MemoryRouter>)
     try {

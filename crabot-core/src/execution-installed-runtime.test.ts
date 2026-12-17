@@ -38,7 +38,7 @@ it('refuses an unsupported Root host with a closed repair stage before loading p
 })
 
 it.each([
-  ['system', true], ['system', false], ['user', false],
+  ['system', true], ['system', false],
 ] as const)('checks the cleanup engine on %s restart before work admission (engine available: %s)', async (mode, available) => {
   vi.spyOn(process, 'platform', 'get').mockReturnValue('linux')
   vi.spyOn(process, 'getuid').mockReturnValue(0)

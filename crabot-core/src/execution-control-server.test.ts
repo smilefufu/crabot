@@ -33,8 +33,7 @@ const limits:ExecutionControlLimits={connections:4,connectionsPerUid:2,inFlight:
   frameBytes:65536,pendingBytes:131080,requestMs:40,idleMs:5000,requestsPerSecond:30,requestsPerUidSecond:20}
 const servers:ExecutionControlServer[]=[]
 afterEach(async()=>{await Promise.all(servers.splice(0).map(server=>server.close()));vi.useRealTimers()})
-function fixture(overrides:Partial<ExecutionControlLimits>={}, save?: ConstructorParameters<typeof ExecutionControlDispatch>[2],
-  canConfirm?: ConstructorParameters<typeof ExecutionControlDispatch>[3]) {
+function fixture(overrides:Partial<ExecutionControlLimits>={}) {
   const native={inspectProcess:vi.fn(()=>({...peer})),inspectProcessArguments:vi.fn(()=>[peer.executable,'/opt/crabot/core.js'])}
   const managed=vi.fn(()=>true)
   const authority=new ExecutionControlAuthority(native,()=>[{uid:62001,data_dir:'/home/a/.crabot/data-100',enabled:true}],peer.executable,'/opt/crabot/core.js','boot-1',managed)
@@ -45,145 +44,12 @@ function fixture(overrides:Partial<ExecutionControlLimits>={}, save?: Constructo
     stop:vi.fn(async()=>({...record,state:'stopped' as const,stop_requested:true})),write:vi.fn(async()=>{}),
     read:vi.fn(async()=>({chunks:[],next_offset:0,eof:false,exit_code:null})),unknown:vi.fn(),disconnected:vi.fn()}
   const inspectPeer=vi.fn(()=>({...peer}))
-  const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations,undefined,save,canConfirm),{...limits,...overrides})
+  const server=new ExecutionControlServer(generation,authority,inspectPeer,new ExecutionControlDispatch(operations),{...limits,...overrides})
   servers.push(server)
   const socket=()=>{const socket=new TestSocket();server.accept(socket.socket());return socket}
   return {server,socket,native,inspectPeer,operations,managed,owner:actor.owner}
 }
 const settle=async()=>{for(let n=0;n<20;n++)await Promise.resolve()}
-
-describe('original setting connection', () => {
-  const setting = { installation_id: generation, owner: peer.owner, desired_policy: 'enabled' as const,
-    running_policy: 'disabled' as const, settings_revision: 2 }
-  const request = () => ({ ...base, method: 'save_user_sandbox_setting', change: {
-    installation_id: generation, owner: peer.owner, challenge_id: '11111111-1111-4111-8111-111111111111',
-    expires_at: Date.now() + 5000, expected_revision: 1, desired_policy: 'enabled', admin_runtime_id: 'admin',
-    human_session: 'f'.repeat(64) } })
-  function setup() {
-    const written = vi.fn()
-    const f = fixture({}, async (_context, change, proof) => {
-      await proof.verify()
-      proof.signal.throwIfAborted()
-      written(change)
-      return setting
-    })
-    const socket = f.socket(), input = request()
-    const reply = () => ({ version: 1, id: 1, generation, check_id: socket.replies()[0]?.check_id,
-      result: { verified: true, human_session: input.change.human_session } })
-    return { ...f, socket, input, written, reply }
-  }
-  it.each(['valid','unavailable','wrong receipt','new connection','replay','logout','cancel','extra','timeout'])(
-    'allows only the confirmed save on the original connection (%s)', async cause => {
-      vi.useFakeTimers()
-      const input = request(), committed = vi.fn()
-      input.method = 'confirm_disable_user_sandbox'
-      input.change.desired_policy = 'disabled'
-      const confirmation = { challenge_id: input.change.challenge_id, receipt: 'native-receipt' }
-      const f = fixture({}, async (_context, change, proof) => {
-        await proof.verify()
-        await proof.verify()
-        await proof.confirm!(confirmation)
-        await proof.verify()
-        proof.signal.throwIfAborted()
-        committed(change)
-        return { ...setting, desired_policy: 'disabled', running_policy: 'enabled' }
-      }, () => cause !== 'unavailable')
-      const socket = f.socket()
-      socket.request(input); await settle()
-      if (cause === 'unavailable') {
-        expect(socket.replies()[0]?.ok).toBe(false)
-        expect(committed).not.toHaveBeenCalled()
-        return
-      }
-      const checks: string[] = []
-      const prove = async () => {
-        const check = socket.replies().at(-1)
-        expect(check?.method).toBe('verify_user_sandbox_human')
-        expect(checks).not.toContain(check.check_id)
-        checks.push(check.check_id)
-        socket.request({ version: 1, id: 1, generation, check_id: check.check_id,
-          result: { verified: true, human_session: input.change.human_session } })
-        await settle()
-      }
-      await prove(); await prove()
-      expect(socket.replies()[2]).toEqual({ ...base, method: input.method, confirmation })
-      expect(committed).not.toHaveBeenCalled()
-      const save = { ...input, method: 'save_user_sandbox_setting', confirmation: { ...confirmation } }
-      if (cause === 'wrong receipt') save.confirmation.receipt = 'other'
-      if (cause === 'extra') Object.assign(save, { arbitrary: true })
-      if (cause === 'logout') f.managed.mockReturnValue(false)
-      if (cause === 'cancel') socket.destroy()
-      if (cause === 'timeout') await vi.advanceTimersByTimeAsync(50)
-      if (cause === 'new connection') {
-        const other = f.socket()
-        other.request(save); await settle()
-        expect(other.destroyed).toBe(true)
-        socket.destroy()
-      }
-      socket.request(save)
-      if (cause === 'replay') socket.request(save)
-      await settle()
-      if (cause === 'valid') {
-        await prove()
-        expect(committed).toHaveBeenCalledTimes(1)
-        expect(socket.replies().at(-1)).toMatchObject({ ok: true, result: { setting: { desired_policy: 'disabled' } } })
-        socket.request(save); await settle()
-        expect(committed).toHaveBeenCalledTimes(1)
-      } else {
-        expect(socket.destroyed).toBe(true)
-        expect(committed).not.toHaveBeenCalled()
-      }
-      expect(f.operations.assertWorkAllowed).not.toHaveBeenCalled()
-      expect(f.operations.unknown).not.toHaveBeenCalled()
-    })
-  it('checks the original Admin request once on the same wire and never allocates work', async () => {
-    const f = setup()
-    f.socket.request(f.input); await settle()
-    expect(f.written).not.toHaveBeenCalled()
-    expect(f.socket.replies()).toEqual([{ version: 1, id: 1, generation, method: 'verify_user_sandbox_human',
-      params: { challenge_id: f.input.change.challenge_id }, check_id: expect.any(String) }])
-    f.socket.request(f.reply()); await settle()
-    expect(f.socket.replies()[1]).toEqual({ version: 1, id: 1, ok: true, result: { runtime: f.owner, setting } })
-    expect(f.written).toHaveBeenCalledWith(f.input.change)
-    expect(f.operations.assertWorkAllowed).not.toHaveBeenCalled()
-    f.socket.request(f.input); await settle()
-    expect(f.written).toHaveBeenCalledTimes(1)
-  })
-  it.each(['login','other check','extra','expired peer','disconnect','timeout'])('refuses %s during verification', async cause => {
-    vi.useFakeTimers()
-    const f = setup()
-    f.socket.request(f.input); await settle()
-    expect(f.socket.replies()[0]?.method).toBe('verify_user_sandbox_human')
-    const answer = f.reply()
-    if (cause === 'login') answer.result.human_session = '0'.repeat(64)
-    if (cause === 'other check') answer.check_id = generation
-    if (cause === 'extra') Object.assign(answer, { target: 'agent' })
-    if (cause === 'expired peer') f.managed.mockReturnValue(false)
-    if (cause === 'disconnect') f.socket.destroy()
-    if (cause === 'timeout') await vi.advanceTimersByTimeAsync(50)
-    f.socket.request(answer); await settle()
-    expect(f.written).not.toHaveBeenCalled()
-    expect(f.operations.unknown).not.toHaveBeenCalled()
-  })
-  it('rejects a disable request, self-signed proof, foreign owner and expired challenge before asking the Admin', async () => {
-    for (const patch of [{ desired_policy: 'disabled' }, { confirmation: true }, { owner: '62002' }, { expires_at: Date.now() - 1 }]) {
-      const f = setup()
-      Object.assign(f.input.change, patch)
-      f.socket.request(f.input); await settle()
-      expect(f.socket.replies().some(x => x.method)).toBe(false)
-      expect(f.written).not.toHaveBeenCalled()
-    }
-  })
-  it('propagates disconnection to the writer even when the login reply was already on the wire', async () => {
-    const f = setup()
-    f.socket.request(f.input); await settle()
-    expect(f.socket.replies()[0].method).toBe('verify_user_sandbox_human')
-    f.socket.request(f.reply())
-    f.socket.destroy()
-    await settle()
-    expect(f.written).not.toHaveBeenCalled()
-  })
-})
 
 describe('bounded execution wire',()=>{
   it('accepts split headers, split UTF8 and multiple frames without changing bytes',()=>{

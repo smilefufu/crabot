@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
 import { ClientError, z } from 'crabot-client'
-import { isExecutionProtectionStatus, type ExecutionProtectionStatus, type UserSandboxStatus } from 'crabot-shared/dist/execution-protection-status.js'
+import { isExecutionProtectionStatus, type ExecutionProtectionStatus } from 'crabot-shared/dist/execution-protection-status.js'
 import { useAuth } from '../../contexts/AuthContext'
 import { useToast } from '../../contexts/ToastContext'
 import { getWebClient } from '../../services/api'
@@ -28,7 +28,6 @@ async function readExecutionProtectionStatus(signal: AbortSignal): Promise<Execu
 }
 
 const NoticeContext = createContext<{
-  user?: UserSandboxStatus
   stale: boolean
   restoredUnknown?: boolean
   current?: CurrentProtection
@@ -94,10 +93,8 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     },
     staleTime: 5000,
     refetchOnWindowFocus: true,
-    refetchInterval: query => query.state.data?.deployment_mode === 'user' ? 60_000 : false,
   }, serverQueries)
   const status = observation.data
-  const user = status?.deployment_mode === 'user' ? status.user_sandbox : undefined
   const historyDenied = restored && (!storage.isAuthenticated() || observation.error instanceof ClientError
     && (observation.error.status === 401 || observation.error.status === 403))
   // A Core without managed protection reports an explicit neutral status, not an outage.
@@ -110,22 +107,19 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
   useEffect(() => {
     const readFailure = scope + '/status-unavailable'
     let incident: string, message: string
-    if (hasErrorResponse(observation.error, 503, 'SERVICE_UNAVAILABLE')
-        && !suspended && !restored && user?.running_policy !== 'disabled') {
+    if (hasErrorResponse(observation.error, 503, 'SERVICE_UNAVAILABLE') && !suspended && !restored) {
       incident = readFailure
       message = '暂时无法核实本实例的执行保护状态。'
     } else {
       if (notified.current?.incident === readFailure && !observation.isPending) clearNotice()
       if (!status || observation.isError) return
-      if (unmanaged || user?.running_policy === 'disabled' || status.state === 'ready') {
+      if (unmanaged || status.state === 'ready') {
         clearNotice()
         return
       }
       if (status.state !== 'not_ready') return
       incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
-      message = status.deployment_mode === 'system'
-        ? '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
-        : '沙盒未就绪，需要沙盒的新任务暂时无法启动。'
+      message = '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
     }
     if (notified.current?.incident === incident) return
     clearNotice()
@@ -133,12 +127,12 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
       action: { label: '查看原因', onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
     })
     notified.current = { incident, id }
-  }, [scope, status, user, unmanaged, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
+  }, [scope, status, unmanaged, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
 
   const current = {
     scope, status: observation.isError ? undefined : status, error: observation.error, pending: observation.isPending, refetch: observation.refetch,
   }
-  const source = suspended || historyDenied ? { stale: false } : { user, stale: observation.isError, restoredUnknown, current }
+  const source = suspended || historyDenied ? { stale: false } : { stale: observation.isError, restoredUnknown, current }
   return <NoticeContext.Provider value={source}>
     {children}
   </NoticeContext.Provider>
@@ -154,25 +148,14 @@ export function ExecutionProtectionNoticeProvider({ children }: { children: Reac
 
 export function ExecutionProtectionNotice() {
   const status = useContext(NoticeContext)
-  if (!status.restoredUnknown && status.user?.running_policy !== 'disabled') return null
-  let title = '沙盒已关闭'
-  let message = '新任务直接在本机执行，可以访问你的文件、凭据和本机服务。'
-  if (status.restoredUnknown) {
-    title = '执行保护状态暂时无法核验'
-    message = '请在「执行保护」设置中点「重新核验」，查看最新结果。'
-  } else if (status.stale) {
-    title = '上次核验时沙盒已关闭'
-    message = '当前状态暂时无法核验。上次核验时，新任务直接在本机执行，可以访问你的文件、凭据和本机服务。'
-  }
+  if (!status.restoredUnknown) return null
 
   return <details className="sandbox-status">
     <summary>
-      <span aria-hidden="true">⚠</span> {title}
+      <span aria-hidden="true">⚠</span> 执行保护状态暂时无法核验
     </summary>
     <div className="sandbox-status__panel">
-      <p>{message}</p>
-      {!status.restoredUnknown && !status.stale && status.user?.desired_policy === 'enabled' &&
-        <p>已保存开启沙盒，重启 Crabot 后生效。</p>}
+      <p>请在「执行保护」设置中点「重新核验」，查看最新结果。</p>
       <Link to={settingsUrl} onClick={event => event.currentTarget.closest('details')?.removeAttribute('open')}>查看执行保护设置</Link>
     </div>
   </details>

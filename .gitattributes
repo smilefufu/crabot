@@ -6,7 +6,3 @@ scripts/lib/run-bounded.mjs text eol=lf
 scripts/lib/toolchain.mjs text eol=lf
 # Keep the CLI shebang readable by the Windows Vitest module loader.
 scripts/check.mjs text eol=lf
-# Preserve pinned upstream bytes, including license text, on Windows checkouts.
-crabot-native/vendor/mxc/1.1.0/win32-x64/* -text
-# The upstream notices retain their original whitespace and line endings.
-crabot-native/vendor/mxc/1.1.0/win32-x64/THIRD-PARTY-NOTICES.txt -whitespace

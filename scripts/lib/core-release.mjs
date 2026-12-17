@@ -12,7 +12,6 @@ const inside = (root, file) => {
   const relative = path.relative(root, file)
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
 }
-export const isLinuxUserExecutionBackendPath = relative => ['.execution-runtime', '.execution-images'].includes(relative.split('/')[0])
 const blockSize = 256 * 1024
 async function hashFile(file, block = Buffer.allocUnsafe(blockSize)) {
   const hash = createHash('sha256')
@@ -26,13 +25,13 @@ async function hashFile(file, block = Buffer.allocUnsafe(blockSize)) {
   } finally { await input.close() }
 }
 
-async function inventory(root, expected, linuxUserBase = false) {
+async function inventory(root, expected) {
   const entries = []
   async function walk(directory) {
     const children = await fs.readdir(directory, { withFileTypes: true })
     for (const entry of children.sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)) {
       const file = path.join(directory, entry.name), relative = path.relative(root, file).split(path.sep).join('/')
-      if (excluded.has(relative) || linuxUserBase && isLinuxUserExecutionBackendPath(relative)) continue
+      if (excluded.has(relative)) continue
       if (entry.isDirectory()) await walk(file)
       else if (entry.isFile() || entry.isSymbolicLink()) entries.push({ file, relative })
       else fail()
@@ -74,8 +73,7 @@ async function inventory(root, expected, linuxUserBase = false) {
       const target = await fs.readlink(file)
       if (path.isAbsolute(target)) fail()
       const resolved = await fs.realpath(file)
-      if (!inside(root, resolved)
-        || linuxUserBase && isLinuxUserExecutionBackendPath(path.relative(root, resolved).split(path.sep).join('/'))) fail()
+      if (!inside(root, resolved)) fail()
       records[index] = { type: 'link', target }
       if (expected && JSON.stringify(expected[relative]) !== JSON.stringify(records[index])) fail()
     } else fail()
@@ -157,23 +155,6 @@ export async function verifyCoreRelease(directory, { version, platform = process
     const packageJson = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
     const runtime = JSON.parse(await fs.readFile(path.join(root, 'product-runtime.json'), 'utf8'))
     if (packageJson.version !== metadata.version || runtime.version !== metadata.version) fail()
-    return metadata
-  } catch { fail() }
-}
-
-/** Linux personal management material only. Root still verifies its published identity, ownership and actual base preparation. */
-export async function verifyLinuxUserCoreBase(directory, { version, arch = process.arch } = {}) {
-  try {
-    const root = await fs.realpath(directory)
-    const metadata = await readInstalledCoreRelease(root, { version, platform: 'linux', arch })
-    const text = await fs.readFile(path.join(root, 'core-files.json'), 'utf8')
-    if (digest(text) !== metadata.inventory_sha256) fail()
-    const original = JSON.parse(text)
-    if (Object.keys(original).sort().join(',') !== 'files,schema_version' || original.schema_version !== 1
-      || !original.files || typeof original.files !== 'object' || Array.isArray(original.files)) fail()
-    const files = Object.fromEntries(Object.entries(original.files).filter(([name]) => !isLinuxUserExecutionBackendPath(name)))
-    const actual = await inventory(root, files, true)
-    if (JSON.stringify({ schema_version: 1, files }) !== JSON.stringify(actual)) fail()
     return metadata
   } catch { fail() }
 }

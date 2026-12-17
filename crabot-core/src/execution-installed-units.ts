@@ -24,14 +24,13 @@ export function renderLinuxExecutionBootUnit(root: string): string {
     + 'StandardOutput=journal\nStandardError=journal\n\n[Install]\nWantedBy=multi-user.target\n'
 }
 
-export function linuxExecutionControlArgument(mode: 'system' | 'user' = 'system'): string {
+export function linuxExecutionControlArgument(mode: 'system' = 'system'): string {
   if (mode === 'system') return '_execution-service'
-  if (mode === 'user') return '_execution-user-service'
   throw new Error('Unverified installed execution mode')
 }
 
 /** Fixed service programs only; not a general systemd or root command renderer. */
-export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionInstalledProfile, python: string, mode?: 'system' | 'user'): Record<LinuxExecutionPlatformServiceRole, string> {
+export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionInstalledProfile, python: string, mode: 'system' = 'system'): Record<LinuxExecutionPlatformServiceRole, string> {
   assertInstalledRoot(root)
   if (python !== path.resolve(python) || !python.startsWith(root + path.sep) || /[\0\r\n]/.test(python)) throw new Error('Unverified installed execution root')
   const p = parseLinuxExecutionInstalledProfile(profile)
@@ -47,7 +46,7 @@ export function renderLinuxExecutionUnits(root: string, profile: LinuxExecutionI
     const b = p.services[role], network = [executionUnitNames.anchor, executionUnitNames.uplink]
     const dependencies = role === 'anchor' ? '' : 'BindsTo=' + executionUnitNames.anchor + '\nAfter=' + executionUnitNames.anchor + '\n'
     const joinsAnchor = !network.includes(executionUnitNames[role])
-    const isolateMounts = role === 'engine' && mode !== 'user'
+    const isolateMounts = role === 'engine'
     const namespace = joinsAnchor ? 'PrivateNetwork=yes\nPrivateMounts=' + (isolateMounts ? 'yes' : 'no') + '\n' : ''
     const extra = role === 'anchor' ? 'PrivateNetwork=yes\nPrivateMounts=no\nCapabilityBoundingSet=\n'
       : role === 'engine' ? 'CapabilityBoundingSet=~CAP_MAC_ADMIN\n'
