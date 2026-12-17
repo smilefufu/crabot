@@ -83,7 +83,7 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
     dataDir = path.resolve(dataDir)
     await checkData(dataDir, canonicalRoot(installRoot), selected)
   }
-  let lock, linuxWorkspace, macAccount, freshMacAccount = false
+  let lock, linuxWorkspace
   try {
     const prepared = await prepareCliPayload({ sourceRoot, installRoot, scope, version, repair: scope === 'user', dataDir,
       beforeWrite: async () => {
@@ -93,10 +93,6 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
         lock = await acquireCliLock(dataDir, 'install-standalone-cli')
         assertVersionMaintenanceAllowsStart(dataDir)
         const newData = await checkData(dataDir, canonicalRoot(installRoot), selected)
-        if (process.platform === 'darwin') {
-          macAccount = await import('./macos-seatbelt-installation.mjs')
-          freshMacAccount = !selected && newData && macAccount.freshMacAccountCli(canonicalRoot(installRoot), dataDir)
-        }
         if (process.platform === 'linux' && !selected && process.getuid() > 0 && process.geteuid() === process.getuid()) {
           linuxWorkspace = newData && !await present(path.join(installRoot, 'cli-installation.json')) ? 'create' : 'verify'
         }
@@ -114,7 +110,6 @@ export async function installStandaloneCli({ sourceRoot, installRoot, dataDir, s
       management.requireExistingDataRoot(workspace.root, { label: '已登记的默认工作区' })
     }
     await selectCliPayload(prepared, { dataDir, expected: selected })
-    if (macAccount) await macAccount.prepareInstalledMacAccount({ ...prepared, dataDir, lock, fresh: freshMacAccount, verifiedCliId: prepared.id })
     return prepared
   } finally { if (lock) releaseCliLock(lock) }
 }

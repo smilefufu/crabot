@@ -159,8 +159,10 @@ test('standalone fresh and repeated installs use one payload, never start a serv
   const warning = t.mock.method(console, 'warn', () => {})
   const installed = await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
   if (process.platform === 'darwin') {
-    assert.ok(warning.mock.calls.every(call => !call.arguments.some(value => /个人沙盒准备未完成/.test(String(value)))))
-    await assert.rejects(fs.lstat(path.join(f.dataDir, 'macos-vm-initialization.json')), { code: 'ENOENT' })
+    assert.equal(warning.mock.callCount(), 0)
+    for (const name of ['macos-vm-initialization.json', 'macos-native-initialization.json', 'macos-native-work']) {
+      await assert.rejects(fs.lstat(path.join(f.dataDir, name)), { code: 'ENOENT' })
+    }
   }
   assert.equal(readCliSelection(f.installRoot), installed.id)
   assert.equal((await promisify(execFile)(installed.command, [])).stdout.trim(), '1.2.3')

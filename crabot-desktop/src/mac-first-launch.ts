@@ -44,16 +44,7 @@ export async function prepareMacAppData(options: {
   }
   if (previous) {
     selected = management.requireExistingDataRoot(previous.data_dir, { label: '数据目录' })
-    if (previous.app_path === realpathSync(appPath) && !legacy) {
-      const account = await load('macos-seatbelt-installation.mjs')
-      if (account.pendingMacAccount(selected, path.dirname(binding.bindingFile(home)))) {
-        const locks = await load('cli-lock.mjs'), lock = await locks.acquireExistingCliLock(selected, 'mac-first-launch')
-        try {
-          await account.prepareInstalledMacAccount({ scope: 'desktop', coreRoot, installRoot: realpathSync(appPath), dataDir: selected, home, lock, fresh: false })
-        } finally { locks.releaseCliLock(lock) }
-      }
-      await options.onDataSelected?.(selected); return selected
-    }
+    if (previous.app_path === realpathSync(appPath) && !legacy) { await options.onDataSelected?.(selected); return selected }
     if (previous.app_path !== realpathSync(appPath) && existsSync(previous.app_path)) {
       const answer = await dialog.showMessageBox({ type: 'question', title: '使用已有数据', message: '用当前 Crabot 打开已有数据？',
         detail: `数据：${selected}\n另一份App仍在：${previous.app_path}\n两份App共用同一个正式实例。开发环境不受影响。`, buttons: ['使用已有数据', '取消'], defaultId: 0, cancelId: 1 })
@@ -99,11 +90,8 @@ export async function prepareMacAppData(options: {
   try {
     const current = inspectInstance(selected)
     if (current.state === 'legacy' || current.record && current.record.install_root !== realpathSync(coreRoot)) throw Object.assign(new Error('所选数据仍属于另一部署，请先用原命令停止并选择独立数据位置。'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
-    const account = await load('macos-seatbelt-installation.mjs')
-    const fresh = !previous && !binding.readMacAppBinding({ home }) && account.freshMacAccountData(selected)
     management.initializeDesktopManagement(selected)
     binding.writeMacAppBinding({ appPath, dataDir: selected, home })
-    await account.prepareInstalledMacAccount({ scope: 'desktop', coreRoot, installRoot: realpathSync(appPath), dataDir: selected, home, lock, fresh })
     await options.onDataSelected?.(selected)
   } finally { releaseCliLock(lock) }
   return selected

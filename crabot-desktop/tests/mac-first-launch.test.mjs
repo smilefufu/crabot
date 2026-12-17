@@ -16,20 +16,15 @@ function fixture(t, { response = 0, readOnly = false, chosen } = {}) {
   const coreRoot = join(appPath, 'Contents/Resources/core'); mkdirSync(coreRoot, { recursive: true }); mkdirSync(home)
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const messages = [], directories = [], stages = [], selected = []
-  const accounts = []
   const options = { home, appPath, coreRoot, version: '0.1.0', onDataSelected: async data => { selected.push(data) }, dialog: {
     showMessageBox: async value => { messages.push(value); return { response } },
     showOpenDialog: async value => { directories.push(value); return chosen ? { canceled: false, filePaths: [chosen] } : { canceled: true, filePaths: [] } },
   }, load: async name => {
-    if (name === 'macos-seatbelt-installation.mjs') {
-      const actual = await import('../../scripts/lib/macos-seatbelt-installation.mjs')
-      return { ...actual, prepareInstalledMacAccount: async options => { accounts.push(options.fresh) } }
-    }
     if (name === 'core-release.mjs') return { readInstalledCoreRelease: async (root, options) => { stages.push('version-checked'); assert.equal(root, coreRoot); assert.equal(options.version, '0.1.0') } }
     if (name === 'process-identity.cjs' && readOnly) return { default: { inspectInstallFilesystem: () => ({ supported: false }) } }
     return import(new URL('../../scripts/lib/' + name, import.meta.url))
   } }
-  return { root, options, home, appPath, messages, directories, stages, selected, accounts }
+  return { root, options, home, appPath, messages, directories, stages, selected }
 }
 test('cancel and read-only DMG do not initialize business data or publish a locator', mac, async t => {
   for (const settings of [{ response: 2 }, { readOnly: true }, { response: 1 }]) {
@@ -43,67 +38,28 @@ test('cancel and read-only DMG do not initialize business data or publish a loca
 })
 test('default first launch creates only external data and reopen uses the same data without dialogs', mac, async t => {
   const f = fixture(t)
-  const warning = t.mock.method(console, 'warn', () => {})
   const selected = await exports.prepareMacAppData(f.options)
-  assert.equal(warning.mock.callCount(), 0)
   assert.equal(selected, join(f.home, 'Library/Application Support/Crabot/data'))
   assert.equal(existsSync(join(selected, 'desktop-managed.json')), true)
   assert.equal(existsSync(join(selected, 'Contents')), false)
   const count = f.messages.length
   assert.equal(await exports.prepareMacAppData(f.options), selected)
   assert.equal(f.messages.length, count)
-  assert.deepEqual(f.accounts, [true])
-  assert.equal(warning.mock.callCount(), 0)
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })
-test('Mac App explains why reopening cannot recreate a missing first preparation record', mac, async t => {
-  const f = fixture(t), load = f.options.load
-  f.options.load = name => name === 'macos-seatbelt-installation.mjs'
-    ? import('../../scripts/lib/macos-seatbelt-installation.mjs') : load(name)
-  const warning = t.mock.method(console, 'warn', () => {})
-  const selected = await exports.prepareMacAppData(f.options)
-  assert.equal(await exports.prepareMacAppData(f.options), selected)
-  assert.equal(existsSync(join(selected, 'macos-native-initialization.json')), false)
-  assert.equal(existsSync(join(selected, 'macos-native-work')), false)
-  assert.equal(warning.mock.callCount(), 1)
-  assert.match(warning.mock.calls[0].arguments[0], /CONTROL_UNVERIFIED.*已保存.*重新打开原应用.*重启无法补建.*复制脱敏诊断/)
-})
-
-test('Mac App registers only genuinely new data and resumes an original pending operation under the same installation lock', mac, async t => {
-  const f = fixture(t), real = f.options.load, calls = []
-  const locks = await import('../../scripts/lib/cli-lock.mjs')
-  f.options.load = async name => {
-    if (name === 'macos-seatbelt-installation.mjs') {
-      const actual = await real(name)
-      return { ...actual, prepareInstalledMacAccount: async options => {
-        assert.ok(locks.cliLockToken(options.lock))
-        assert.equal(options.scope, 'desktop')
-        assert.equal(binding.readMacAppBinding({home:f.home}).data_dir, options.dataDir)
-        calls.push(options.fresh)
-      } }
-    }
-    return real(name)
-  }
-  let selected = await exports.prepareMacAppData(f.options)
-  assert.deepEqual(calls, [true])
-  writeFileSync(join(selected, 'macos-native-initialization.json'), 'isolated unfinished job', {mode:0o600})
-  assert.equal(await exports.prepareMacAppData(f.options), selected)
-  assert.deepEqual(calls, [true, false])
-  assert.equal(locks.cliLockToken(join(selected, 'cli.lock')), undefined)
-})
-
-test('reopening a native Mac install preserves a historical preparation record without loading a VM', mac, async t => {
+test('reopening a Mac install keeps the original data and detached preparation records', mac, async t => {
   const f = fixture(t), originalLoad = f.options.load
   f.options.load = async name => {
     assert.notEqual(name, 'macos-vm-installation.mjs')
+    assert.notEqual(name, 'macos-seatbelt-installation.mjs')
     return originalLoad(name)
   }
   const selected = await exports.prepareMacAppData(f.options)
-  const retained = join(selected, 'macos-vm-initialization.json')
-  writeFileSync(retained, 'original evidence')
+  const retained = ['macos-vm-initialization.json', 'macos-native-initialization.json', 'human.txt']
+  for (const file of retained) writeFileSync(join(selected, file), 'original evidence', { flag: 'wx' })
   assert.equal(await exports.prepareMacAppData(f.options), selected)
-  assert.equal(readFileSync(retained, 'utf8'), 'original evidence')
+  for (const file of retained) assert.equal(readFileSync(join(selected, file), 'utf8'), 'original evidence')
   assert.deepEqual(f.selected, [selected, selected])
   assert.equal(f.messages.length, 1)
 })
