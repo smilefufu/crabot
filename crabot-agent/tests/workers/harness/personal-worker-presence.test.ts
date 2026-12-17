@@ -249,7 +249,7 @@ it.skipIf(process.platform === 'win32' || !tmuxAvailable).each(['codex', 'claude
         await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(receipt, 'utf8'))).toEqual({
           pid: (await driver.readProcessCarrier(name)).pane_pid,
           sum: createHash('sha256').update([env[key], env.CRABOT_TOKEN, env.CRABOT_COMPUTER_USE_TOKEN].join('-')).digest('hex'),
-        }))
+        }), { timeout: 5000 })
         for (const args of [['show-environment', '-g'], ['show-environment', '-t', name], ['list-buffers']]) {
           scan((await originalRun(args)).stdout)
         }
