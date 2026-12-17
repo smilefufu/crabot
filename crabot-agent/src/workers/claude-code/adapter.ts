@@ -51,7 +51,7 @@ import { AsyncMutex } from '../async-mutex.js'
 import { writeMetaAtomic, maxSeqOnDisk, latestModifiedMs } from '../meta-store.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed, installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
-import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
+import { assertOriginalExternalStop } from '../execution-policy.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { workspaceGitBridgeEnv } from '../workspace-git-capability.js'
@@ -1507,7 +1507,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       return chunk ? { kind: 'headless_text', text: chunk } : { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
-    if (history || externalExecutionRestriction(this.implId)) {
+    if (history || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
       const final = await readFinalTerminalSnapshot(dir, h.seq)
       await history?.verify()
       return final ? { kind: 'final_terminal', ...final } : { kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' }
@@ -1679,8 +1679,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     return { events, nextCursor: { offset: consumed } }
   }
 
-  private nativeHistoryForRead(h: IncarnationHandle) {
-    const original = externalExecutionRestriction(this.implId) ? this.deps.readOriginalNativeHistory ?? null : undefined
+  private async nativeHistoryForRead(h: IncarnationHandle) {
+    const original = await TmuxDriver.originalRestriction(this.tmux, this.implId, h) ? this.deps.readOriginalNativeHistory ?? null : undefined
     return nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq), original)
   }
 
@@ -1857,10 +1857,10 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   async kill(h: IncarnationHandle): Promise<void> {
     this.assertActive()
     const key = instanceKey(h)
-    const restricted = !!externalExecutionRestriction(this.implId)
+    const restricted = !!await TmuxDriver.originalRestriction(this.tmux, this.implId, h)
     const runtime = restricted ? this.runtimes.get(key) : await this.ensureRuntime(h)
     await this.getMutex(h.worker_id).run(async () => {
-      if (restricted || externalExecutionRestriction(this.implId)) {
+      if (restricted || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
         assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
           && Boolean(runtime?.headlessChild))
       }

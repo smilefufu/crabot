@@ -240,6 +240,23 @@ it.each(['builtin', 'codex'] as const)('retains startup reconciliation for %s in
   expect(adapter.state).toHaveBeenCalledOnce()
 })
 
+it.each(['codex', 'claude-code'] as const)('does not probe or signal a personal %s lacking the original process proof', async impl => {
+  vi.mocked(protection.requiresManagedSystemExecution).mockReturnValue(false)
+  vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+  const { harness, ledger, adapter } = await fixture(impl, 'running')
+  const before = (await ledger.findWorker(workerId))!.worker
+  expect(await harness.reconcileOnStartup()).toMatchObject({ revived: [], unchanged: [workerId] })
+  await harness.reconcileNativeActivityOnStartup()
+  await harness.sweepLiveness()
+  await harness.reconcileContinuationCandidates(managerKey, { manager_key: managerKey, objectives: [], archive: [] })
+  await expect(harness.queryWorker(workerId, 'old session')).rejects.toThrow(/进程身份/)
+  await expect(harness.requestWorkerInterrupt(workerId)).rejects.toThrow(/进程身份/)
+  expect((await ledger.findWorker(workerId))!.worker).toEqual(before)
+  for (const method of ['state', 'readTrace', 'listSubagents', 'lastActivityAt', 'fork', 'resume', 'interrupt', 'kill'] as const) {
+    expect(adapter[method], method).not.toHaveBeenCalled()
+  }
+})
+
 it('keeps unqualified personal workers out of recovery and points their owner to the instance after an unverified stop', async () => {
   vi.mocked(protection.requiresManagedSystemExecution).mockReturnValue(false)
   vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')

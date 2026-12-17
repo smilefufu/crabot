@@ -6,7 +6,7 @@ import { captureWorkspaceRelocationWorkers, assertWorkspaceRelocationWorkersCurr
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
 import { assertExecutionProtection, assertHostExecutionAllowed, ExecutionProtectionError } from '../../engine/execution-protection.js'
 import { projectWorkspaceExecution } from './workspace-execution.js'
-import { executionAdmission, externalExecutionRestriction } from '../execution-policy.js'
+import { executionAdmission, externalExecutionRestriction, originalExecutionRestriction } from '../execution-policy.js'
 import { sha256CanonicalJson, RuntimeRpcError } from 'crabot-shared'
 import { parseVerifyManagedCodexWorkerParams, type VerifyManagedCodexWorkerParams,
   type VerifyManagedCodexWorkerResult } from 'crabot-shared/dist/admin-managed-codex-approval.js'
@@ -2708,6 +2708,18 @@ export class WorkerHarness {
     return queued
   }
 
+  private originalRestriction(handle: IncarnationHandle) {
+    return originalExecutionRestriction(handle.impl, async () => {
+      const owner = this.deps.getPersonalWorkerPresences?.()
+      return !!owner && await owner.verifiesOriginal(handle) && this.deps.getPersonalWorkerPresences?.() === owner
+    })
+  }
+
+  private async requireOriginalCarrier(handle: IncarnationHandle): Promise<void> {
+    const restriction = await this.originalRestriction(handle)
+    if (restriction) throw new WorkerProtectionRefusal(new Error('EXECUTION_POLICY_UNSUPPORTED'), restriction)
+  }
+
   private usesPersonalCarrier(handle: Pick<IncarnationHandle, 'impl' | 'incarnation_id'>): boolean {
     if (handle.impl === 'builtin') return false
     if (handle.incarnation_id && this.personalSessions.has(handle.incarnation_id)) return true
@@ -2878,6 +2890,7 @@ export class WorkerHarness {
       }
       if (authorize) await authorize()
       await this.assertWorkerExecutionPolicy(handle.worker_id, handle.impl)
+      await this.requireOriginalCarrier(handle)
       this.assertSynchronousInputDeadline(delivery?.deadline_at ? Date.parse(delivery.deadline_at) : undefined, delivery?.delivery_id)
       if (this.usesPersonalCarrier(handle)) throw new PersonalExternalInputFailure('not_delivered')
       onDispatch?.('entered')
@@ -5155,6 +5168,7 @@ export class WorkerHarness {
       const adapter = this.deps.adapters.get(mainline.impl)
       if (!adapter?.respondToUi) throw new Error(`worker impl '${mainline.impl}' does not support UI responses`)
       await this.assertWorkerExecutionPolicy(workerId, mainline.impl)
+      await this.requireOriginalCarrier(handleForIncarnation(workerId, mainline))
       const acceptedAt = this.deps.now()
       const operation = await this.controlOperationStore.create({
         worker_id: workerId,
@@ -5558,6 +5572,7 @@ export class WorkerHarness {
     baselineUnobserved = false,
   ): Promise<void> {
     if (!h.incarnation_id || externalExecutionRestriction(h.impl)) return
+    if (await this.originalRestriction(h)) return
     const adapter = this.deps.adapters.get(h.impl)
     if (!adapter?.readTrace) return
     const observed = !baselineUnobserved || await this.nativeActivityStore.hasCursor(h.worker_id, h.incarnation_id)
@@ -5976,6 +5991,7 @@ export class WorkerHarness {
         const adapter = this.deps.adapters.get(incarnation.impl)
         if (!adapter) { fact = 'unknown'; continue }
         if (incarnation.state === 'exited' && incarnation.impl !== 'builtin') continue
+        if (await this.originalRestriction(handleForIncarnation(worker.worker_id, incarnation))) return 'unknown'
         if (incarnation.state === 'running'
           || (incarnation.state !== 'exited' && await adapter.state(handleForIncarnation(worker.worker_id, incarnation)) === 'running')) {
           fact = 'running'; break
@@ -6960,6 +6976,7 @@ export class WorkerHarness {
         if (!mainline || !isExecutableIncarnation(mainline) || mainline.state !== 'running') continue
         const impl = mainline.impl
         if (externalExecutionRestriction(impl)) continue
+        if (await this.originalRestriction(handleForIncarnation(worker.worker_id, mainline))) continue
         const adapter = this.deps.adapters.get(impl)
         // 不实现 `lastActivityAt` 的实现不参与活性巡检(协议 §6.1),这里是它的**唯一**落点。
         if (!adapter?.lastActivityAt) continue
@@ -7099,6 +7116,8 @@ export class WorkerHarness {
       const mainline = mainlineIncarnation(worker)
       // Probing can rebuild a native session. Keep legacy facts for precise stop, not revival.
       if (mainline && isExecutableIncarnation(mainline) && externalExecutionRestriction(mainline.impl)) return 'unchanged'
+      if (mainline && isExecutableIncarnation(mainline)
+        && await this.originalRestriction(handleForIncarnation(workerId, mainline))) return 'unchanged'
 
       if (this.deps.requestGuard) await this.deps.requestGuard().load(workerId)
       else if (worker.origin.request || (await this.contextStore.read(workerId))?.request) throw new Error('CAPABILITY_UNKNOWN: Worker request guard unavailable')
@@ -7444,6 +7463,7 @@ export class WorkerHarness {
   ): Promise<WorkerControlOperation> {
     this.assertSynchronousInputDeadline(options?.inputDeadline?.deadlineAt, options?.inputDeadline?.deliveryId)
     if (kind === 'interrupt') assertWorkerCarrierProtection(incarnation.impl)
+    if (kind === 'interrupt') await this.requireOriginalCarrier(handleForIncarnation(worker.worker_id, incarnation))
     if (!incarnation.incarnation_id) throw new Error(`worker ${worker.worker_id} incarnation has no stable identity`)
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) throw new Error(`worker adapter unavailable: ${incarnation.impl}`)
@@ -7472,6 +7492,7 @@ export class WorkerHarness {
       const handle = handleForIncarnation(worker.worker_id, incarnation)
       if (kind === 'interrupt') {
         assertWorkerCarrierProtection(incarnation.impl)
+        await this.requireOriginalCarrier(handle)
         if (!adapter.interrupt) throw new Error(`worker impl '${incarnation.impl}' does not support interrupt`)
         await adapter.interrupt(handle)
       } else {
@@ -7604,6 +7625,10 @@ export class WorkerHarness {
     if (operation.kind !== 'stop') {
       const restriction = externalExecutionRestriction(incarnation.impl)
       if (restriction) return this.settleControlOperation(current, 'unknown', restriction)
+    }
+    if (!confirmed?.has(operation.incarnation_id)) {
+      const originalFailure = await this.originalRestriction(handleForIncarnation(operation.worker_id, incarnation))
+      if (originalFailure) return this.settleControlOperation(current, 'unknown', originalFailure)
     }
     const adapter = this.deps.adapters.get(incarnation.impl)
     if (!adapter) return this.settleControlOperation(current, 'unknown', `worker adapter unavailable: ${incarnation.impl}`)
@@ -7906,6 +7931,7 @@ export class WorkerHarness {
       if (found.worker.task.status === 'closed') throw new TaskCancelledError(workerId)
       const incarnation = requireExecutableIncarnation(requireMainlineIncarnation(found.worker))
       await this.assertWorkerExecutionPolicy(workerId, incarnation.impl)
+      await this.requireOriginalCarrier(handleForIncarnation(workerId, incarnation))
       if (opts?.authorize) await opts.authorize()
       this.deps.personalTasks?.checkPressure()
       const queryId = randomUUID()

@@ -106,6 +106,26 @@ describe('ActivationRegistry（P6-B §6）', () => {
     expect(() => registry.listStatus()).toThrow(/not initialized/i)
   })
 
+  it('rechecks configured personal tools instead of inheriting a deployment refusal', async () => {
+    const selected = vi.spyOn(protection, 'installedPersonalExecutionPlatform').mockReturnValue('darwin')
+    vi.spyOn(protection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    const registry = new ActivationRegistry(dir)
+    const codex = fakeAdapter('codex', { installed: true, activated: true }, [{ ...EXISTING_HOST_TRANSLATOR, translator_id: 'codex-existing-host-v1' }])
+    const claude = fakeAdapter('claude-code', { installed: false, activated: false }, [EXISTING_HOST_TRANSLATOR])
+    const detect = vi.spyOn(codex, 'detect')
+    registry.setAdapters(new Map([['codex', codex], ['claude-code', claude]]))
+    await registry.applyRuntimeConfig(runtimeConfig({
+      codex: { enabled: true, connection: { mode: 'existing_host' } },
+      'claude-code': { enabled: true, connection: { mode: 'existing_host' } },
+    }))
+    expect(registry.getStatus('codex').ready).toBe(true)
+    expect(registry.getStatus('claude-code').ready).toBe(false)
+    selected.mockImplementation(() => { throw Error('unverified installation') })
+    await registry.refresh()
+    expect(registry.getStatus('codex')).toMatchObject({ ready: false, execution_restriction: expect.any(String) })
+    expect(detect).toHaveBeenCalledOnce()
+  })
+
   it('builtin ready 要求 enabled + model slot 可解析；CLI disabled → not ready 且 installed 不算 ready', async () => {
     const registry = new ActivationRegistry(dir)
     registry.setAdapters(new Map([

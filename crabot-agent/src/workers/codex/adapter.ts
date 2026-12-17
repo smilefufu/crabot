@@ -43,7 +43,7 @@ import { homedir, tmpdir } from 'os'
 import { execFile } from 'child_process'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed, installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
-import { assertOriginalExternalStop, externalExecutionRestriction } from '../execution-policy.js'
+import { assertOriginalExternalStop } from '../execution-policy.js'
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
 import { promisify } from 'util'
@@ -2210,7 +2210,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       return chunk ? { kind: 'headless_text', text: chunk } : { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
-    if (history || externalExecutionRestriction(this.implId)) {
+    if (history || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
       const held = this.runtimes.get(instanceKey(h))
       if (!history && h.impl === this.implId && h.incarnation_id && held?.incarnation_id === h.incarnation_id
         && held.managedSession?.thread_id === h.session_ref && held.managedObservation?.output) {
@@ -2407,7 +2407,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     // 持久化)重新推导出 rolloutPath(见 findRolloutFileBySessionId),readTrace 因此也能在
     // 无常驻 runtime 时工作。
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq),
-      externalExecutionRestriction(this.implId) && !this.deps.managedTerminal && !this.managedSession ? this.deps.readOriginalNativeHistory ?? null : undefined)
+      await TmuxDriver.originalRestriction(this.tmux, this.implId, h) && !this.deps.managedTerminal && !this.managedSession ? this.deps.readOriginalNativeHistory ?? null : undefined)
     let filePath: string
     let scope: ManagedNativeScope | undefined
     if (historical) {
@@ -2537,10 +2537,10 @@ export class CodexWorkerAdapter implements WorkerAdapter {
   async kill(h: IncarnationHandle): Promise<void> {
     this.assertActive()
     const key = instanceKey(h)
-    const restricted = !!externalExecutionRestriction(this.implId)
+    const restricted = !!await TmuxDriver.originalRestriction(this.tmux, this.implId, h)
     const runtime = restricted ? this.runtimes.get(key) : await this.ensureRuntime(h)
     await this.getMutex(h.worker_id).run(async () => {
-      if (restricted || externalExecutionRestriction(this.implId)) {
+      if (restricted || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
         assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
           && Boolean(runtime?.headlessClient || runtime?.managedSession || runtime?.managedTerminal))
       }
@@ -2604,8 +2604,8 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     return { fork: this.appServerForkSupported, revive: true, goalMode: false, subagent: this.appServerSubagentSupported, structuredTrace: true }
   }
 
-  private assertChildReadAllowed(): void {
-    const restriction = externalExecutionRestriction(this.implId)
+  private async assertChildReadAllowed(h: IncarnationHandle): Promise<void> {
+    const restriction = await TmuxDriver.originalRestriction(this.tmux, this.implId, h)
     if (restriction) throw new RuntimeRpcError('NOT_READY', restriction)
   }
 
@@ -2613,7 +2613,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     sessionId: string; workspaceRoot: string; codexHome: string; verify?: () => Promise<void>
   } | undefined> {
     if (this.managedSession) throw new CapabilityNotSupportedError('codex', 'subagent')
-    this.assertChildReadAllowed()
+    await this.assertChildReadAllowed(h)
     const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory,
       () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
     if (historical) {
@@ -2642,7 +2642,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const env = await this.buildEnv({ CODEX_HOME: context.codexHome })
     await context.verify?.()
     const command = `${resolved.cmd}${context.verify ? ' -c features.plugins=false -c features.recommended_plugins=false' : ''} app-server --stdio`
-    this.assertChildReadAllowed()
+    await this.assertChildReadAllowed(h)
     const client = new CodexAppServerClient({ command, cwd: context.workspaceRoot, env })
     const deadlineAt = new Date(Date.now() + 10_000).toISOString()
     try {
@@ -2677,7 +2677,7 @@ export class CodexWorkerAdapter implements WorkerAdapter {
     const env = await this.buildEnv({ CODEX_HOME: context.codexHome })
     await context.verify?.()
     const command = `${resolved.cmd}${context.verify ? ' -c features.plugins=false -c features.recommended_plugins=false' : ''} app-server --stdio`
-    this.assertChildReadAllowed()
+    await this.assertChildReadAllowed(h)
     const client = new CodexAppServerClient({ command, cwd: context.workspaceRoot, env })
     const deadlineAt = new Date(Date.now() + 10_000).toISOString()
     try {

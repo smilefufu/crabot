@@ -76,6 +76,10 @@ it('admits only one winner across sessions, counts idle children after restart a
   expect(isWorkerRetirable({ ...occupied, task: { ...occupied.task, status: 'closed' } }, Infinity)).toBe(false)
   ledger = new LedgerStore(directory)
   owner = new PersonalWorkerPresences(ledger, current)
+  const handle = { worker_id: 'a', incarnation_id: occupied.external_presences![0].incarnation_id, impl: 'codex' as const, seq: 1, session_ref: 'test' }
+  expect(await owner.verifiesOriginal(handle)).toBe(true)
+  expect(await owner.verifiesOriginal({ ...handle, worker_id: 'b' })).toBe(false)
+  expect(await owner.verifiesOriginal({ ...handle, impl: 'claude-code' })).toBe(false)
   await expect(launch('a')).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
   await stop(first)
   await launch('b')
@@ -286,6 +290,10 @@ it.skipIf(process.platform === 'win32' || !tmuxAvailable)('uses only the registe
     const target = await driver.readProcessCarrier(name)
     owner = new PersonalWorkerPresences(ledger, current, driver)
     expect(await driver.isAlive(name)).toBe(true)
+    const handle = { ...id, seq: 1, session_ref: 'original' }
+    expect(await owner.verifiesOriginal(handle)).toBe(true)
+    expect(await owner.verifiesOriginal({ ...handle, incarnation_id: randomUUID() })).toBe(false)
+    expect(await owner.verifiesOriginal({ ...handle, seq: 2 })).toBe(false)
     await driver.sendText(name, 'original question')
     await driver.sendKeys(name, ['1', ';', 'Enter'])
     await vi.waitFor(async () => expect((await driver.capturePane(name)).text).toContain('original question'))
@@ -298,6 +306,7 @@ it.skipIf(process.platform === 'win32' || !tmuxAvailable)('uses only the registe
     expect(replacement.pane_id).toBe(target.pane_id)
     expect(replacement.session_id).toBe(target.session_id)
     await expect(driver.isAlive(name)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
+    await expect(owner.verifiesOriginal(handle)).rejects.toMatchObject({ code: 'OUTCOME_UNKNOWN' })
     // The second driver models a replacement between OS verification and the tmux command.
     for (const actor of [driver, new TmuxDriver({ privateScope, original: async () => target })]) {
       await expect(actor.pasteText(name, 'not for this user')).rejects.toThrow()

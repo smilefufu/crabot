@@ -5,6 +5,7 @@ import { RuntimeRpcError, type WorkerProcessIdentity } from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex.js'
 import type { TmuxDriver, TmuxProcessCarrier } from '../tmux/driver.js'
 import type { LedgerStore } from './ledger-store.js'
+import type { IncarnationHandle } from '../types.js'
 import type { LedgerWorker, ManagerKey } from './ledger-types.js'
 
 type Presence = NonNullable<LedgerWorker['external_presences']>[number]
@@ -80,6 +81,31 @@ export class PersonalWorkerPresences {
   // Read pre-existing terminal records before publishing a placeholder for a new first delivery.
   async restore(): Promise<void> {
     if (!this.loaded) await this.mutex.run(() => this.load())
+  }
+
+  /** Match the exact registered incarnation, then verify its live kernel identity or its proved exit. */
+  async verifiesOriginal(handle: IncarnationHandle): Promise<boolean> {
+    const id = handle.incarnation_id
+    if (!id) return false
+    await this.restore()
+    const entry = this.entries.get(id)
+    const target = entry?.record.carrier
+    if (!entry || !target || entry.worker !== handle.worker_id || entry.record.impl !== handle.impl) return false
+    const saved = await this.ledger.findWorker(handle.worker_id)
+    const receipt = saved?.worker.external_presences?.find(item => item.incarnation_id === id)
+    if (saved?.managerKey !== entry.manager || !isDeepStrictEqual(receipt, entry.record)) return false
+    await this.verify()
+    let confirmed: boolean
+    if (target.kind === 'tmux') {
+      if (target.session_name !== `crabot-w-${handle.worker_id}-${handle.seq}`) return false
+      confirmed = !!await this.verifiedTerminal(target.session_name) || await confirmedExit(target, this.terminal)
+    } else {
+      const api = identity()
+      confirmed = api.isProcessExited(target.process.pid)
+        ? await confirmedExit(target)
+        : api.sameProcess(target.process, originalProcess(target.process.pid, target.process.parent))
+    }
+    return confirmed && this.entries.get(id) === entry && entry.record.carrier === target
   }
 
   // Do not charge a same-name replacement to the old Worker, or mistake a failed probe for exit.

@@ -31,18 +31,21 @@ test('user still checks the original host permission gate; this does not activat
   expect(executionAdmission('codex', permissions).status).toBe('blocked');expect(assertHostExecutionAllowed).toHaveBeenCalledOnce()
 })
 
-test.each(['linux', 'darwin', 'win32'] as const)('an installed %s personal instance refuses an external host carrier before checking ordinary host access', platform => {
+test.each(['linux', 'darwin', 'win32'] as const)('verified %s personal execution keeps the original host and business gates', platform => {
   vi.mocked(requiresManagedSystemExecution).mockReturnValue(false)
   vi.mocked(installedPersonalExecutionPlatform).mockReturnValue(platform)
   for (const impl of ['codex', 'claude-code'] as const) {
-    expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('只有指定工具能取得本次授权信息')] })
-    const detail = executionAdmission(impl, permissions).reasons.join(' ')
-    if (impl === 'claude-code') {
-      expect(detail).toMatch(/Bash.*文件工具.*MCP/)
-      if (platform === 'win32') expect(detail).toContain('WSL2')
-    } else expect(detail).toMatch(/工作区.*读取.*联网.*MCP/)
-    expect(() => assertExecutionPolicy(impl, permissions, true)).toThrow(/EXECUTION_POLICY_UNSUPPORTED/)
+    expect(executionAdmission(impl, permissions, platform)).toEqual({ status: 'allowed', reasons: [] })
+    expect(() => assertExecutionPolicy(impl, permissions, true)).not.toThrow()
+    expect(executionAdmission(impl).status).toBe('unknown')
+    const limited = { ...permissions, storage: { workspace_path: '/project', access: 'readwrite' as const } }
+    expect(executionAdmission(impl, limited, platform).status).toBe('blocked')
+    const revoked = { ...permissions, tool_access: { ...permissions.tool_access, shell: false } }
+    expect(() => assertExecutionPolicy(impl, revoked)).toThrow(/EXECUTION_POLICY_UNSUPPORTED/)
+    vi.mocked(assertHostExecutionAllowed).mockImplementationOnce(() => { throw Error('installation changed') })
+    expect(executionAdmission(impl, permissions).status).toBe('blocked')
+    vi.mocked(installedPersonalExecutionPlatform).mockImplementationOnce(() => { throw Error('binding lost') })
+    expect(executionAdmission(impl, permissions)).toMatchObject({ status: 'blocked', reasons: [expect.stringContaining('部署模式无法核验')] })
   }
   expect(executionAdmission('builtin', permissions)).toEqual({ status: 'allowed', reasons: [] })
-  expect(assertHostExecutionAllowed).not.toHaveBeenCalled()
 })

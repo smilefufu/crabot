@@ -18,6 +18,8 @@ import type { WorkerProcessIdentity } from 'crabot-shared'
 import { isTerminalControlKey } from 'crabot-shared/dist/terminal-control-key.js'
 import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
+import { originalExecutionRestriction } from '../execution-policy.js'
+import type { IncarnationHandle, WorkerImplId } from '../types.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import {
   appendTmuxControlDiagnostic,
@@ -107,6 +109,16 @@ export class TmuxDriver {
     if (!Number.isFinite(this.commandTimeoutMs) || this.commandTimeoutMs <= 0) {
       throw new Error('TmuxDriver commandTimeoutMs must be a positive finite number')
     }
+  }
+
+  static originalRestriction(terminal: TmuxDriver, impl: WorkerImplId, handle: IncarnationHandle) {
+    return originalExecutionRestriction(impl, async () => {
+      if (handle.impl !== impl || !handle.incarnation_id) return false
+      const name = `crabot-w-${handle.worker_id}-${handle.seq}`
+      // The original owner checks the live server, pane, PID, start time and account.
+      const verified = await terminal.original?.(name)
+      return verified?.session_name === name
+    })
   }
 
   async available(): Promise<boolean> {

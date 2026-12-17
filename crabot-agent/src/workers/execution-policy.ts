@@ -5,19 +5,27 @@ import type { ResolvedPermissions } from '../types.js'
 import type { IncarnationHandle, WorkerImplId } from './types.js'
 import { assertHostExecutionAllowed, installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../engine/execution-protection.js'
 
-export function externalExecutionRestriction(impl: WorkerImplId): string | undefined {
-  if (impl === 'builtin') return
+function deployment(impl: WorkerImplId): { restriction?: string; personal?: NodeJS.Platform } {
+  if (impl === 'builtin') return {}
   try {
-    if (requiresManagedSystemExecution()) return '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
-    const platform = installedPersonalExecutionPlatform()
-    if (platform) {
-      const coverage = impl === 'codex'
-        ? 'Codex 的工作区写保护仍可能允许读取其他目录，命令联网与 MCP 的权限须分别核验。'
-        : (platform === 'win32' ? 'Claude Code 在 Windows 上使用 Bash 沙盒需要 WSL2。' : 'Claude Code 的 Bash 沙盒限制命令写入和联网。')
-          + '内置文件工具、钩子及本地 MCP 使用各自的权限。'
-      return '暂时无法确认只有指定工具能取得本次授权信息。请使用内置 Worker。' + coverage
-    }
-  } catch { return '部署模式无法核验，外部 Worker 暂不可用。' }
+    if (requiresManagedSystemExecution()) return { restriction: '本版本 system mode 只支持内置 Worker，不提供外部执行器。' }
+    return { personal: installedPersonalExecutionPlatform() }
+  } catch { return { restriction: '部署模式无法核验，外部 Worker 暂不可用。' } }
+}
+
+export function externalExecutionRestriction(impl: WorkerImplId): string | undefined {
+  return deployment(impl).restriction
+}
+
+// Installation eligibility alone never grants control over an old process.
+export async function originalExecutionRestriction(impl: WorkerImplId, verify: () => Promise<boolean>): Promise<string | undefined> {
+  const { restriction, personal } = deployment(impl)
+  if (!personal) return restriction
+  try {
+    if (await verify() && deployment(impl).personal === personal) return
+  } catch { /* Missing or replaced original: retain ownership and do not signal. */ }
+  const system = personal === 'darwin' ? 'macOS' : personal === 'win32' ? 'Windows' : 'Linux'
+  return `无法核实 ${system} 上原外部 Worker 的进程身份。已保留原记录和占用，请在管理后台查看状态。`
 }
 
 export function assertOriginalExternalStop(impl: WorkerImplId, handle: IncarnationHandle,
