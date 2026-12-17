@@ -5,7 +5,7 @@ import type {
 } from 'crabot-shared/dist/personal-external-worker.js'
 import { installedWorkerOpen, type InstalledWorkerCarrier, type InstalledWorkerTaskReader } from './user-external-worker-originals.js'
 import type { UserExternalWorkerControl } from './user-external-worker-control.js'
-import type { OriginalWorkerPermissionRead, VerifyPersonalWorkerSource } from './user-external-worker-private-check.js'
+import type { OriginalWorkerPermissionRead, VerifyPersonalWorkerSource, VerifiedWorkerConnection } from './user-external-worker-private-check.js'
 import type { UserExternalWorkerPresence, UserExternalWorkerPresenceOwner } from './user-external-worker-presence.js'
 
 type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
@@ -27,7 +27,8 @@ export interface PersonalExternalWorkerOrigin {
   permissionRead(request: PersonalExternalWorkerRequest, signal: AbortSignal): Promise<OriginalWorkerPermissionRead>
   claimOpen(signal: AbortSignal): Promise<void>
   claimInput(deliveryId: string, text: string, signal: AbortSignal): Promise<void>
-  launch(presence: Readonly<UserExternalWorkerPresence>, verify: Verify, signal: AbortSignal): Promise<PersonalExternalWorkerNativeSession>
+  launch(presence: Readonly<UserExternalWorkerPresence>, verify: Verify, signal: AbortSignal,
+    connection?: VerifiedWorkerConnection['connection']): Promise<PersonalExternalWorkerNativeSession>
 }
 
 interface Session {
@@ -174,10 +175,14 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
     const abort = new AbortController(), signal = abort.signal
     this.preparing.set(abort, owner)
     let entry: Session | undefined
+    let connection: VerifiedWorkerConnection | void
     try {
       const origin = await this.resolveOpen(request, signal)
       let permission: OriginalWorkerPermissionRead | undefined
-      const { check, verify } = this.guard(origin, signal, current, workAllowed, () => permission)
+      const { check, verify } = this.guard(origin, signal, () => {
+        current()
+        connection?.current()
+      }, workAllowed, () => permission)
       await verify()
       check()
       permission = await origin.permissionRead(request, signal)
@@ -202,8 +207,9 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
       this.preparing.delete(abort)
       entry = { id, owner, presence, origin, abort, inFlight: true, dispatchAttempted: false, stopAttempted: false }
       this.sessions.set(id, entry)
-      await verifySource('claim', permission, signal)
+      connection = await verifySource('claim', permission, signal, presence)
       check()
+      if (!!permission.provider !== !!connection || (connection && connection.presence_id !== presence.presence_id)) throw denied()
       await origin.claimOpen(signal)
       await verify()
       check()
@@ -223,13 +229,15 @@ export class UserExternalWorkerExecutionOwner implements UserExternalWorkerContr
         entry = undefined
         throw unknown()
       }
-      entry.native = await origin.launch(Object.freeze({ ...presence, phase: 'dispatching' }), verify, signal)
+      entry.native = await origin.launch(Object.freeze({ ...presence, phase: 'dispatching' }), verify, signal, connection?.connection)
+      connection = undefined
       await verify()
       check()
       const result = { session_id: id, session_ref: entry.native.session_ref,
         ...(entry.native.initial_input === undefined ? {} : { initial_input: entry.native.initial_input }) }
       return parsePersonalExternalWorkerResult(request, result)
     } catch (error) {
+      connection = undefined
       abort.abort()
       if (entry) {
         entry.inFlight = false

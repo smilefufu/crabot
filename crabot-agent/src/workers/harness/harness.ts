@@ -2744,7 +2744,12 @@ export class WorkerHarness {
           if (!isDeepStrictEqual(current.current, frame.current)) throw fail(false)
           const reply = await transport.permission({ kind: frame.current.kind, source: requestSourceFor(frame.source) }, challenge, deadline)
           if (!isDeepStrictEqual(reply.source, frame.current) || !isDeepStrictEqual((await verify()).current, frame.current)) throw fail(false)
-          if (action === 'claim') { claimed = true; original.entered?.() }
+          if (action === 'claim') {
+            await transport.connection(request.impl, challenge, deadline)
+            if (!isDeepStrictEqual((await verify()).current, frame.current)) throw fail(false)
+            claimed = true
+            original.entered?.()
+          }
         } catch (error) { denied = true; throw error }
       }, () => { sent = true; return transport.call(request, deadline) })
       if (!('session_id' in result) || result.session_id === originalSession?.sessionId) throw fail(true)

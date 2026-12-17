@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, type ConversationRequestSource } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
-import { OriginalWorkerRequestSources } from './user-external-worker-private-check.js'
-import type { PersonalExternalWorkerOrigin } from './user-external-worker-owner.js'
+import { OriginalWorkerRequestSources, type VerifiedWorkerConnection, type WorkerProvider } from './user-external-worker-private-check.js'
+import type { PersonalExternalWorkerNativeSession, PersonalExternalWorkerOrigin } from './user-external-worker-owner.js'
+import type { UserExternalWorkerPresence } from './user-external-worker-presence.js'
 
 type Open = Extract<PersonalExternalWorkerRequest, { operation: 'open' }>
 type Subjects = ConstructorParameters<typeof OriginalWorkerRequestSources>[2]
@@ -16,11 +17,20 @@ type Task = {
   initialReceipt?: { pending: boolean }
   permits(kind: 'group' | 'friend', current: unknown): boolean
 }
+type Policy = WorkerProvider | { mode: 'native_account' | 'existing_host'; revision: number }
+type Injection = { env: Record<string, string>; runtimeFiles?: Record<string, string> }
 export interface InstalledWorkerTaskReader {
+  connectionPolicy(impl: Open['impl'], signal: AbortSignal): Promise<Policy>
+  injection(impl: Open['impl'], mode: Policy['mode'], connection?: VerifiedWorkerConnection['connection']): Injection
   task(workerId: string, incarnationId: string, impl: Open['impl'], signal: AbortSignal, deliveryId?: string, derived?: Open): Promise<Task>
 }
 /** Binding a qualified carrier is read-only. Only its existing launch/claim methods may act on the original installation. */
-type BoundCarrier = Promise<Omit<PersonalExternalWorkerOrigin, 'permissionRead'>>
+type BoundCarrier = Promise<Omit<PersonalExternalWorkerOrigin, 'permissionRead' | 'launch'> & {
+  /** The fixed host must certify this account scope and the vendor-only credential boundary. */
+  verifyConnection(mode: Policy['mode'], signal: AbortSignal): Promise<void>
+  launch(presence: Readonly<UserExternalWorkerPresence>, verify: () => Promise<void>, signal: AbortSignal,
+    injection: Injection): Promise<PersonalExternalWorkerNativeSession>
+}>
 export type InstalledWorkerCarrier = ((request: Open, workspace: Task['workspace'], signal: AbortSignal) => BoundCarrier) & {
   /** This qualified native path must verify the original parent's native session and tree before acting. */
   bindContinuation?(request: Open, workspace: Task['workspace'], parent: NonNullable<Task['parent']>, signal: AbortSignal): BoundCarrier
@@ -43,6 +53,7 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
         && current.firstDeadlineAt > Date.now()
     }
     if (signal.aborted || !firstReady(first)) throw denied()
+    const policy = await reader.connectionPolicy(request.impl, signal)
     const workspace = structuredClone(first.workspace)
     let host: Awaited<BoundCarrier>
     if (derived) {
@@ -54,6 +65,10 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
     const permissions = new OriginalWorkerRequestSources(first.source, first.scope, first.permissionSources, (kind, current) => latest.permits(kind, current))
     async function reload(signal: AbortSignal, deliveryId?: string) {
       await host.verify(signal)
+      if (nativeRef === undefined) {
+        if (!isDeepStrictEqual(policy, await reader.connectionPolicy(request.impl, signal))) throw denied()
+        await host.verifyConnection(policy.mode, signal)
+      }
       const current = await read(signal, deliveryId)
       if (signal.aborted || current.binding !== first.binding || current.firstDeadlineAt !== first.firstDeadlineAt) throw denied()
       if (current.phase === 'active' && current.sessionRef !== nativeRef) throw denied()
@@ -79,7 +94,8 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
         if (operation.operation === 'open' && isDeepStrictEqual(operation, request)) {
           const current = await reload(signal, derived ? undefined : firstId)
           if (!firstReady(current)) throw denied()
-          return { sources: permissions, deadlineAt: first.firstDeadlineAt }
+          return { sources: permissions, deadlineAt: first.firstDeadlineAt,
+            ...(policy.mode === 'admin_provider' ? { provider: policy } : {}) }
         }
         if (request.source.kind === 'fork' || operation.operation !== 'input' || operation.delivery_id === firstId) throw denied()
         const current = await reload(signal, operation.delivery_id)
@@ -101,10 +117,15 @@ export function installedWorkerOpen(reader: InstalledWorkerTaskReader, carrier: 
         checkedInput = undefined
         await host.claimInput(id, text, signal)
       },
-      launch: async (presence, verify, signal) => {
-        const session = await host.launch(presence, verify, signal)
-        nativeRef = session.session_ref
-        return session
+      launch: async (presence, verify, signal, connection) => {
+        const injection = reader.injection(request.impl, policy.mode, connection)
+        try {
+          const session = await host.launch(presence, verify, signal, injection)
+          nativeRef = session.session_ref
+          return session
+        } finally {
+          for (const name of Object.keys(injection.env)) delete injection.env[name]
+        }
       },
     }
   }

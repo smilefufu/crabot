@@ -3,7 +3,9 @@ import path from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, sha256CanonicalJson } from 'crabot-shared'
 import type { PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
-import type { IncarnationRef, WorkerWorkspaceGitContext } from './types.js'
+import { findTranslator } from './connections/registry.js'
+import type { ResolvedWorkerConnection } from './connections/types.js'
+import type { IncarnationRef, WorkerWorkspaceGitContext, WorkerConnectionConfig } from './types.js'
 import type { ExecutableIncarnation, LedgerWorker } from './harness/ledger-types.js'
 import type { WorkerQueryReceipt } from './harness/query-receipt-store.js'
 import { createWorkspaceMaintenanceFileAccess, sameIdentity, version } from '../core/workspace-maintenance-files.js'
@@ -114,6 +116,30 @@ export class PersonalExternalWorkerOriginals {
       if (!path.isAbsolute(this.root) || fs.realpathSync(this.root) !== this.root) throw denied()
       this.identity = version(files.owned(this.root, true))
     } catch { throw denied() }
+  }
+
+  /** Read only the original Admin's non-secret policy. Never initialize or repair it from Core. */
+  async connectionPolicy(impl: Tool, signal: AbortSignal): Promise<WorkerConnectionConfig & { revision: number }> {
+    return this.withOriginals(signal, async original => {
+      const config = JSON.parse(original('admin', 'config', 'worker-implementations.json'))
+      const policy = config?.implementations?.[impl], connection = policy?.connection as WorkerConnectionConfig | undefined
+      if (!Number.isSafeInteger(config?.revision) || config.revision < 1 || policy?.enabled !== true || !connection) throw denied()
+      const revision: number = config.revision
+      if (connection.mode === 'native_account' || connection.mode === 'existing_host') {
+        if (Object.keys(connection).length !== 1) throw denied()
+        return { mode: connection.mode, revision }
+      }
+      if (connection.mode !== 'admin_provider' || Object.keys(connection).sort().join(',') !== 'mode,model_id,provider_id'
+        || typeof connection.provider_id !== 'string' || !connection.provider_id
+        || typeof connection.model_id !== 'string' || !connection.model_id) throw denied()
+      return { mode: connection.mode, revision, provider_id: connection.provider_id, model_id: connection.model_id }
+    })
+  }
+
+  injection(impl: Tool, mode: WorkerConnectionConfig['mode'], connection?: ResolvedWorkerConnection) {
+    const translator = findTranslator(impl, mode)
+    if (!translator || (mode === 'admin_provider') !== !!connection) throw denied()
+    return translator.buildInjection({ connection })
   }
 
   async task(workerId: string, incarnationId: string, impl: Tool, signal: AbortSignal, deliveryId?: string, derived?: Open) {

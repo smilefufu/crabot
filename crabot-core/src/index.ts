@@ -1173,7 +1173,7 @@ export class ModuleManager {
     const agent = this.modules.get('crabot-agent'), peer = this.runtimePeers.get(child)
     const admin = this.modules.get('admin-web'), adminChild = this.processes.get('admin-web')
     const adminPeer = adminChild && this.runtimePeers.get(adminChild)
-    return async (action, permission, signal) => {
+    return async (action, permission, signal, presence) => {
       if (!agent || !peer || !admin || !adminChild || !adminPeer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
       const verifyAdmin = this.protectedChildRuntime('admin-web', adminChild).assertCurrent
       const assertPeers = () => {
@@ -1184,10 +1184,10 @@ export class ModuleManager {
           throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台已经换代。')
         }
       }
-      await this.personalWorkerSources.verify(request, action, permission, { child, bearer, adminPort: admin.port, current: assertPeers,
+      return this.personalWorkerSources.verify(request, action, permission, { child, bearer, adminPort: admin.port, current: assertPeers,
         readAdmin: (call, timeout) => adminPeer.call(call, timeout),
         askAgent: (params, timeout) => peer.call({ target: agent.port, source: 'module-manager', method: 'verify_user_external_worker_source', params }, timeout),
-      }, signal)
+      }, signal, presence)
     }
   }
 

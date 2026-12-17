@@ -12,6 +12,7 @@ import type { WorkerRequestGuard } from './harness/request-guard.js'
 import type { PersonalExternalWorkerSources } from './personal-external-source.js'
 
 export interface PersonalExternalWorkerTransport {
+  connection(impl: 'codex' | 'claude-code', challengeId: string, deadline: number): Promise<void>
   permission(params: ResolveRequestPermissionSourceParams, challengeId: string, deadline: number): Promise<ResolveRequestPermissionSourceResult>
   call(request: PersonalExternalWorkerRequest, deadline: number): Promise<PersonalExternalWorkerResult>
 }
@@ -64,6 +65,8 @@ export async function openPersonalExternalSpawn(
       if (!reply || !isDeepStrictEqual(reply.source, frame.current)) throw new RuntimeRpcError('FORBIDDEN', '原派工权限已变化。')
       await verifyOriginal(original)
       if (action === 'claim') {
+        await transport.connection(impl, challenge, deadline)
+        await verifyOriginal(original)
         const created = now()
         const receipt = await receipts.create({
           delivery_id, worker_id, manager_key: frame.request.manager_key, raw: false, text_preview: spec.prompt,

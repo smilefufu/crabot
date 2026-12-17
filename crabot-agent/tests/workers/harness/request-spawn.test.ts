@@ -59,7 +59,7 @@ describe('request spawn binds before any carrier side effect', () => {
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
 
-  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed','pending-manager-notice'] as const)(
+  it.each(['accepted', 'pending_in_ui', 'not_pasted', 'lost', 'revoked', 'selection-revoked', 'revoked-during-connection', 'close-unselected', 'full', 'false-full', 'expired', 'record-failed','pending-manager-notice'] as const)(
     'binds private first input to the real request, current authority and one original receipt: %s', async outcome => {
       const deps = (harness as any).deps
       deps.now = () => new Date(Date.now()).toISOString()
@@ -111,7 +111,13 @@ describe('request spawn binds before any carrier side effect', () => {
         return {session_id:nativeSession,session_ref:'original-native-reference',initial_input:{
           control_state:disposition==='accepted'?'running':'waiting_action', disposition}}
       })
-      const transport = {permission: permissions, call: (request:PersonalExternalWorkerRequest,deadline:number) => {
+      const claimConnection = vi.fn(async (impl: string, challenge: string) => {
+        expect(impl).toBe('codex')
+        expect(permissions.mock.calls.at(-1)?.[1]).toBe(challenge)
+        expect(await receipts.list(opens.at(-1)!.worker_id)).toEqual([])
+        if (outcome === 'revoked-during-connection') friend = null
+      })
+      const transport = {connection: claimConnection, permission: permissions, call: (request:PersonalExternalWorkerRequest,deadline:number) => {
         if (request.operation === 'open') deadlines.push(deadline)
         return callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'test-original',request,deadline)
       }}
@@ -166,9 +172,11 @@ describe('request spawn binds before any carrier side effect', () => {
         }
       }
       const operation = harness.spawnRequestWorker(p,caller)
+      const revokedBefore = outcome === 'revoked' || outcome === 'selection-revoked'
+      const revoked = revokedBefore || outcome === 'revoked-during-connection'
       const uncertain = outcome === 'lost' || outcome === 'false-full' || outcome === 'record-failed'
       if (uncertain) await expect(operation).rejects.toMatchObject({code:'OUTCOME_UNKNOWN'})
-      else if (outcome === 'revoked' || outcome === 'selection-revoked') await expect(operation).rejects.toThrow()
+      else if (revoked) await expect(operation).rejects.toThrow()
       else expect((await operation).worker.incarnations[0].session_ref).toBe('original-native-reference')
       expect(opens).toHaveLength(outcome === 'full' ? 2 : 1)
       if (outcome === 'full') {
@@ -182,8 +190,9 @@ describe('request spawn binds before any carrier side effect', () => {
       const [original] = await ledger.listAllWorkers()
       expect(original.worker.capacity_wait).toBeUndefined()
       const stored = await receipts.list(original.worker.worker_id)
-      expect(actionCounts).toHaveLength(outcome==='revoked' || outcome==='selection-revoked'?0:1)
-      if (outcome === 'revoked' || outcome === 'selection-revoked') expect(stored).toEqual([])
+      expect(claimConnection).toHaveBeenCalledTimes(revokedBefore ? 0 : 1)
+      expect(actionCounts).toHaveLength(revoked ? 0 : 1)
+      if (revoked) expect(stored).toEqual([])
       else if (outcome==='pending_in_ui') expect(stored).toMatchObject([{state:'pending',phase:'pending_in_ui'}])
       else if (outcome==='not_pasted') expect(stored).toMatchObject([{state:'failed',failure:{certainty:'not_delivered'}}])
       else if (uncertain) expect(stored).toMatchObject([{state:'failed',failure:{certainty:'unknown'}}])
@@ -258,7 +267,8 @@ describe('request spawn binds before any carrier side effect', () => {
         if (accepted) return { input: { control_state: outcome === 'accepted-idle' ? 'waiting_text' : 'running', disposition: 'accepted' } }
         return { input: { control_state: 'waiting_action', disposition: outcome } }
       })
-      const transport = { permission:async (params:unknown) => {
+      const claimConnection = vi.fn(async () => {})
+      const transport = { connection: claimConnection, permission:async (params:unknown) => {
         expect(params).toEqual({kind:'friend',source}); return {source:structuredClone(friend)}
       }, call:(request:PersonalExternalWorkerRequest,end:number) => callPersonalExternalWorker({callModuleManagerSensitive:wire as any},'original',request,end) }
       deps.getPersonalExternalWorker = () => transport
@@ -275,6 +285,7 @@ describe('request spawn binds before any carrier side effect', () => {
         authorize:async()=>{ await guard.authorizeControl(worker.worker_id,caller,async()=>({allowed:true})) },
         ...(outcome === 'missing-caller' ? {} : {requestCaller:caller}), raw: outcome === 'raw', immediate_redirect: outcome === 'redirect' })
       expect(hostSend).not.toHaveBeenCalled()
+      expect(claimConnection).toHaveBeenCalledOnce()
       const accepted = expected === 'delivered'
       expect(result.status).toBe(accepted ? 'delivered' : 'failed')
       if (result.status === 'failed') expect(result.certainty).toBe(expected)
@@ -348,7 +359,13 @@ describe('request spawn binds before any carrier side effect', () => {
       return {session_id:req.source.kind === 'spawn' ? sid : childSid,session_ref:ref,
         initial_input:{control_state:'running',disposition:req.source.kind !== 'spawn' && outcome==='not_pasted' ? 'not_pasted' : 'accepted'}}
     }
+    const connections = new Set<string>()
     const transport = {
+      connection: async (impl: string, challenge: string) => {
+        expect(impl).toBe('codex')
+        expect(connections.has(challenge)).toBe(false)
+        connections.add(challenge)
+      },
       permission: async (params: unknown) => { expect(params).toEqual({kind:'friend', source}); return {source:structuredClone(friend)} },
       call: (req: PersonalExternalWorkerRequest, end: number) => {
         if (req.operation === 'open') deadlines.set(req.incarnation_id, end)
@@ -416,6 +433,7 @@ describe('request spawn binds before any carrier side effect', () => {
     expect(native).not.toHaveBeenCalled()
     expect(selectOther).not.toHaveBeenCalled()
     expect(opens).toHaveLength(['ok', 'not_pasted', 'missing-meta', 'lost-reply'].includes(outcome) ? 1 : 0)
+    expect(connections.size).toBe(1 + opens.length)
     expect(close).toEqual(outcome === 'missing-meta' || (kind === 'fork' && outcome === 'not_pasted') ? [childSid] : [])
     const current = (await ledger.findWorker(worker.worker_id))!.worker
     if (outcome === 'ok' || (kind === 'resume' && outcome === 'not_pasted')) {
@@ -437,6 +455,7 @@ describe('request spawn binds before any carrier side effect', () => {
       let ownerAllowed = true
       let workerId: string
       const transport = {
+        connection: async () => {},
         permission: async () => ({ source: structuredClone(friend) }),
         call: async (request: PersonalExternalWorkerRequest) => {
           if (request.operation === 'open') {

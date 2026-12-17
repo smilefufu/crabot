@@ -1,5 +1,6 @@
 import { RuntimeRpcError, assertWorkspaceExecutionAllowed, getProcessRpcPeer, workspaceMaintenancePending } from 'crabot-shared'
 import { installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../engine/execution-protection.js'
+import { verifyPersonalWorkerConnection } from '../workers/personal-external-connection.js'
 import { callPersonalExternalWorker } from '../workers/personal-external-client.js'
 import type { PersonalExternalWorkerTransport } from '../workers/personal-external-spawn.js'
 import { isDeepStrictEqual } from 'node:util'
@@ -513,6 +514,17 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   } : undefined
   const personalExternalWorker: PersonalExternalWorkerTransport = {
     call: (request, deadline) => callPersonalExternalWorker(deps.messagingDeps.rpcClient, deps.coreRuntimeBearer?.(), request, deadline),
+    connection: async (impl, challenge, deadline) => {
+      if (!deps.assertWorkerImplReady) throw new RuntimeRpcError('NOT_READY', '外部工具尚未就绪。')
+      await deps.assertWorkerImplReady(impl)
+      await verifyPersonalWorkerConnection(impl, () => deps.workerImplSnapshot?.(), async expected_policy_revision => {
+        const port = await deps.messagingDeps.getAdminPort()
+        const peer = getProcessRpcPeer(), bearer = deps.coreRuntimeBearer?.()
+        if (!peer || !bearer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
+        return peer.callUserExternalWorkerConnection(port, { impl, expected_policy_revision }, bearer, challenge,
+          Math.min(3000, deadline - Date.now()))
+      })
+    },
     permission: async (params, challenge, deadline) => {
       const port = await deps.messagingDeps.getAdminPort()
       const peer = getProcessRpcPeer(), bearer = deps.coreRuntimeBearer?.()

@@ -1,8 +1,11 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
+import { workerConnectionPrefix } from 'crabot-shared/dist/runtime-rpc.js'
 import type { ResolvedPermissions, ChannelMessage } from '../../src/types.js'
 import { TrustedHumanInputStore } from '../../src/manager/trusted-human-input-store.js'
 import { ConversationRequestStore } from '../../src/manager/conversation-request-store.js'
@@ -31,9 +34,17 @@ const permissions: ResolvedPermissions = {
 let root: string, data: string, instance: string, workspaceRoot: string, ledgerFile: string, sourceFile: string
 let originals: PersonalExternalWorkerOriginals, active: boolean
 const signal = new AbortController().signal
+async function writePolicy(connection: object) {
+  const dir = path.join(data, 'admin', 'config')
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  await fs.writeFile(path.join(dir, 'worker-implementations.json'), JSON.stringify({
+    revision: 7, default_impl: 'builtin', implementations: { builtin: { enabled: true }, codex: { enabled: true, connection }, 'claude-code': { enabled: false } },
+  }), { mode: 0o600 })
+}
 beforeEach(async () => {
   root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'original-personal-task-')))
   data = path.join(root, 'data'); await fs.mkdir(data, { mode: 0o700 })
+  await writePolicy({ mode: 'native_account' })
   const agent = path.join(data, 'agent'), managers = path.join(agent, 'managers'), workers = path.join(agent, 'workers')
   const workspaces = new WorkspaceManager(path.join(data, 'workspaces'), data), work = await workspaces.resolve(worker)
   const captured = new TrustedHumanInputStore(managers, { now: () => at, resolveSender: async () => null })
@@ -126,7 +137,8 @@ it.each(['lost', 'changed-identity', 'link', 'another-account', 'another-impl', 
   })
 
 
-it('binds the original registered task to the private challenge, first delivery and subsequent input without writing a receipt', async () => {
+it.each(['native_account', 'existing_host'] as const)('binds the original registered task to the private challenge, first delivery and subsequent input for %s', async mode => {
+  await writePolicy({ mode })
   const firstId = randomUUID(), followupId = randomUUID(), deadline = Date.parse(at) + INPUT_DELIVERY_TIMEOUT_MS
   const writers: string[] = []
   const request = {
@@ -136,15 +148,20 @@ it('binds the original registered task to the private challenge, first delivery 
   const open = installedWorkerOpen(originals, async (_request, workspace) => {
     expect(workspace.root).toBe(workspaceRoot)
     return {
+      verifyConnection: async selected => { expect(selected).toBe(mode) },
       verify: async () => { }, claimOpen: async () => { writers.push('claim-open') }, claimInput: async id => { writers.push(id) },
-      launch: async () => ({
-        session_ref: 'original-tool-session', inputIfOrdinary: async () => ({ disposition: 'accepted' as const, control_state: 'waiting_text' as const }),
-        observe: async () => { throw Error('unused') }, interrupt: async () => { }, close: async () => { }
-      }),
+      launch: async (_slot, _check, _signal, injection) => {
+        expect(injection).toEqual({ env: {} })
+        return {
+          session_ref: 'original-tool-session', inputIfOrdinary: async () => ({ disposition: 'accepted' as const, control_state: 'waiting_text' as const }),
+          observe: async () => { throw Error('unused') }, interrupt: async () => { }, close: async () => { }
+        }
+      },
     }
   })
   const origin = await open(request, signal)
   const first = await origin.permissionRead(request, signal)
+  expect(first.provider).toBeUndefined()
   if (!('sources' in first)) throw Error('expected original sources')
   const original = await originals.task(worker, instance, 'codex', signal)
   const permission = first.sources.match({ target: 1, source: 'crabot-agent', method: 'resolve_request_permission_source', params: { kind: 'group', source: original.source } })!
@@ -191,15 +208,48 @@ it('binds the original registered task to the private challenge, first delivery 
   await expect(open({ ...request, source: { kind: 'resume', parent_incarnation_id: randomUUID() } }, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
 })
 
-it.each(['working-directory', 'original-task'] as const)('detects replacement of the bound %s after authorization', async change => {
+it('uses just the fixed Claude provider fields and rejects a change to the login scope', () => {
+  const connection = { format: 'anthropic' as const, endpoint: 'https://fixture.invalid', model_id: 'fixture-model', apikey: randomUUID() }
+  expect(originals.injection('claude-code', 'admin_provider', connection)).toEqual({ env: {
+    ANTHROPIC_BASE_URL: connection.endpoint, ANTHROPIC_MODEL: connection.model_id, ANTHROPIC_AUTH_TOKEN: connection.apikey,
+  } })
+  expect(() => originals.injection('claude-code', 'existing_host', connection)).toThrow()
+  expect(() => originals.injection('codex', 'admin_provider', connection)).toThrow()
+})
+
+it('clears a provider injection even when its qualified carrier fails before returning', async () => {
+  await writePolicy({ mode: 'admin_provider', provider_id: 'fixture', model_id: 'test-model' })
+  const request = {
+    operation: 'open' as const, worker_id: worker, incarnation_id: instance, impl: 'codex' as const,
+    source: { kind: 'spawn' as const }, initial: { kind: 'delivery' as const, delivery_id: randomUUID(), text: 'initial' },
+  }
+  const token = randomUUID()
+  let env: Record<string, string> | undefined
+  const origin = await installedWorkerOpen(originals, async () => ({
+    verifyConnection: async () => {}, verify: async () => {}, claimOpen: async () => {}, claimInput: async () => {},
+    launch: async (_slot, _check, _signal, injection) => {
+      env = injection.env
+      expect(env).toEqual({ [CODEX_ADMIN_PROVIDER_KEY_ENV]: token })
+      throw Error('synthetic carrier failed')
+    },
+  }))(request, signal)
+  await expect(origin.launch({ presence_id: randomUUID(), worker_id: worker, incarnation_id: instance, impl: 'codex', phase: 'dispatching' },
+    async () => {}, signal, { format: 'openai-responses', endpoint: 'https://fixture.invalid', model_id: 'test-model', apikey: token },
+  )).rejects.toThrow('synthetic carrier failed')
+  expect(env).toEqual({})
+})
+
+it.each(['working-directory', 'original-task', 'login-scope', 'missing-policy'] as const)('detects replacement of the bound %s after authorization', async change => {
   const request = {
     operation: 'open' as const, worker_id: worker, incarnation_id: instance, impl: 'codex' as const,
     source: { kind: 'spawn' as const }, initial: { kind: 'delivery' as const, delivery_id: randomUUID(), text: 'initial' }
   }
   const origin = await installedWorkerOpen(originals, async () => ({
-    verify: async () => { }, claimOpen: async () => { }, claimInput: async () => { }, launch: async () => { throw Error('no launch') },
+    verifyConnection: async () => { }, verify: async () => { }, claimOpen: async () => { }, claimInput: async () => { }, launch: async () => { throw Error('no launch') },
   }))(request, signal)
-  if (change === 'working-directory') {
+  if (change === 'login-scope') await writePolicy({ mode: 'existing_host' })
+  else if (change === 'missing-policy') await fs.unlink(path.join(data, 'admin', 'config', 'worker-implementations.json'))
+  else if (change === 'working-directory') {
     await fs.rename(workspaceRoot, workspaceRoot + '.original')
     await fs.mkdir(workspaceRoot, { mode: 0o700 })
   } else {
@@ -232,7 +282,11 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   const request = { operation: 'open' as const, worker_id: worker, incarnation_id: child, impl: 'codex' as const,
     ...(kind === 'fork' ? { source: { kind, parent_incarnation_id: instance, query_id: id }, initial: { kind: 'query' as const, query_id: id, text: question } }
       : { source: { kind, parent_incarnation_id: instance }, initial: { kind: 'delivery' as const, delivery_id: id, text: question } }) }
-  let binds = 0, claims = 0, launches = 0, closes = 0
+  const token = randomUUID(), endpoint = 'https://fixture.invalid/v1'
+  const policy = { mode: 'admin_provider', provider_id: 'fixture', model_id: 'fixture-model' }
+  await writePolicy(policy)
+  let handed: Record<string, string> | undefined
+  let binds = 0, claims = 0, launches = 0, closes = 0, resolutions = 0
   const childRef = kind === 'fork' ? randomUUID() : parentRef
   const onlySpawn = async () => { throw Error('must not run the ordinary factory for a derived session') }
   await expect(installedWorkerOpen(originals, onlySpawn)(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
@@ -242,7 +296,24 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
     expect(workspace.root).toBe(workspaceRoot)
     expect(parent).toEqual({ incarnation_id: instance, session_ref: parentRef, seq: 1 })
     binds++
-    return { verify: async () => {}, claimOpen: async () => { claims++ }, claimInput: async () => {}, launch: async () => {
+    return { verify: async () => {}, verifyConnection: async (mode: string) => { expect(mode).toBe('admin_provider') },
+      claimOpen: async () => { claims++ }, claimInput: async () => {}, launch: async (
+        original: unknown, _verify: unknown, _signal: unknown, injection: { env: Record<string, string>; runtimeFiles?: Record<string, string> },
+      ) => {
+      expect(injection.env).toEqual({ [CODEX_ADMIN_PROVIDER_KEY_ENV]: token })
+      expect(injection.runtimeFiles?.['config.toml']).toContain(endpoint)
+      expect(JSON.stringify({ request, original, files: injection.runtimeFiles })).not.toContain(token)
+      handed = injection.env
+      const observed = execFileSync(process.execPath, ['-e', `
+        const token = process.env[${JSON.stringify(CODEX_ADMIN_PROVIDER_KEY_ENV)}]
+        const keys = Object.keys(process.env).filter(key => process.env[key].includes(token))
+        process.stdout.write(JSON.stringify([keys, [...process.execArgv, ...process.argv].some(arg => arg.includes(token)),
+          require('node:crypto').createHash('sha256').update(token).digest('hex')]))
+      `], { cwd: workspace.root, env: injection.env, encoding: 'utf8' })
+      const [keys, tokenInArgs, digest] = JSON.parse(observed)
+      expect(keys).toEqual([CODEX_ADMIN_PROVIDER_KEY_ENV])
+      expect(tokenInArgs).toBe(false)
+      expect(digest).toBe(createHash('sha256').update(token).digest('hex'))
       launches++
       return { session_ref: childRef, initial_input: { disposition: 'accepted' as const, control_state: 'running' as const },
         observe: async () => ({ state: 'exited' as const, terminal: { kind: 'headless_text' as const, text: 'original' } }),
@@ -279,11 +350,19 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   const owner = new UserExternalWorkerExecutionOwner(presence, open), agent = {}, session = randomUUID()
   const checks = new PersonalExternalWorkerSourceChecks(), authorized = new PersonalExternalWorkerSources()
   let correctRequest = false, allowed = true
-  const verified = (target: typeof request): VerifyPersonalWorkerSource => (action, permission, abort) => checks.verify(target, action, permission, {
+  const verified = (target: typeof request): VerifyPersonalWorkerSource => (action, permission, abort, slot) => checks.verify(target, action, permission, {
     child: agent, bearer: 'synthetic-private-peer', adminPort: 7, current: () => {},
-    readAdmin: async () => ({ source: allowed ? originalAccess : { ...originalAccess, resolved: { ...permissions, tool_access: { ...permissions.tool_access, shell: false } } } }),
+    readAdmin: async call => {
+      if (call.method === 'resolve_worker_connection') {
+        resolutions++
+        return { policy_revision: 7, connection_revision: 'a'.repeat(64), connection: {
+          provider_id: policy.provider_id, model_id: policy.model_id, format: 'openai-responses', endpoint, apikey: token,
+        } }
+      }
+      return { source: allowed ? originalAccess : { ...originalAccess, resolved: { ...permissions, tool_access: { ...permissions.tool_access, shell: false } } } }
+    },
     askAgent: check => authorized.verify(check),
-  }, abort)
+  }, abort, slot)
   const issue = (target = request, sid = session, registered = target) => authorized.during(registered, deadline, async (challenge, action) => {
     if (action === 'claim') expect(presence.list()).toHaveLength(3)
     const result = await checks.read(challenge, agent, {
@@ -291,6 +370,10 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
       params: { kind: 'group', source: correctRequest ? source : { ...source, platform_message_id: 'another-request' } },
     })
     if (!result) throw Error('expected the original private reply')
+    if (action === 'claim') await checks.read(workerConnectionPrefix + challenge, agent, {
+      target: 7, source: 'crabot-agent', method: 'resolve_worker_connection', metadata: { authorizationBearer: 'synthetic-private-peer' },
+      params: { impl: 'codex', expected_policy_revision: 7 },
+    })
   }, () => owner.call(agent, target, () => {}, () => {}, sid, verified(target)))
   await expect(issue()).rejects.toMatchObject({ code: 'FORBIDDEN' })
   correctRequest = true
@@ -298,6 +381,7 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   await expect(issue()).rejects.toMatchObject({ code: 'FORBIDDEN' })
   expect(presence.list().map(p => p.presence_id)).toEqual(other)
   expect(launches).toBe(0)
+  expect(resolutions).toBe(0)
   allowed = true
   const samePreview = { ...request, initial: { ...request.initial, text: question.replace(' ', '  ') } }
   await expect(issue(samePreview, randomUUID(), request)).rejects.toMatchObject({ code: 'FORBIDDEN' })
@@ -307,6 +391,8 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   await expect(issue()).resolves.toMatchObject({ session_ref: childRef })
   expect(claims).toBe(1)
   expect(launches).toBe(1)
+  expect(resolutions).toBe(1)
+  expect(handed).toEqual({})
   const slot = presence.list().find(p => p.incarnation_id === child)!
   const another = { ...request, incarnation_id: randomUUID() }
   await expect(issue(another, randomUUID())).rejects.toMatchObject({ code: 'CAPACITY_WAIT' })
@@ -326,6 +412,7 @@ it.each(['fork', 'resume'] as const)('qualifies the exact personal %s using the 
   await expect(open(request, signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
   await expect(origin.claimOpen(signal)).rejects.toMatchObject({ code: 'FORBIDDEN' })
   expect(claims).toBe(1)
+  expect(resolutions).toBe(1)
 })
 
 it.each(['codex','claude-code'] as const)('reads the real %s ordinal from its original adapter records', async impl => {

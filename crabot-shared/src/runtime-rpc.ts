@@ -40,6 +40,8 @@ export class RuntimeRpcError extends Error {
   }
 }
 
+export const workerConnectionPrefix = 'worker-connection:'
+
 /** One peer belongs to one exact child, never to its replacement. */
 export class RuntimeRpcPeer {
   private readonly pending = new Map<string, PendingCall>()
@@ -67,13 +69,30 @@ export class RuntimeRpcPeer {
   /** Bind one original Agent → Admin permission read to Core's current private challenge. */
   callUserExternalWorkerPermission<R>(target: number, method: 'resolve_request_permission_source' | 'resolve_principal_permissions',
     params: unknown, bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
-    if ((method !== 'resolve_request_permission_source' && method !== 'resolve_principal_permissions')
-      || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(challengeId)
-      || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647
-      || typeof bearer !== 'string' || !bearer || /[\r\n]/.test(bearer)) {
+    if (method !== 'resolve_request_permission_source' && method !== 'resolve_principal_permissions') {
       return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker permission read'))
     }
-    return this.send(challengeId, { target, source: 'crabot-agent', method, params, metadata: { authorizationBearer: bearer } }, timeoutMs)
+    return this.workerRead(target, method, params, bearer, challengeId, timeoutMs)
+  }
+
+  /** A separate envelope for the one resolver reply observed by the original Core. */
+  callUserExternalWorkerConnection<R>(target: number, params: { impl: 'codex' | 'claude-code'; expected_policy_revision: number },
+    bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
+    if (!params || !['codex', 'claude-code'].includes(params.impl) || !Number.isSafeInteger(params.expected_policy_revision)
+      || params.expected_policy_revision < 1 || Object.keys(params).sort().join(',') !== 'expected_policy_revision,impl') {
+      return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker connection read'))
+    }
+    return this.workerRead(target, 'resolve_worker_connection', params, bearer, challengeId, timeoutMs)
+  }
+
+  private workerRead<R>(target: number, method: string, params: unknown, bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(challengeId)
+      || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647
+      || typeof bearer !== 'string' || !bearer || /[\r\n]/.test(bearer)) {
+      return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker read'))
+    }
+    const id = method === 'resolve_worker_connection' ? workerConnectionPrefix + challengeId : challengeId
+    return this.send(id, { target, source: 'crabot-agent', method, params, metadata: { authorizationBearer: bearer } }, timeoutMs)
   }
 
   private send<R>(id: string, call: RuntimeRpcCall, timeoutMs?: number): Promise<R> {

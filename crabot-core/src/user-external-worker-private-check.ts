@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { RuntimeRpcError, sha256CanonicalJson, type ConversationRequestSource } from 'crabot-shared'
 import { parsePersonalExternalSourceResult, type PersonalExternalSourceCheck,
   type PersonalExternalWorkerRequest } from 'crabot-shared/dist/personal-external-worker.js'
-import type { RuntimeRpcCall } from 'crabot-shared/dist/runtime-rpc.js'
+import type { UserExternalWorkerPresence } from './user-external-worker-presence.js'
+import { workerConnectionPrefix, type RuntimeRpcCall } from 'crabot-shared/dist/runtime-rpc.js'
 
 /** Supplied by the installation's original task reader, never by an Agent RPC. */
 interface PermissionQuery {
@@ -11,11 +12,23 @@ interface PermissionQuery {
   readonly params: unknown
   permits(result: unknown): boolean
 }
-export type OriginalWorkerPermissionRead = { readonly deadlineAt: number } & (PermissionQuery | { readonly sources: OriginalWorkerRequestSources })
 type Kind = 'group' | 'friend'
 type Subject<K extends Kind> = { readonly kind: K; readonly subject_id: string }
+export interface WorkerProvider {
+  readonly mode: 'admin_provider'
+  readonly provider_id: string
+  readonly model_id: string
+  readonly revision: number
+}
+export interface VerifiedWorkerConnection {
+  readonly presence_id: string
+  readonly current: () => void
+  readonly connection: { endpoint: string; apikey: string; model_id: string; format: 'anthropic' | 'openai-responses' }
+}
+export type OriginalWorkerPermissionRead = { readonly deadlineAt: number; readonly provider?: WorkerProvider }
+  & (PermissionQuery | { readonly sources: OriginalWorkerRequestSources })
 export type VerifyPersonalWorkerSource = (action: PersonalExternalSourceCheck['action'], permission: OriginalWorkerPermissionRead,
-  signal: AbortSignal) => Promise<void>
+  signal: AbortSignal, presence?: Readonly<UserExternalWorkerPresence>) => Promise<void | VerifiedWorkerConnection>
 interface OriginalPeers {
   child: object
   bearer: string
@@ -68,16 +81,35 @@ export class OriginalWorkerRequestSources {
   }
 }
 
+function originalConnection(value: unknown, impl: 'codex' | 'claude-code', provider: WorkerProvider,
+  bearer: string): VerifiedWorkerConnection['connection'] {
+  const reply = value as { connection?: Record<string, unknown>; policy_revision?: number; connection_revision?: string } | null
+  const c = reply?.connection, format = impl === 'codex' ? 'openai-responses' : 'anthropic'
+  if (reply?.policy_revision !== provider.revision || typeof reply.connection_revision !== 'string'
+    || !/^[a-f0-9]{64}$/.test(reply.connection_revision) || !c || c.provider_id !== provider.provider_id
+    || c.model_id !== provider.model_id || c.format !== format || typeof c.endpoint !== 'string'
+    || typeof c.apikey !== 'string' || !c.apikey || /[\0\n\r]/.test(c.apikey)) throw denied()
+  const endpoint = new URL(c.endpoint)
+  if (!['https:', 'http:'].includes(endpoint.protocol) || endpoint.username || endpoint.password
+    || c.endpoint.includes(c.apikey) || provider.model_id.includes(c.apikey)
+    || [c.endpoint, c.apikey, provider.model_id].some(field => field.includes(bearer))) throw denied()
+  return { endpoint: c.endpoint, apikey: c.apikey, model_id: provider.model_id, format }
+}
+
 /** A sensitive reply can authorize only the one reverse check that observed it on the original private peers. */
 export class PersonalExternalWorkerSourceChecks {
   private readonly pending = new Map<string, (child: object | undefined, call: RuntimeRpcCall) => Promise<unknown>>()
 
   read(id: string | undefined, child: object | undefined, call: RuntimeRpcCall): Promise<unknown> | undefined {
-    return id === undefined ? undefined : this.pending.get(id)?.(child, call)
+    if (!id) return
+    const read = this.pending.get(id)
+    if (read) return read(child, call)
+    if (id.startsWith(workerConnectionPrefix)) return Promise.reject(denied())
   }
 
   async verify(request: PersonalExternalWorkerRequest, action: PersonalExternalSourceCheck['action'],
-    permission: OriginalWorkerPermissionRead, peers: OriginalPeers, signal: AbortSignal): Promise<void> {
+    permission: OriginalWorkerPermissionRead, peers: OriginalPeers, signal: AbortSignal,
+    presence?: Readonly<UserExternalWorkerPresence>): Promise<void | VerifiedWorkerConnection> {
     const challenge_id = randomUUID()
     const check = { action, challenge_id, request_sha256: sha256CanonicalJson(request) }
     if (!Number.isSafeInteger(permission.deadlineAt) || ('sources' in permission && 'method' in permission)) throw denied()
@@ -92,6 +124,30 @@ export class PersonalExternalWorkerSourceChecks {
       const timeLeft = deadline - Date.now()
       if (signal.aborted || !this.pending.has(challenge_id) || !Number.isSafeInteger(timeLeft) || timeLeft <= 0) throw denied()
       return timeLeft
+    }
+    const provider = action === 'claim' && request.operation === 'open' && permission.provider
+    const resolverId = workerConnectionPrefix + challenge_id
+    let connection: VerifiedWorkerConnection | undefined
+    let attempts = 0
+    if (provider) {
+      if (!presence || presence.phase !== 'prepared' || presence.worker_id !== request.worker_id
+        || presence.impl !== request.impl || presence.incarnation_id !== request.incarnation_id) throw denied()
+      const params = { impl: request.impl, expected_policy_revision: provider.revision }
+      this.pending.set(resolverId, async (child, call) => {
+        if (child !== peers.child || call.metadata?.authorizationBearer !== peers.bearer) throw denied()
+        // The Agent must not be able to suppress a premature or duplicate read and still claim this slot.
+        attempts++
+        if (!verified || attempts !== 1 || call.source !== 'crabot-agent' || call.target !== peers.adminPort
+          || call.method !== 'resolve_worker_connection' || !isDeepStrictEqual(call.params, params)) throw denied()
+        try {
+          const result = await peers.readAdmin({ target: peers.adminPort, source: 'crabot-agent', method: 'resolve_worker_connection',
+            params, metadata: { authorizationBearer: peers.bearer } }, remaining())
+          remaining()
+          connection = { presence_id: presence.presence_id, current: peers.current,
+            connection: originalConnection(result, request.impl, provider, peers.bearer) }
+          return result
+        } catch { throw denied() }
+      })
     }
     this.pending.set(challenge_id, async (child, call) => {
       if (child !== peers.child || call.source !== 'crabot-agent' || call.target !== peers.adminPort
@@ -111,9 +167,13 @@ export class PersonalExternalWorkerSourceChecks {
     try {
       parsePersonalExternalSourceResult(check, await peers.askAgent(check, remaining()))
       remaining()
-      if (!verified) throw denied()
+      if (!verified || (provider && (!connection || attempts !== 1))) throw denied()
       pin?.()
+      return connection
     } catch { throw denied() }
-    finally { this.pending.delete(challenge_id) }
+    finally {
+      this.pending.delete(challenge_id)
+      this.pending.delete(resolverId)
+    }
   }
 }
