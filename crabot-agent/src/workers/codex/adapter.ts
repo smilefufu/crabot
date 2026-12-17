@@ -46,7 +46,7 @@ import { assertOriginalExternalStop, externalExecutionRestriction } from '../exe
 import { resolveBashPath, resolveNativeShellPath, BASH_NOT_FOUND_MESSAGE } from '../../utils/resolve-bash-path.js'
 import { connectionCapabilitiesFor } from '../connections/registry.js'
 import { promisify } from 'util'
-import { TmuxDriver, type PaneSnapshot, type TmuxSession } from '../tmux/driver.js'
+import { TmuxDriver, privateWorkerStart, type PaneSnapshot, type TmuxSession } from '../tmux/driver.js'
 import { commitInput, waitForPaneChange, type InputCommitDiagnostic, type InputMode } from '../tmux/input-commit.js'
 import { parseRawControlKeys } from '../tmux/raw-control.js'
 import { DEFAULT_PASTE_READY_TIMEOUT_MS, waitForPasteReady } from '../tmux/paste-ready.js'
@@ -113,9 +113,15 @@ const INTERRUPT_PROBE_DELAYS_MS = [300, 600, 1200, 2400] as const
 
 // --approve-for-me selects the vendor sandbox. Personal installations leave
 // network access to that policy instead of granting it on every invocation.
-function interactiveCodexArgs(): string {
-  const network = installedPersonalExecutionPlatform() ? '' : ' -c sandbox_workspace_write.network_access=true'
-  return `--approve-for-me${network} --dangerously-bypass-hook-trust`
+function interactiveCodexCommand(binary: { cmd: string; raw?: string }, env: Record<string, string>, resume?: string) {
+  const args = ['--approve-for-me']
+  if (!installedPersonalExecutionPlatform()) args.push('-c', 'sandbox_workspace_write.network_access=true')
+  args.push('--dangerously-bypass-hook-trust')
+  if (privateWorkerStart(env)) {
+    if (!binary.raw) throw new WorkerImplUnavailableError('未核实 Codex 原程序。')
+    return { argv: [binary.raw, ...args, ...(resume !== undefined ? ['resume', resume] : [])] }
+  }
+  return { command: [binary.cmd, ...args, ...(resume !== undefined ? ['resume', shQuote(resume)] : [])].join(' ') }
 }
 
 const CODEX_CREDENTIAL_FILES = ['.codex/config.toml', '.codex/auth.json'] as const
@@ -1417,16 +1423,15 @@ export class CodexWorkerAdapter implements WorkerAdapter {
         expected_worker_runtime: prepared.binding, provider_hostname: prepared.hostname, args: prepared.args, env: prepared.env,
       }, carrier.verify)
     } else {
-      const spawnBin = (await this.resolveBinForCommand())?.cmd
+      const spawnBin = await this.resolveBinForCommand()
       if (!spawnBin) throw new WorkerImplUnavailableError('CodexWorkerAdapter.spawn: no user-level codex installation')
       const env = await this.buildEnv({ CODEX_HOME: spec.connection_env?.CODEX_HOME ?? codexHome, ...spec.connection_env, ...await workspaceGitBridgeEnv(dir, seq, spec.workspace_git), ...spec.execution_env, ...(spec.workspace.runtime_root ? { [EVENTS_FILE_ENV]: eventsFilePath(spec.workspace) } : {}) })
       await assertCodexProjectConfiguration(spec.workspace, codexHome, spec.connection_env)
       await assertNoCodexHookSources(codexHome, 'spawn')
       await installGeneratedCodexHookConfiguration(codexHome, eventChannel, 'spawn')
       spawnStartedAt = Date.now()
-      const command = `${spawnBin} ${interactiveCodexArgs()}`
       controlEndpoint = await this.tmux.newSession({
-        name: sessionName, cwd: spec.workspace.root, command, env, control_log_path: controlDiagnosticPath({ dir, seq }),
+        name: sessionName, cwd: spec.workspace.root, ...interactiveCodexCommand(spawnBin, env), env, control_log_path: controlDiagnosticPath({ dir, seq }),
       })
     }
 
@@ -1717,15 +1722,14 @@ export class CodexWorkerAdapter implements WorkerAdapter {
       const eventChannel = nativeEventChannel(workspace, '.codex')
       const eventWatchOffset = await eventChannel.endOffset()
       const stopBaseline = await this.initialStopBaseline(eventChannel)
-      const resumeBin = (await this.resolveBinForCommand())?.cmd
+      const resumeBin = await this.resolveBinForCommand()
       if (!resumeBin) throw new WorkerImplUnavailableError('CodexWorkerAdapter.resume: no user-level codex installation')
       const env = await this.buildEnv({ ...opts?.connection_env, CODEX_HOME: resumeCodexHome, ...await workspaceGitBridgeEnv(dir, seq, opts?.workspace_git), ...opts?.execution_env, ...(prevRuntime.runtimeRoot ? { [EVENTS_FILE_ENV]: eventsFilePath(workspace) } : {}) })
       await assertCodexProjectConfiguration(workspace, resumeCodexHome, opts?.connection_env)
       await assertNoCodexHookSources(resumeCodexHome, 'resume')
       await installGeneratedCodexHookConfiguration(resumeCodexHome, eventChannel, 'resume')
-      const command = `${resumeBin} ${interactiveCodexArgs()} resume ${shQuote(prev.session_ref)}`
       const controlEndpoint = await this.tmux.newSession({
-        name: sessionName, cwd: prevRuntime.workspaceRoot, command,
+        name: sessionName, cwd: prevRuntime.workspaceRoot, ...interactiveCodexCommand(resumeBin, env, prev.session_ref),
         env,
         control_log_path: controlDiagnosticPath({ dir, seq }),
       })

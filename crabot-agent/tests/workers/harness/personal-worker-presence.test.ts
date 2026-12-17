@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { withChildExecutionEnv } from '../../../src/core/runtime-env.js'
 import { LedgerStore, isWorkerRetirable, managerKeyToFilename } from '../../../src/workers/harness/ledger-store.js'
 import type { LedgerWorker, ManagerKey } from '../../../src/workers/harness/ledger-types.js'
 import { PersonalWorkerPresences, currentWorkerLaunch } from '../../../src/workers/harness/personal-worker-presence.js'
@@ -59,7 +60,7 @@ afterEach(async () => {
   vi.restoreAllMocks()
   await Promise.all([...children].map(stop))
   children.clear()
-  await fs.rm(directory, { recursive: true, force: true })
+  await fs.rm(directory, { recursive: true, force: true, maxRetries: 4, retryDelay: 35 })
 })
 
 it('admits only one winner across sessions, counts idle children after restart and reuses one proven exit', async () => {
@@ -169,6 +170,108 @@ it('rejects stale ordinary updates and corrupted presence records without deleti
   await expect(launch('b')).rejects.toThrow(/presence/i)
   expect(children.size).toBe(1)
 })
+
+it.skipIf(process.platform === 'win32' || !tmuxAvailable).each(['codex', 'claude-code', 'task', 'desktop', 'revoked', 'replaced', 'interrupted', 'namesake', 'timeout'] as const)(
+  'sends personal credentials only to the original pane, never through tmux or a file: %s', async scenario => {
+    const socket = join(directory, 'worker.sock'), name = 'crabot-w-a-1'
+    const driver = new TmuxDriver({ privateScope: { socketPath: socket, libraryPath: '' } })
+    owner = new PersonalWorkerPresences(ledger, current, driver)
+    const impl = scenario === 'claude-code' ? 'claude-code' : 'codex'
+    const id = original('a', impl)
+    const key = impl === 'codex' ? 'CRABOT_WORKER_ADMIN_PROVIDER_KEY' : 'ANTHROPIC_AUTH_TOKEN'
+    const env: Record<string, string> = {}
+    if (scenario !== 'task' && scenario !== 'desktop') env[key] = randomUUID()
+    if (scenario !== 'desktop') env.CRABOT_TOKEN = randomUUID()
+    if (scenario !== 'task') env.CRABOT_COMPUTER_USE_TOKEN = randomUUID()
+    const markers = Object.values(env)
+    const other = { CRABOT_TOKEN: randomUUID(), OPENAI_API_KEY: randomUUID() }
+    markers.push(...Object.values(other))
+    const log = join(directory, 'control.log'), receipt = join(directory, 'receipt.json')
+    const binary = join(directory, 'tool with spaces')
+    await fs.writeFile(binary, '#!' + process.execPath + '\n' + [
+      "const keys = [process.argv[2], 'CRABOT_TOKEN', 'CRABOT_COMPUTER_USE_TOKEN']",
+      "const sum = require('node:crypto').createHash('sha256').update(keys.map(k=>process.env[k]).join('-')).digest('hex')",
+      "require('node:fs').writeFileSync('receipt.json', JSON.stringify({pid:process.pid, sum}))",
+      "process.stdin.resume()",
+    ].join('\n'), { mode: 0o700 })
+    const originalRun = (driver as any).run.bind(driver)
+    let commandSeen = false, leaked = false, endpoint: TmuxControlEndpoint | undefined, address: string | undefined
+    let observerExit: Promise<unknown[]> | undefined
+    const scan = (text: string) => { leaked ||= markers.some(marker => text.includes(marker)) }
+    vi.spyOn(driver as any, 'run').mockImplementation(async (...args: unknown[]) => {
+      const command = args[0] as string[]
+      scan(JSON.stringify(command))
+      if (command[0] === 'new-session') {
+        commandSeen = true
+        const script = command.find(value => value.endsWith('/env.sh'))
+        if (script) scan(await fs.readFile(script, 'utf8'))
+        address = command.find(value => value.endsWith('/start.sock'))
+        if (scenario === 'interrupted') throw Error('interrupted')
+        if (scenario === 'codex' && address) {
+          const observer = spawn(process.execPath, ['-e', [
+            "const socket = require('node:net').connect(process.argv[1])",
+            "socket.on('connect', () => process.send('connected'))",
+            "socket.on('data', () => { process.exitCode = 9 })",
+            "socket.on('close', () => process.disconnect())",
+          ].join(';'), address], { env: {}, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+          children.add(observer)
+          observerExit = once(observer, 'exit')
+          await once(observer, 'message')
+        }
+      }
+      return originalRun(...args)
+    })
+    let authorized = 0
+    const authorize = async () => {
+      if (++authorized !== 3) return
+      if (scenario === 'revoked') throw Error('revoked')
+      if (scenario === 'timeout') await new Promise(resolve => setTimeout(resolve, 5200))
+      if (scenario === 'namesake') {
+        await originalRun(['rename-session', '-t', name, name + '-old'])
+        await originalRun(['new-session', '-d', '-s', name, '/bin/cat'])
+      }
+      if (scenario === 'replaced') {
+        await fs.rename(binary, binary + '-old')
+        await fs.copyFile(binary + '-old', binary)
+      }
+    }
+    try {
+      const opened = withChildExecutionEnv(other, () => owner.run(id, authorize, async () => {
+        currentWorkerLaunch()!.bindConnection(() => {})
+        endpoint = await driver.newSession({ name, cwd: directory, argv: [binary, key], env, control_log_path: log })
+      }))
+      if (scenario === impl || scenario === 'task' || scenario === 'desktop') {
+        await opened
+        await vi.waitFor(async () => expect(JSON.parse(await fs.readFile(receipt, 'utf8'))).toEqual({
+          pid: (await driver.readProcessCarrier(name)).pane_pid,
+          sum: createHash('sha256').update([env[key], env.CRABOT_TOKEN, env.CRABOT_COMPUTER_USE_TOKEN].join('-')).digest('hex'),
+        }))
+        for (const args of [['show-environment', '-g'], ['show-environment', '-t', name], ['list-buffers']]) {
+          scan((await originalRun(args)).stdout)
+        }
+        scan((await driver.capturePane(name)).text)
+        scan(await fs.readFile(log, 'utf8'))
+        expect(authorized).toBe(3)
+        if (scenario === 'codex') expect(await observerExit).toEqual([0, null])
+      } else {
+        await expect(opened).rejects.toThrow()
+        if (scenario === 'namesake') expect(await driver.isAlive(name)).toBe(true)
+        await expect(fs.stat(receipt)).rejects.toMatchObject({ code: 'ENOENT' })
+      }
+      expect(commandSeen).toBe(true)
+      expect(leaked).toBe(false)
+      expect(address).toBeTruthy()
+      await expect(fs.lstat(address!)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(require('../../../../scripts/lib/local-auth-transport.cjs').connectLocalAuth(address)).rejects.toThrow()
+      scan(JSON.stringify(await read('a')))
+      expect(leaked).toBe(false)
+    } finally {
+      await driver.killSession(name)
+      if (scenario === 'namesake') await driver.killSession(name + '-old')
+      if (endpoint) await removeTmuxControlEndpoint(endpoint)
+    }
+  }, 12000,
+)
 
 it.skipIf(process.platform === 'win32' || !tmuxAvailable)('records the exact tmux creation, never a later namesake, and requires kernel exit', async () => {
   const driver = new TmuxDriver({ privateScope: { socketPath: join(directory, 'worker.sock'), libraryPath: '' } })

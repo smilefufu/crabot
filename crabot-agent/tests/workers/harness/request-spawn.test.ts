@@ -1,6 +1,9 @@
+import { ClaudeCodeAdapter } from '../../../src/workers/claude-code/adapter.js'
+import { CodexWorkerAdapter } from '../../../src/workers/codex/adapter.js'
+import { TmuxDriver } from '../../../src/workers/tmux/driver.js'
 import { WorkerNotReadyError } from '../../../src/workers/implementation-selection.js'
 import { createHash, randomUUID } from 'node:crypto'
-import { execFileSync, spawn as startChild, type ChildProcess } from 'node:child_process'
+import { execFileSync, spawnSync, spawn as startChild, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
 import { PersonalWorkerPresences, currentWorkerLaunch } from '../../../src/workers/harness/personal-worker-presence.js'
 import { RpcCallError, sha256CanonicalJson } from 'crabot-shared'
@@ -60,6 +63,63 @@ describe('request spawn binds before any carrier side effect', () => {
     params = { managerKey: key, title: 'owner task', prompt: '完整要求', workspace: path.join(root, 'b'), origin: { trigger_type: 'system', creator_friend_id: 'forged' }, report_to: { channel_id: 'wrong', session_id: 'wrong' }, target_session: { channel_id: 'wrong', session_id: 'wrong', type: 'private' }, principal_permissions: permissions }
   })
   afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
+
+  it.skipIf(process.platform === 'win32' || spawnSync('tmux', ['-V']).status !== 0).each([
+    ['codex', 'admin'], ['claude-code', 'admin'], ['codex', 'self'], ['claude-code', 'self'],
+  ] as const)(
+    'delivers an authorized original request to the real %s adapter through its private terminal (%s)', async (impl, mode) => {
+      const deps = (harness as any).deps
+      deps.now = () => new Date().toISOString()
+      friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+      const tmux = new TmuxDriver({ privateScope: { socketPath: path.join(root, 'worker.sock'), libraryPath: '' } })
+      const owner = new PersonalWorkerPresences(ledger, async () => {}, tmux)
+      deps.getPersonalWorkerPresences = () => owner
+      const task = randomUUID(), desktop = randomUUID(), model = randomUUID()
+      const field = impl === 'codex' ? 'CRABOT_WORKER_ADMIN_PROVIDER_KEY' : 'ANTHROPIC_AUTH_TOKEN'
+      const received = path.join(root, 'received.json'), dataDir = path.join(root, 'adapter')
+      const binary = path.join(root, 'test cli'), cli = path.resolve(__dirname, '../fixtures/mock-cli.mjs')
+      const rollout = path.join(root, 'cli-home', 'sessions', 'rollout-2026-12-17T08-12-00-' + randomUUID() + '.jsonl')
+      await fs.writeFile(binary, '#!' + process.execPath + '\n' + [
+        "const keys = [" + JSON.stringify(field) + ", 'CRABOT_TOKEN', 'CRABOT_COMPUTER_USE_TOKEN']",
+        "const digest = require('node:crypto').createHash('sha256').update(keys.map(k => process.env[k]).join('-')).digest('hex')",
+        "require('node:fs').writeFileSync(" + JSON.stringify(received) + ", JSON.stringify({pid:process.pid,digest}))",
+        "process.env.MOCK_CLI_SCRIPT = JSON.stringify([{output:'accepted'}])",
+        "if (process.env.CODEX_HOME) process.env.MOCK_CLI_ROLLOUT_FILE = " + JSON.stringify(rollout),
+        "import(" + JSON.stringify(cli) + ")",
+      ].join('\n'), { mode: 0o700 })
+      const cliHome = path.join(root, 'cli-home')
+      await fs.mkdir(cliHome, { mode: 0o700 })
+      await fs.writeFile(path.join(cliHome, 'config.toml'), 'model = "test"\n')
+      deps.issueAgentCliCredential = async () => ({ token: task, expires_at: new Date(Date.now() + 30000).toISOString() })
+      deps.computerUseEnv = async () => ({ CRABOT_COMPUTER_USE_TOKEN: desktop })
+      const recheck = vi.fn()
+      deps.admitWorkerConnection = async () => ({
+        env: mode === 'self' ? {} : { [field]: model, ...(impl === 'codex' ? { CODEX_HOME: cliHome } : {}) },
+        assertCurrent: recheck, dispose: async () => {},
+      })
+      const shared = { dataDir, tmux, resolveUserLevelBinary: async () => ({ binary, global_detected: false }) }
+      const adapter = impl === 'codex'
+        ? new CodexWorkerAdapter({ ...shared, codexHomeSource: path.join(root, 'isolated-codex'), sessionDiscoveryTimeoutMs: 1000 })
+        : new ClaudeCodeAdapter({ ...shared, claudeConfigPath: path.join(root, 'isolated-claude.json'), claudeProjectsDir: path.join(root, 'projects') })
+      deps.adapters.set(impl, adapter)
+      try {
+        const { worker } = await harness.spawnRequestWorker({ ...params, impl }, caller)
+        expect(worker.external_presences?.[0].carrier).toMatchObject({ kind: 'tmux' })
+        const carrier = await tmux.readProcessCarrier('crabot-w-' + worker.worker_id + '-1')
+        expect(JSON.parse(await fs.readFile(received, 'utf8'))).toEqual({
+          pid: carrier.pane_pid, digest: createHash('sha256').update([mode === 'self' ? '' : model, task, desktop].join('-')).digest('hex'),
+        })
+        const receipts = await new InputDeliveryStore(path.join(root, 'workers')).list(worker.worker_id)
+        expect(receipts).toEqual([expect.objectContaining({ state: 'delivered', manager_key: key })])
+        expect((await guard.load(worker.worker_id))!.source.sender_friend_id).toBe('actual-owner')
+        expect(recheck.mock.calls.length).toBeGreaterThanOrEqual(3)
+        for (const value of [model, task, desktop]) expect(JSON.stringify({ worker, receipts })).not.toContain(value)
+      } finally {
+        for (const { worker } of await ledger.listAllWorkers()) await tmux.killSession('crabot-w-' + worker.worker_id + '-1')
+        await adapter.dispose()
+      }
+    }, 20000,
+  )
 
   function nativeWorkers() {
     const deps = (harness as any).deps

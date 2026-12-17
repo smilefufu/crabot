@@ -13,7 +13,9 @@ import { randomUUID } from 'node:crypto'
 import { buildChildEnv, CORE_AGENT_RUNTIME_BEARER_ENV, scrubChildEnv } from '../../core/runtime-env.js'
 import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import os from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared/dist/agent-worker-terminal.js'
 import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import {
@@ -71,6 +73,17 @@ export type TmuxSession = TmuxControlEndpoint & {
   enableRemainOnExit?: () => Promise<void>
 }
 
+interface PrivateStart {
+  command: string[]
+  handoff(original: TmuxProcessCarrier, env: Record<string, string>, verify: () => Promise<WorkerProcessIdentity>): Promise<void>
+  close(): Promise<void>
+}
+
+const PRIVATE_WORKER_KEYS = [CODEX_ADMIN_PROVIDER_KEY_ENV, 'ANTHROPIC_AUTH_TOKEN', 'CRABOT_TOKEN', 'CRABOT_COMPUTER_USE_TOKEN']
+export function privateWorkerStart(env: Record<string, string>): boolean {
+  return !!currentWorkerLaunch() && PRIVATE_WORKER_KEYS.some(key => key in env)
+}
+
 export class TmuxDriver {
   private readonly tmuxBin: string
   private readonly commandTimeoutMs: number
@@ -103,9 +116,8 @@ export class TmuxDriver {
     assertHostExecutionAllowed()
     const controlEndpoint = await createTmuxControlEndpoint()
 
-    // P6-B 安全（两层）：
-    // ① credential 类值经 `-e` 会摊进 tmux argv（同机 ps 可读）→ 一律走 0600 wrapper；
-    // ② pane 基础环境继承自 tmux server（宿主 shell 的 ANTHROPIC_API_KEY 等会原样进 pane
+    // Registered personal tools receive model, task or desktop credentials only after the pane is verified.
+    // pane 基础环境继承自 tmux server（宿主 shell 的 ANTHROPIC_API_KEY 等会原样进 pane
     //    并发往第三方 endpoint，§6.5 要求显式 scrub）→ wrapper 用 `env -i` 从 scrub 后的
     //    allowlist 基础重建（buildScrubbedChildEnv）再叠加本次连接注入。
     const envEntries = Object.entries(scrubChildEnv(spec.env ?? {}))
@@ -121,37 +133,46 @@ export class TmuxDriver {
     // `env -i` drops tmux's own pane TERM. A detached Module Manager commonly
     // has TERM=dumb, which makes Codex stop for an interactive confirmation.
     merged.TERM = normalizedPaneTerm(merged.TERM ?? process.env.TERM)
-    const wrapperDir = await fs.mkdtemp(join(os.tmpdir(), 'crabot-tmux-env-'))
-    await fs.chmod(wrapperDir, 0o700)
-    const wrapperPath = join(wrapperDir, 'env.sh')
-    // ① `env -i` 在 tmux 命令行（argv 只有 wrapper 路径，无任何值）；② export 行只在
-    // wrapper 文件里（0600），连 env 进程 argv 的瞬时窗口都没有（R12）；③ pane 自删除
-    //（newSession 返回即删会赶在 exec 之前——竞态实证）。
-    const lines = Object.entries(merged).map(([key, value]) => `export ${key}=${shQuote(value)}`)
-    const paneCommand = spec.argv ? spec.argv.map(shQuote).join(' ') : spec.command
-    await fs.writeFile(
-      wrapperPath,
-      `#!/bin/sh
+    const opening = currentWorkerLaunch()
+    const envArgs: string[] = ['-e', CORE_AGENT_RUNTIME_BEARER_ENV + '=']
+    const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
+    let wrapperDir: string | undefined, start: PrivateStart | undefined, sessionCreated = false
+    try {
+      let command: string[]
+      if (opening && privateWorkerStart(merged)) {
+        if (!spec.argv) throw this.invalidCarrier()
+        delete merged.NODE_OPTIONS
+        const startup = require('../../../../scripts/lib/personal-worker-start.cjs')
+        const original: PrivateStart = await startup.prepare(join(dirname(controlEndpoint.socket_path), 'start.sock'), spec.argv)
+        start = original
+        command = original.command
+      } else {
+        wrapperDir = await fs.mkdtemp(join(os.tmpdir(), 'crabot-tmux-env-'))
+        await fs.chmod(wrapperDir, 0o700)
+        const wrapperPath = join(wrapperDir, 'env.sh')
+        // ① `env -i` 在 tmux 命令行（argv 只有 wrapper 路径，无任何值）；② export 行只在
+        // wrapper 文件里（0600），连 env 进程 argv 的瞬时窗口都没有（R12）；③ pane 自删除
+        //（newSession 返回即删会赶在 exec 之前——竞态实证）。
+        const lines = Object.entries(merged).map(([key, value]) => `export ${key}=${shQuote(value)}`)
+        const paneCommand = spec.argv ? spec.argv.map(shQuote).join(' ') : spec.command
+        await fs.writeFile(
+          wrapperPath,
+          `#!/bin/sh
 rm -f -- "$0"
 rmdir -- "$(dirname "$0")" 2>/dev/null
 ${lines.join('\n')}
 exec ${paneCommand}
 `,
-      // 内层 exec：pane 的最终进程是真实命令本身（pane_current_command/liveness 依赖）
-      { mode: 0o600 },
-    )
-    // Multiple argv entries make scoped tmux start env directly. The script
-    // then execs the CLI in the original pane PID without a shell parent.
-    const command = this.privateScope
-      ? ['/usr/bin/env', '-i', '/bin/sh', wrapperPath]
-      : [`env -i sh ${shQuote(wrapperPath)}`]
-
-    const envArgs: string[] = ['-e', `${CORE_AGENT_RUNTIME_BEARER_ENV}=`]
-    const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
-    let sessionCreated = false
-    try {
+          // 内层 exec：pane 的最终进程是真实命令本身（pane_current_command/liveness 依赖）
+          { mode: 0o600 },
+        )
+        // Multiple argv entries make scoped tmux start env directly. The script
+        // then execs the CLI in the original pane PID without a shell parent.
+        command = this.privateScope
+          ? ['/usr/bin/env', '-i', '/bin/sh', wrapperPath]
+          : [`env -i sh ${shQuote(wrapperPath)}`]
+      }
       assertHostExecutionAllowed()
-      const opening = currentWorkerLaunch()
       if (opening) await opening.dispatch()
       const { stdout } = await this.run([
         'new-session',
@@ -171,8 +192,16 @@ exec ${paneCommand}
         spec.name,
         pipeCmd,
       ])
+      if (opening) {
+        const original = this.parseProcessCarrier(spec.name, stdout)
+        await opening.bindTmux(this, original)
+        if (start) {
+          await start.handoff(original, merged, () => opening.verifyRecipient(this, original))
+          await start.close()
+          start = undefined
+        }
+      }
       sessionCreated = true
-      if (opening) await opening.bindTmux(this, this.parseProcessCarrier(spec.name, stdout))
       await appendTmuxControlDiagnostic(spec.control_log_path, 'pipe_attached', {
         session_name: spec.name,
         pane_pipe: await this.panePipe(spec.name),
@@ -201,8 +230,9 @@ exec ${paneCommand}
       // 成功：wrapper 由 pane 自删除（rm -f $0），本进程不动它（newSession 返回时 pane
       // 可能尚未 exec，提前删目录会让 session 秒退——实测竞态）。
       // 失败：pane 永远不会起来，清掉孤儿 wrapper 目录。
-      if (wrapperDir && !sessionCreated) {
-        await fs.rm(wrapperDir, { recursive: true, force: true }).catch(() => {})
+      await start?.close()
+      if (!sessionCreated) {
+        if (wrapperDir) await fs.rm(wrapperDir, { recursive: true, force: true }).catch(() => {})
         await removeTmuxControlEndpoint(controlEndpoint)
       }
     }
@@ -371,6 +401,16 @@ exec ${paneCommand}
   }
 
   private clientEnv(): Record<string, string> {
+    if (currentWorkerLaunch()) {
+      // The first client can create a long-lived tmux server. Do not inherit the caller's execution environment.
+      const env: Record<string, string> = {}
+      for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TMUX_TMPDIR']) {
+        const value = process.env[key]
+        if (value !== undefined) env[key] = value
+      }
+      if (this.privateScope) env.LD_LIBRARY_PATH = this.privateScope.libraryPath
+      return env
+    }
     return this.privateScope
       ? buildChildEnv({ LD_LIBRARY_PATH: this.privateScope.libraryPath, TMUX: undefined, TMUX_PANE: undefined })
       : buildChildEnv()

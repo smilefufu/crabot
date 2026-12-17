@@ -37,7 +37,7 @@ import { randomUUID } from 'crypto'
 import { homedir } from 'os'
 import { execFile, spawn, type ChildProcess } from 'child_process'
 import { promisify } from 'util'
-import { TmuxDriver, type PaneSnapshot } from '../tmux/driver.js'
+import { TmuxDriver, privateWorkerStart, type PaneSnapshot } from '../tmux/driver.js'
 import { commitInput, waitForPaneChange, type InputCommitDiagnostic, type InputMode } from '../tmux/input-commit.js'
 import { parseRawControlKeys } from '../tmux/raw-control.js'
 import { DEFAULT_PASTE_READY_TIMEOUT_MS, waitForPasteReady } from '../tmux/paste-ready.js'
@@ -195,6 +195,15 @@ export function claudeWorkerConfigArgs(workspace: Workspace): string[] {
     if (personal) args.push('--setting-sources', '')
   }
   return args
+}
+
+function interactiveClaudeCommand(binary: string, workspace: Workspace, direct: boolean, session: string, resume = false) {
+  const config = claudeWorkerConfigArgs(workspace)
+  const instructions = workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace))
+  const permission = ['--permission-mode', 'auto']
+  const suffix = resume ? [...permission, '--resume', direct ? session : shQuote(session)] : ['--session-id', session, ...permission]
+  if (direct) return { argv: [binary, ...config, '--append-system-prompt', instructions, ...suffix] }
+  return { command: [binary, ...config.map(shQuote), '--append-system-prompt', shQuote(instructions), ...suffix].join(' ') }
 }
 
 /** 防止含凭据的 project MCP 配置被 worker 的普通 `git add -A` 带进仓库。 */
@@ -439,11 +448,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
    * 裸命令会 PATH 命中全局安装，违反「不得静默使用全局 binary」）。
    * resolver 未注入仅存在于单元测试 fixture。
    */
-  private async resolveBinForCommand(): Promise<string | undefined> {
+  private async resolveBinForCommand(raw = false): Promise<string | undefined> {
     if (!this.resolveUserLevelBinary) return this.claudeBin
     const resolved = await this.resolveUserLevelBinary()
     this.lastGlobalDetected = resolved.global_detected
-    return resolved.binary ? shQuote(resolved.binary) : undefined
+    return resolved.binary && (raw ? resolved.binary : shQuote(resolved.binary))
   }
 
   /** P6-B §6：静态 translator 声明，不按 detect 版本筛选。 */
@@ -996,9 +1005,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const sessionName = `crabot-w-${spec.worker_id}-${seq}`
     // P6-B：managed active binary 优先（与 detect 同顺序）——「install→verify→派活跑的是
     // 不同 binary」的版本错配/command not found 由此杜绝。
-    const spawnBin = await this.resolveBinForCommand()
+    const direct = privateWorkerStart({ ...spec.connection_env, ...spec.execution_env })
+    const spawnBin = await this.resolveBinForCommand(direct)
     if (!spawnBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.spawn: no user-level claude installation`)
-    const command = `${spawnBin} ${claudeWorkerConfigArgs(spec.workspace).map(shQuote).join(' ')} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(spec.workspace)))} --session-id ${sessionId} --permission-mode auto`
     const eventChannel = nativeEventChannel(spec.workspace, '.claude')
     const eventWatchOffset = await eventChannel.endOffset()
     const stopBaseline = await this.initialStopBaseline(eventChannel)
@@ -1008,7 +1017,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const controlEndpoint = await this.tmux.newSession({
       name: sessionName,
       cwd: spec.workspace.root,
-      command,
+      ...interactiveClaudeCommand(spawnBin, spec.workspace, direct, sessionId),
       env: { ...spec.connection_env, ...await workspaceGitBridgeEnv(dir, seq, spec.workspace_git), ...spec.execution_env,
         ...(spec.workspace.runtime_root ? { [EVENTS_FILE_ENV]: eventsFilePath(spec.workspace) } : {}) },
       control_log_path: controlDiagnosticPath({ dir, seq }),
@@ -1133,9 +1142,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       // resume 显式重复 --permission-mode auto，不能只依赖 workspace settings。session_ref 是 cc
       // 侧的会话 uuid，沿用不变。拼接时用 shQuote 转义 session_ref,防止 shell 注入(双层防御:
       // 入口已校验 UUID 格式,拼接时再加引号转义,提高防御深度)。
-      const resumeBin = await this.resolveBinForCommand()
+      const direct = privateWorkerStart({ ...opts?.connection_env, ...opts?.execution_env })
+      const resumeBin = await this.resolveBinForCommand(direct)
       if (!resumeBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.resume: no user-level claude installation`)
-      const command = `${resumeBin} ${claudeWorkerConfigArgs(workspace).map(shQuote).join(' ')} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace)))} --permission-mode auto --resume ${shQuote(prev.session_ref)}`
 
       // 锁纪律与 spawn 一致:tmux newSession 成功之后才落 meta(running)+注册 runtime。
       const eventChannel = nativeEventChannel(workspace, '.claude')
@@ -1144,7 +1153,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       const controlEndpoint = await this.tmux.newSession({
         name: sessionName,
         cwd: prevRuntime.workspaceRoot,
-        command,
+        ...interactiveClaudeCommand(resumeBin, workspace, direct, prev.session_ref, true),
         env: { ...opts?.connection_env, ...await workspaceGitBridgeEnv(dir, seq, opts?.workspace_git), ...opts?.execution_env,
           ...(prevRuntime.runtimeRoot ? { [EVENTS_FILE_ENV]: eventsFilePath(workspace) } : {}) },
         control_log_path: controlDiagnosticPath({ dir, seq }),

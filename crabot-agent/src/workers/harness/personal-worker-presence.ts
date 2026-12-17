@@ -17,6 +17,7 @@ const identity = () => require('../../../../scripts/lib/process-identity.cjs')
 
 interface Launch {
   bindConnection(check?: () => void): void
+  verifyRecipient(terminal: TmuxDriver, original: TmuxProcessCarrier): Promise<WorkerProcessIdentity>
   dispatch(): Promise<void>
   bindProcess(child: ChildProcess): Promise<void>
   bindTmux(terminal: TmuxDriver, original: TmuxProcessCarrier): Promise<void>
@@ -157,7 +158,7 @@ export class PersonalWorkerPresences {
       if (!active || !attempted || entry.record.carrier || !validPresence(worker, next)) throw unknown()
       await this.replace(entry, next)
     })
-    let verifyConnection: (() => void) | undefined
+    let verifyConnection: (() => void) | undefined, delivered = false
     const lease: Launch = {
       bindConnection: check => {
         if (!active || dispatching || (verifyConnection && verifyConnection !== check)) throw unknown()
@@ -173,6 +174,23 @@ export class PersonalWorkerPresences {
         if (!active) throw unknown()
         verifyConnection?.()
         attempted = true
+      },
+      verifyRecipient: async (terminal, original) => {
+        const target = entry.record.carrier
+        if (delivered || !active || !attempted || !verifyConnection || target?.kind !== 'tmux') throw unknown()
+        delivered = true
+        await authorize()
+        const saved = await this.ledger.findWorkerFromIndex(worker)
+        const presence = saved?.worker.external_presences?.find(item => item.incarnation_id === incarnation_id)
+        if (!saved || saved.managerKey !== entry.manager || saved.worker.task.status === 'closed'
+          || !isDeepStrictEqual(presence, entry.record)
+          || !isDeepStrictEqual(original, await terminal.readProcessCarrier(target.session_name))) throw unknown()
+        await this.verify()
+        const api = identity()
+        if (!active || this.entries.get(incarnation_id) !== entry || !api.sameProcess(target.server, originalProcess(target.server.pid))
+          || !api.sameProcess(target.pane, originalProcess(target.pane.pid, target.server.pid))) throw unknown()
+        verifyConnection()
+        return target.pane
       },
       bindProcess: async child => {
         if (!(child instanceof ChildProcess) || !child.pid || child.exitCode !== null || child.signalCode !== null) throw unknown()
