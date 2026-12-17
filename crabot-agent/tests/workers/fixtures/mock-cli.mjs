@@ -174,7 +174,8 @@ const pasteReadyDelayMs = Number(process.env.MOCK_CLI_PASTE_READY_DELAY_MS || '0
 
 function announcePasteReady() {
   process.stdout.write('\x1b[?2004h')
-  renderPrimaryComposer()
+  // A live startup dialog can enable bracketed paste without switching to the composer.
+  if (!process.env.MOCK_CLI_BANNER) renderPrimaryComposer()
   const readyFile = process.env.MOCK_CLI_READY_FILE
   if (readyFile) writeFileSync(readyFile, '')
 }

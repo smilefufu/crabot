@@ -1100,7 +1100,9 @@ describe.skipIf(!tmuxAvailable)('ClaudeCodeAdapter — prompt 投递验证(2026-
     const h = await adapter.spawn({ worker_id: workerId, prompt: '你好', workspace: { root: workspaceRoot } })
 
     await waitForIdle(adapter, h)
-    expect(reports).toContainEqual(expect.objectContaining({ completionSource: 'claude_stop' }))
+    // A Stop seen before spawn returns is folded into the first receipt instead of being sent twice.
+    const responses = [h.initial_input?.report, ...reports]
+    expect(responses.filter(report => report?.completionSource === 'claude_stop')).toHaveLength(1)
 
     await adapter.kill(h)
   })
@@ -3976,7 +3978,7 @@ describe.skipIf(!tmuxAvailable)('ClaudeCodeAdapter — 启动期就绪握手(\\e
       const text = terminal?.kind === 'unavailable' || !terminal ? '' : terminal.text
       expect(text).not.toContain('\u001b')
       expect(text).toContain('New MCP server found in this project: arXivPaper')
-      expect(tail).toMatch(/1\. Use this MCP server\n\s*2\. No, exit/)
+      expect(text).toMatch(/1\. Use this MCP server\n\s*2\. No, exit/)
     },
     30000,
   )
