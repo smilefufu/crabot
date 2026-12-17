@@ -17,6 +17,7 @@ import { join } from 'path'
 
 import type { PrincipalResolverDeps } from '../../src/manager/principal.js'
 import { buildManagerStack, reconcileManagerStack, type BootstrapDeps } from '../../src/manager/bootstrap.js'
+import type { HarnessDeps } from '../../src/workers/harness/harness.js'
 import { LedgerStore } from '../../src/workers/harness/ledger-store.js'
 import { NativeActivityStore } from '../../src/workers/harness/native-activity-store.js'
 import { InputDeliveryStore } from '../../src/workers/harness/input-delivery-store.js'
@@ -214,6 +215,50 @@ describe('manager bootstrap（P5 Task 1）', () => {
         expect(await stack.ledger.listAllWorkers()).toEqual([])
       } finally { await stack.dispose() }
     })
+
+  it('uses one personal presence ledger for both tools and rechecks the original Agent before reservation', async () => {
+    const system = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    const selected = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue(undefined)
+    let bearer = 'fixture-agent'
+    const check = vi.fn(async () => {})
+    const admit = vi.fn()
+    const stack = buildManagerStack(makeDeps({ assertExecutionAdmission: admit, assertExecutionProtectionReady: check,
+      coreRuntimeBearer: () => bearer }))
+    try {
+      const deps = (stack.harness as unknown as { deps: HarnessDeps }).deps
+      expect(deps.getPersonalWorkerPresences?.()).toBeUndefined()
+      selected.mockReturnValue('linux')
+      system.mockReturnValue(true)
+      expect(deps.getPersonalWorkerPresences?.()).toBeUndefined()
+      system.mockReturnValue(false)
+      bearer = ''
+      expect(() => deps.getPersonalWorkerPresences!()).toThrow('启动身份尚未就绪')
+      bearer = 'fixture-agent'
+      const owner = deps.getPersonalWorkerPresences!()!
+      expect(owner).toBeDefined()
+      expect(deps.getPersonalWorkerPresences!()).toBe(owner)
+      expect(deps.getPersonalExternalWorker?.()).toBeUndefined()
+      const key = 'wechat::sess-boot' as ManagerKey
+      const worker = makeLedgerWorker({ workerId: 'w-original', impl: 'codex', spawnedBySession: key })
+      await stack.ledger.upsertWorker(key, worker.worker_id, () => ({ ...worker, incarnations: [] }))
+      const attempt = { worker_id: worker.worker_id, incarnation_id: '9ac912ec-b830-4cc0-af57-0d3f783927db', impl: 'codex' as const }
+      const read = async () => (await stack.ledger.findWorker(worker.worker_id))!.worker.external_presences
+      await owner.run(attempt, async () => {}, async () => {
+        expect(await read()).toEqual([{ incarnation_id: attempt.incarnation_id, impl: 'codex', phase: 'prepared' }])
+      }, { cancelled: () => true })
+      expect(await read()).toBeUndefined()
+      expect(admit).toHaveBeenCalled()
+      expect(check).toHaveBeenCalled()
+      const start = vi.fn()
+      check.mockImplementationOnce(async () => { bearer = 'other-agent' })
+      await expect(owner.run({ ...attempt, impl: 'claude-code' }, async () => {}, start)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      bearer = 'fixture-agent'
+      system.mockReturnValue(true)
+      await expect(owner.run(attempt, async () => {}, start)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      expect(start).not.toHaveBeenCalled()
+      expect(await read()).toBeUndefined()
+    } finally { await stack.dispose() }
+  })
 
   it('keeps the group Memory fallback when refreshing an unchanged Worker authority', async () => {
     const permissions = (await makePrincipalResolver().resolvePermissions({ channelId: 'wechat', sessionId: 'sess-boot', sessionType: 'group' }))!

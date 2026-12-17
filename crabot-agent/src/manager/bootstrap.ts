@@ -1,8 +1,7 @@
-import { RuntimeRpcError, assertWorkspaceExecutionAllowed, getProcessRpcPeer, workspaceMaintenancePending } from 'crabot-shared'
+import { RuntimeRpcError, assertWorkspaceExecutionAllowed, workspaceMaintenancePending } from 'crabot-shared'
 import { installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../engine/execution-protection.js'
-import { verifyPersonalWorkerConnection } from '../workers/personal-external-connection.js'
-import { callPersonalExternalWorker } from '../workers/personal-external-client.js'
-import type { PersonalExternalWorkerTransport } from '../workers/personal-external-spawn.js'
+import { PersonalWorkerPresences } from '../workers/harness/personal-worker-presence.js'
+import { TmuxDriver } from '../workers/tmux/driver.js'
 import { isDeepStrictEqual } from 'node:util'
 import { allowed } from '../permissions/tool-authorization.js'
 import { ConversationRequestRunner, resolveExecuteRequestSource } from './conversation-request-runner.js'
@@ -513,32 +512,38 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       ceilings: [bound.request.permission_sources.group, ...(bound.worker.origin.request!.execution_scope === 'request' && bound.request.permission_sources.friend ? [bound.request.permission_sources.friend] : [])],
     } }))
   } : undefined
-  const personalExternalWorker: PersonalExternalWorkerTransport = {
-    call: (request, deadline) => callPersonalExternalWorker(deps.messagingDeps.rpcClient, deps.coreRuntimeBearer?.(), request, deadline),
-    connection: async (impl, challenge, deadline) => {
-      if (!deps.assertWorkerImplReady) throw new RuntimeRpcError('NOT_READY', '外部工具尚未就绪。')
-      await deps.assertWorkerImplReady(impl)
-      await verifyPersonalWorkerConnection(impl, () => deps.workerImplSnapshot?.(), async expected_policy_revision => {
-        const port = await deps.messagingDeps.getAdminPort()
-        const peer = getProcessRpcPeer(), bearer = deps.coreRuntimeBearer?.()
-        if (!peer || !bearer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
-        return peer.callUserExternalWorkerConnection(port, { impl, expected_policy_revision }, bearer, challenge,
-          Math.min(3000, deadline - Date.now()))
-      })
-    },
-    permission: async (params, challenge, deadline) => {
-      const port = await deps.messagingDeps.getAdminPort()
-      const peer = getProcessRpcPeer(), bearer = deps.coreRuntimeBearer?.()
-      if (!peer || !bearer) throw new RuntimeRpcError('FORBIDDEN', '原 Agent 或本人后台的私有连接不可用。')
-      return peer.callUserExternalWorkerPermission(port, 'resolve_request_permission_source', params, bearer, challenge,
-        Math.min(3000, deadline - Date.now()))
-    },
+  // Selection is lazy: constructing the stack must not probe an installation or an external tool.
+  const tmux = new TmuxDriver()
+  let personalOwner: PersonalWorkerPresences | undefined
+  function getPersonalWorkerPresences(): PersonalWorkerPresences | undefined {
+    const selected = !requiresManagedSystemExecution() && installedPersonalExecutionPlatform()
+    if (!selected) {
+      if (personalOwner) throw new RuntimeRpcError('FORBIDDEN', '无法核实原个人安装。')
+      return undefined
+    }
+    if (!personalOwner) {
+      const original = deps.coreRuntimeBearer?.()
+      const { assertExecutionAdmission, assertExecutionProtectionReady } = deps
+      if (!original || !assertExecutionAdmission || !assertExecutionProtectionReady) {
+        throw new RuntimeRpcError('FORBIDDEN', '个人 Agent 的启动身份尚未就绪。')
+      }
+      const check = () => {
+        if (deps.coreRuntimeBearer?.() !== original || deps.isClosing?.()
+          || requiresManagedSystemExecution() || installedPersonalExecutionPlatform() !== selected) {
+          throw new RuntimeRpcError('FORBIDDEN', '无法核实原个人 Agent。')
+        }
+        assertExecutionAdmission()
+      }
+      personalOwner = new PersonalWorkerPresences(ledger, async () => {
+        check()
+        await assertExecutionProtectionReady()
+        check()
+      }, tmux)
+    }
+    return personalOwner
   }
   const harnessDeps: HarnessDeps = {
-    getPersonalExternalWorker() {
-      if (requiresManagedSystemExecution()) return undefined
-      return installedPersonalExecutionPlatform() ? personalExternalWorker : undefined
-    },
+    getPersonalWorkerPresences,
     resolvePermissions: async (_worker, context) => {
       const target = context.target_session
       if (!target || context.manager_key !== `${target.channel_id}::${target.session_id}`) return null
@@ -707,6 +712,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   adapters.set(
     'claude-code',
     new ClaudeCodeAdapter({
+      tmux,
       dataDir: adapterDataDir('claude-code'),
       readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
@@ -718,6 +724,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   adapters.set(
     'codex',
     new CodexWorkerAdapter({
+      tmux,
       dataDir: adapterDataDir('codex'),
       readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
