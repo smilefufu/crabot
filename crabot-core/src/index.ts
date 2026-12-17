@@ -133,7 +133,7 @@ import { scheduleRestart } from './restart-policy.js'
 import { checkDiskLow } from './disk-watcher.js'
 import { resolveExecutable } from './executable-resolver.js'
 import { terminateProcessTree, waitForProcessTreeExit } from './process-tree.js'
-import { ModuleRuntimeRegistry, probeProcessStartIdentity, inspectWindowsPortOwners } from './module-runtime-registry.js'
+import { areOnlyConsoleHostChildren, ModuleRuntimeRegistry, probeProcessStartIdentity, inspectWindowsPortOwners } from './module-runtime-registry.js'
 import type {
   ModuleRuntimeRecord,
   OrphanTerminationCandidate,
@@ -5772,7 +5772,7 @@ export class ModuleManager {
       if (processJob && this.useIpc) {
         try {
           const children = native.listChildProcessIds(proc.pid)
-          windowsJobBound = Array.isArray(children) && children.length === 0
+          windowsJobBound = areOnlyConsoleHostChildren(children, pid => native.inspectProcess(pid))
         } catch {
           windowsJobBound = false
         }
