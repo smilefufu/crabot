@@ -1,10 +1,48 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DesktopController } from '../dist/controller.js'
+import identity from '../dist/bootstrap/scripts/lib/process-identity.cjs'
 import { fileURLToPath } from 'node:url'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
+
+test('packaged Linux reconnects to the original MM and rechecks the shared instance under the stop lock', async t => {
+  const coreRoot = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'personal-controller-')))
+  await fs.writeFile(path.join(coreRoot, 'core-release.json'), '{}')
+  const dataRoot = path.join(coreRoot, 'data')
+  const controller = new DesktopController({ coreRoot, dataRoot, appVersion: 'fixture', platform: 'linux', packaged: true })
+  t.after(async () => { controller.close(); await fs.rm(coreRoot, { recursive: true, force: true }) })
+  const events = []
+  const mm = identity.inspectProcess(process.pid)
+  let observed = mm
+  const runtime = {
+    inspectInstance: data => {
+      assert.equal(data, dataRoot); events.push('inspect')
+      return { state: 'running', record: { install_root: coreRoot, mm } }
+    },
+    identity: { inspectProcess: pid => pid === mm.pid ? observed : null, sameProcess: identity.sameProcess },
+  }
+  controller.load = async file => {
+    if (file.endsWith('instance-runtime.mjs')) return runtime
+    if (file.endsWith('cli-lock.mjs')) return {
+      acquireCliLock: async (data, operation) => { assert.equal(data, dataRoot); events.push(operation); return 'data' },
+      releaseCliLock: handle => events.push('release-' + handle),
+    }
+    if (file.endsWith('instance-controller.mjs')) return { stopInstance: async data => { assert.equal(data, dataRoot); events.push('stop') } }
+    throw new Error('Unexpected adapter: ' + file)
+  }
+  controller.host.reconnect = async () => { events.push('reconnect') }
+  await controller.reconnect()
+  assert.equal((await controller.stop()).phase, 'stopped')
+  assert.deepEqual(events.splice(0), ['inspect', 'reconnect', 'desktop-stop', 'inspect', 'stop', 'release-data'])
+
+  observed = { ...mm, started: 'replacement' }
+  assert.equal((await controller.reconnect()).phase, 'stopped')
+  runtime.inspectInstance = () => { events.push('unverified'); throw new Error('Unverified controller') }
+  assert.equal((await controller.stop()).phase, 'error')
+  assert.deepEqual(events, ['inspect', 'desktop-stop', 'unverified', 'release-data'])
+})
 
 test('a stopped GUI observes an externally started shared core without starting it itself', async t => {
   const controller = new DesktopController({ coreRoot: '/unused', dataRoot: '/unused', appVersion: 'fixture', platform: process.platform })

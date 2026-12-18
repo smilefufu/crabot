@@ -63,6 +63,87 @@ test('explicitly stopped and already-running users are preserved; global busy di
   await assert.rejects(controlSystemUser(entry, 'start', stopped, { available: () => { throw new Error('maintenance busy') }, invoke: () => assert.fail() }), /maintenance busy/)
 })
 
+test('explicit stop settles the Root-owned resources even after the Core is already stopped', async t => {
+  const entry = fixture(t), requests = []
+  const result = await controlSystemUser(entry, 'stop', stopped, { available: () => {}, observe: () => stopped,
+    invoke: () => assert.fail('an idle Core must not be started or signalled'), executionRequest: async (target, request) => {
+      assert.equal(target, entry); requests.push(request)
+      const lock = identity.tryFileLock(path.join(entry.data_dir, 'cli.lock'), '{}')
+      try { assert.equal(lock, null, 'resource settlement must hold the original lifecycle lock') }
+      finally { if (lock) identity.releaseFileLock(lock) }
+    } })
+  assert.equal(requests.length, 1); assert.equal(requests[0].method, 'stop_core')
+  assert.match(requests[0].startup_id, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/)
+  assert.deepEqual(result, { state: 'stopped' })
+})
+
+test('an idle Core with unconfirmed Root resource settlement is not reported as skipped', async t => {
+  const entry = fixture(t), pending = new Error('original control credit is still held')
+  await assert.rejects(controlSystemUser(entry, 'stop', stopped, { available: () => {}, observe: () => stopped,
+    invoke: () => assert.fail(), executionRequest: async () => { throw pending } }), error => error === pending)
+})
+
+test('explicit stop hands a locally unverified controller to Root using only its exact original startup', async t => {
+  const entry = fixture(t), requests = [], startup_id = 'a0000000-0000-4000-8000-000000000001'
+  const unavailable = Object.assign(new Error('original controller exited'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
+  let observations = 0
+  const result = await controlSystemUser(entry, 'stop', undefined, { available: () => {},
+    observe: () => { if (++observations === 1) throw unavailable; return stopped },
+    invoke: () => assert.fail('no local signal or service invocation'), executionRequest: async (bound, request) => {
+      assert.equal(bound, entry);assert.ok(cliLockToken(path.join(entry.data_dir, 'cli.lock')))
+      requests.push(request)
+      if (request.method === 'get_core') return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) } }
+      assert.deepEqual(request, { method: 'stop_core', startup_id })
+    } })
+  assert.deepEqual(result, { state: 'stopped' })
+  assert.deepEqual(requests, [{ method: 'get_core' }, { method: 'stop_core', startup_id }])
+})
+
+test('unverified-controller stop preserves preview binding, complete Root identity and original errors', async t => {
+  const entry = fixture(t), startup_id = 'a0000000-0000-4000-8000-000000000001'
+  for (const change of [{ uid: 1003 }, { phase: 'starting' }, { controller: null }, { controller: { owner: '0' } },
+    { startup_id: '../not-an-id' }, { startup_id: 'a0000000-0000-4000-8000-000000000002' }]) {
+    const original = Object.assign(new Error('identity unknown'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' }), requests = []
+    await assert.rejects(controlSystemUser(entry, 'stop', running('execution:' + startup_id), { available: () => {},
+      observe: () => { throw original }, invoke: () => assert.fail(), executionRequest: async (_, request) => {
+        requests.push(request);return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) }, ...change }
+      } }), error => error === original)
+    assert.deepEqual(requests, [{ method: 'get_core' }])
+  }
+})
+
+test('unverified-controller stop never reports success when Root refuses or the final observation is unsettled', async t => {
+  const entry = fixture(t), startup_id = 'a0000000-0000-4000-8000-000000000001'
+  for (const mode of ['Root-refuses', 'still-running', 'revoked']) {
+    const pending = Object.assign(new Error('original exit unknown'), { code: 'CRABOT_SYSTEM_SERVICE_UNSETTLED' }), requests = []
+    let observations = 0, revoked = false
+    await assert.rejects(controlSystemUser(entry, 'stop', undefined, {
+      available: () => { if (revoked) throw pending },
+      observe: () => { if (++observations === 1) throw Object.assign(new Error('unverified'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' });return running('replacement') },
+      invoke: () => assert.fail(), executionRequest: async (_, request) => {
+        requests.push(request)
+        if (request.method === 'get_core') { revoked = mode === 'revoked';return { uid: entry.uid, phase: 'running', startup_id, controller: { owner: String(entry.uid) } } }
+        if (mode === 'Root-refuses') throw pending
+      } }), mode === 'still-running' ? { code: 'CRABOT_SYSTEM_STOP_UNKNOWN' } : error => error === pending)
+    assert.equal(requests.some(request => request.method === 'start_core'), false)
+    if (mode === 'revoked') assert.deepEqual(requests, [{ method: 'get_core' }])
+  }
+})
+
+test('unknown controller status still refuses start and restart without any resource operation', async t => {
+  const entry = fixture(t), original = Object.assign(new Error('unverified'), { code: 'CRABOT_SYSTEM_INSTANCE_CHANGED' })
+  for (const action of ['start', 'restart']) await assert.rejects(controlSystemUser(entry, action, undefined, {
+    available: () => {}, observe: () => { throw original }, invoke: () => assert.fail(), executionRequest: () => assert.fail(),
+  }), error => error === original)
+})
+
+test('a replacement after idle resource settlement is refused without stopping or starting it', async t => {
+  const entry = fixture(t); let checks = 0
+  await assert.rejects(controlSystemUser(entry, 'stop', stopped, { available: () => {},
+    observe: () => ++checks === 1 ? stopped : running('replacement'), invoke: () => assert.fail(), executionRequest: async () => {} }),
+  { code: 'CRABOT_SYSTEM_STOP_UNKNOWN' })
+})
+
 test('startup is not successful until module health is verified', async t => {
   const entry = fixture(t); let calls = 0
   await assert.rejects(controlSystemUser(entry, 'start', stopped, { available: () => {}, waitMs: 0,
@@ -133,12 +214,25 @@ test('managed control never recreates a missing bound data root before observing
 })
 
 
-test('control uses the canonical lifecycle lock and stop target for a same-directory parent alias', { skip: process.platform === 'win32' }, async t => {
+test('control holds the canonical lifecycle lock during the root-owned stop for a same-directory parent alias', { skip: process.platform === 'win32' }, async t => {
   const entry = fixture(t), real = entry.data_dir, parent = path.dirname(real), alias = path.join(parent, 'control-alias')
   fs.symlinkSync(parent, alias, 'dir'); entry.data_dir = path.join(alias, path.basename(real))
   const observations = [running('old'), running('old'), stopped]
   const result = await controlSystemUser(entry, 'stop', running('old'), { available: () => {}, observe: () => observations.shift(),
-    stop: directory => { assert.equal(directory, real); assert.ok(cliLockToken(path.join(real, 'cli.lock'))) },
-    invoke: async (_, args) => assert.deepEqual(args, ['stop', 'crabot.service']) })
+    invoke: async (_, args, observed) => {
+      assert.ok(cliLockToken(path.join(real, 'cli.lock')));assert.deepEqual(args, ['stop', 'crabot.service']);assert.equal(observed.generation, 'old')
+    } })
   assert.deepEqual(result, { state: 'stopped' })
+})
+
+test('stop can settle idle residual work under the data lock without stopping a replacement Core', async t => {
+  const entry = fixture(t);let observations = 0, requests = 0
+  const result = await controlSystemUser(entry, 'stop', undefined, { available: () => {}, observe: async () => {
+    if (++observations === 1) throw Object.assign(new Error('work pending'), { code: 'CRABOT_SYSTEM_WORK_UNSETTLED' })
+    return stopped
+  }, invoke: () => assert.fail('no service or arbitrary process stop'), executionRequest: async (bound, request) => {
+    requests++;assert.equal(bound, entry);assert.equal(request.method, 'stop_core');assert.match(request.startup_id, /^[a-f0-9-]{36}$/)
+    assert.ok(cliLockToken(path.join(entry.data_dir, 'cli.lock')))
+  } })
+  assert.deepEqual(result, { state: 'stopped' });assert.equal(requests, 1)
 })

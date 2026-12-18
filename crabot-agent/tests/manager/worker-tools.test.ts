@@ -1,6 +1,8 @@
 import { ManagerToolCatalog, createManagerToolFaceState, NORMAL_MANAGER_CORE_NAMES, DAILY_REFLECTION_CORE_NAMES } from '../../src/manager/tools/tool-catalog.js'
+import { toOpenAITool } from '../../src/engine/openai-adapter.js'
 import { executeToolBatches } from '../../src/engine/tool-orchestration.js'
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { RpcCallError, RuntimeRpcError } from 'crabot-shared'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -210,6 +212,27 @@ afterEach(async () => {
 // ---- 工具面形状 ----
 
 describe('buildWorkerTools — 工具面形状', () => {
+  it('reports the registry execution restriction to the Manager without suggesting installation', async () => {
+    const { harness } = await makeHarness()
+    const restriction = '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+    const tools = buildWorkerTools({ harness, context: () => CTX, workerImplSnapshot: () => ({
+      revision: 1, default_impl: 'codex', preference: { codex: '代码优先' }, observed_at: now(),
+      statuses: [{ impl: 'codex', enabled: true, installed: false, ready: false, verification: 'never', execution_restriction: restriction, detail: restriction }],
+    }) })
+    const spawn = toOpenAITool(tools.find(item => item.name === 'spawn_worker')!).function
+    expect(spawn.description).toContain('system mode 只支持内置 Worker')
+    expect(spawn.parameters).toMatchObject({ properties: { impl: {
+      enum: ['builtin', 'claude-code', 'codex'], description: expect.stringContaining('明确指定外部执行器时说明限制，不改派'),
+    } } })
+    const list = tools.find(item => item.name === 'list_worker_implementations')!
+    expect(toOpenAITool(list).function.description).toContain('已保存的偏好')
+    const result = await list.call({}, {})
+    expect(parseOutput(result.output)).toMatchObject({
+      default_impl: 'codex', preference: { codex: '代码优先' },
+      implementations: [{ impl: 'codex', ready: false, execution_restriction: restriction }],
+    })
+  })
+
   it('普通 Manager 有十八项 worker 工具；状态、活动、Git 与回合查询均为只读', async () => {
     const { harness } = await makeHarness()
     const tools = buildWorkerTools({ harness, context: () => CTX })
@@ -274,7 +297,7 @@ describe('worker observation and turn closure', () => {
     }))
     const tools = buildWorkerTools({ harness, context: () => CTX, readWorkerActivity })
     const getWorkerActivity = tools.find((tool) => tool.name === 'get_worker_activity')!
-    expect(getWorkerActivity.description).toContain('脱敏 error evidence')
+    expect(getWorkerActivity.description).toContain('脱敏错误')
     expect(getWorkerActivity.inputSchema.properties?.view.description).toContain('错误证据')
 
     const assistant = await getWorkerActivity.call({ worker_id: worker.worker_id }, {})
@@ -719,6 +742,32 @@ describe('worker observation and turn closure', () => {
 // ---- spawn_worker ----
 
 describe('spawn_worker', () => {
+  it.each([
+    { code: 'CAPACITY_WAIT', action: '完成通知', ErrorType: RuntimeRpcError },
+    { code: 'OUTCOME_UNKNOWN', action: '不要换工具重发', ErrorType: RuntimeRpcError },
+    { code: 'CAPACITY_WAIT', action: '完成通知', ErrorType: RpcCallError },
+    { code: 'OUTCOME_UNKNOWN', action: '不要换工具重发', ErrorType: RpcCallError },
+  ])('distinguishes $code from $ErrorType.name without starting another Worker', async ({ code, action, ErrorType }) => {
+    const { harness } = await makeHarness()
+    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(new ErrorType(code, '原执行条件暂不可用'))
+    const spawn = buildWorkerTools({ harness, context: () => CTX }).find(tool => tool.name === 'spawn_worker')!
+    const result = await spawn.call({ title: 'synthetic', prompt: 'synthetic', impl: 'codex' }, {})
+    expect(result.isError).toBe(true)
+    expect(result.output).toContain(code)
+    expect(result.output).toContain('原任务')
+    expect(result.output).toContain(action)
+    expect(attempt).toHaveBeenCalledTimes(1)
+    expect(attempt.mock.calls[0][0].impl).toBe('codex')
+  })
+  it('keeps an unrelated adapter error separate from a Core capacity response', async () => {
+    const { harness } = await makeHarness()
+    const attempt = vi.spyOn(harness, 'spawnWorker').mockRejectedValue(Object.assign(new Error('原适配器暂忙'), { code: 'CAPACITY_WAIT' }))
+    const spawn = buildWorkerTools({ harness, context: () => CTX }).find(tool => tool.name === 'spawn_worker')!
+    const result = await spawn.call({ title: 'synthetic', prompt: 'synthetic', impl: 'codex' }, {})
+    expect(result.isError).toBe(true)
+    expect(result.output).not.toContain('[CAPACITY_WAIT]')
+    expect(attempt).toHaveBeenCalledTimes(1)
+  })
   it('task=false 不影响当前会话派发；缺主体才拒绝新建执行器', async () => {
     const { harness, fake } = await makeHarness()
     const context: WorkerToolsContext = {

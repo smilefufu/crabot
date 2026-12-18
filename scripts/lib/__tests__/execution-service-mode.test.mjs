@@ -1,0 +1,80 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { tmpdir } from 'node:os'
+import { spawn } from 'node:child_process'
+
+async function run(t, scenario, extraArgs = []) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(tmpdir(), 'crabot-execution-mode-')))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true }); fs.writeFileSync(path.join(root, name), text) }
+  const prefix = `import fs from 'node:fs';const root=process.env.FIXTURE_ROOT;const mark=value=>fs.appendFileSync(root+'/events',value+'\\n');`
+  write('package.json', '{"type":"module"}')
+  fs.mkdirSync(path.join(root, 'scripts'), { recursive: true })
+  fs.copyFileSync(new URL('../../execution-service.mjs', import.meta.url), path.join(root, 'scripts/execution-service.mjs'))
+  // Test only the actual Root entry's composition and shutdown. Installation, OS identity and backend graph are explicit substitutes.
+  write('preload.mjs', `import fs from 'node:fs';Object.defineProperty(process,'platform',{value:'linux'});process.getuid=()=>0;process.geteuid=()=>0;
+    const read=fs.readFileSync;fs.readFileSync=(p,...args)=>p==='/proc/sys/kernel/random/boot_id'?'b0000000-0000-4000-8000-000000000001':read(p,...args);`)
+  write('runtime/bin/python3.12', 'fixture-runtime-not-executed'); write('execution-profile.json', '{}')
+  write('scripts/lib/root-execution-installation.mjs', prefix + `let n=0;
+    const installed=()=>({core_id:'a'.repeat(64),programs:{node:process.execPath,controller:root+'/fixed-controller',core:root+'/fixed-core',helper:root+'/fixed-helper'}});
+    export const verifyExecutionInstallation=async()=>{mark('full-qualification');
+      if(['backend-broken','damaged-backend'].includes(process.env.SCENARIO))throw Error('backend material absent');
+      n++;return {...installed(),deployment_mode:process.env.SCENARIO==='user'||process.env.SCENARIO==='changed'&&n>1?'user':'system'};
+    }`)
+  write('scripts/lib/product-runtime.cjs', `module.exports={loadProductRuntime:()=>({executables:{python:process.env.FIXTURE_ROOT+'/runtime/bin/python3.12'},pythonHome:process.env.FIXTURE_ROOT+'/runtime'})}`)
+  write('scripts/lib/execution-install-diagnostics.mjs', 'export const executionInstallRetry=()=>"fixed repair"')
+  write('scripts/lib/execution-systemd-boot.mjs', 'export const activeExecutionBootInvocation=async()=>null;export const executionManagerState=async()=>"running"')
+  write('scripts/lib/process-identity.cjs', 'module.exports={marker:"native-boundary-fixture"}')
+  write('scripts/lib/system-registry.mjs', prefix + `export class SystemRegistry{constructor(){mark('system-registry')}read(){return [{uid:1001}]}verifyAccount(){mark('system-account')}}
+    export const resolveLinuxAccount=()=>({uid:63001,gid:63001});`)
+  write('scripts/lib/system-execution-control.mjs', prefix + 'export const assertExecutionStartupAvailable=()=>mark("system-availability")')
+  write('crabot-core/dist/execution-platform-install.js', `export const executionInstallFile='fixed';export class ExecutionPlatformInstallJournal{
+    read(){return {phase:'prepared',binding:{boot_id:'b0000000-0000-4000-8000-000000000001'}}}
+  }`)
+  write('crabot-core/dist/execution-platform-upgrade.js', 'export const executionPlatformUpgradeFile="fixed";export class ExecutionPlatformUpgradeJournal{read(){return null}};export const activeExecutionPlatformInstall=first=>{if(process.env.SCENARIO==="unprepared")throw Error("not prepared");return first}')
+  write('crabot-core/dist/execution-platform-boot.js', 'export const executionBootRecoveryFile="fixed";export class ExecutionPlatformBootJournal{};export const assertExecutionBootPrepared=()=>{throw new Error("unexpected boot")};')
+  write('crabot-core/dist/execution-service-listener.js', prefix + `export const listenExecutionServices=async(native,factory)=>{
+    await factory('c0000000-0000-4000-8000-000000000001',()=>{});
+    return {suspendAdmission(){mark('suspended')},async close(){mark('closed')}};
+  }`)
+  write('crabot-core/dist/execution-installed-runtime.js', prefix + `export const createInstalledLinuxExecutionServices=async input=>{
+    const account=input.registry.read()[0];await input.assertAvailable({owner:'0'},account.uid,'start_core');
+    const qualified=await input.qualifyInstallation();mark('graph:'+input.deployment_mode+':'+qualified);
+    return {};
+  }`)
+  let stdout = '', stderr = '', signalled = false
+  const child = spawn(process.execPath, ['--import', path.join(root, 'preload.mjs'), path.join(root, 'scripts/execution-service.mjs'), ...extraArgs], {
+    env: { PATH: process.env.PATH, FIXTURE_ROOT: root, SCENARIO: scenario }, stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const result = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('Root entry fixture did not finish')) }, 5000)
+    child.once('error', error => { clearTimeout(timer); reject(error) })
+    child.stdout.on('data', bytes => {
+      stdout += bytes
+      if (stdout.includes('已发布受保护') && !signalled) { signalled = true; child.kill('SIGTERM') }
+    })
+    child.stderr.on('data', bytes => { stderr += bytes })
+    child.once('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal }) })
+  })
+  const events = fs.existsSync(path.join(root, 'events')) ? fs.readFileSync(path.join(root, 'events'), 'utf8').trim().split('\n') : []
+  return { ...result, stdout, stderr, events }
+}
+
+test('actual Root system entry keeps the original registry and maintenance adapter', async t => {
+  const r = await run(t, 'system'); assert.equal(r.code, 0, r.stderr)
+  assert.ok(r.events.includes('system-registry')); assert.ok(r.events.includes('system-availability')); assert.ok(r.events.includes('graph:system:true'))
+  assert.ok(r.events.includes('suspended')); assert.ok(r.events.includes('closed'))
+})
+test('Root qualification rejects a changed metadata deployment mode within the same service generation', async t => {
+  const r = await run(t, 'changed'); assert.equal(r.code, 0, r.stderr)
+  assert.ok(r.events.includes('graph:system:false')); assert.ok(r.events.includes('closed'))
+})
+test('original full entry refuses backend material failure, non-system mode, and extra arguments before loading the graph', async t => {
+  for (const [scenario, args] of [['backend-broken', []], ['user', []], ['system', ['user-base']]]) {
+    const r = await run(t, scenario, args); assert.equal(r.code, 1)
+    assert.match(r.stderr, /verify_installation/)
+    assert.ok(!r.events.some(value => value.startsWith('graph:')))
+  }
+})

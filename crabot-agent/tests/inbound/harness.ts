@@ -141,6 +141,22 @@ export function makeAgentConfig(opts: {
   }
 }
 
+/** 仅为会实际构造内置 Worker 的入站用例提供模型及随包技能。 */
+export function makeWorkerAgentConfig(
+  opts: Omit<Parameters<typeof makeAgentConfig>[0], 'configured'>,
+  skillNames: readonly string[],
+): UnifiedAgentConfig {
+  const config = makeAgentConfig({ ...opts, configured: true })
+  const settings = config.agent_config!
+  const models = settings.model_config
+  settings.model_config = { ...models, cost_effective: { ...models.powerful } }
+  settings.skills = skillNames.map(name => ({
+    id: 'builtin-' + name, name, description: name,
+    skill_dir: fileURLToPath(new URL('../../../crabot-admin/builtins/skills/' + name + '/', import.meta.url)),
+  }))
+  return config
+}
+
 export interface DataDirGuard {
   root: string
   restore(): Promise<void>

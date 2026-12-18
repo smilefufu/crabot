@@ -5,6 +5,7 @@ interface SetupConfiguration { enabled: boolean; standard: boolean; root: string
 interface PermissionProbe { accessibility: boolean; screen_recording: boolean; capturable?: boolean }
 interface SetupDependencies {
   configuration(): SetupConfiguration
+  hostSetupAllowed(): boolean
   host(): Promise<ComputerUseSetupStatus['host']>
   runtime(): Promise<ComputerUseRuntimeStatus>
   permissions(root: string, signal: AbortSignal): Promise<PermissionProbe>
@@ -16,6 +17,7 @@ interface SetupDependencies {
 }
 
 const activePhases = new Set(['permissions', 'capture', 'connecting'])
+const managedDesktopRequired = 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED'
 function code(error: unknown): string {
   const message = error instanceof Error ? error.message : ''
   return /^COMPUTER_USE_[A-Z_]+$/.test(message) ? message : 'COMPUTER_USE_SETUP_FAILED'
@@ -36,6 +38,7 @@ export class ComputerUseSetup {
   private blocked(config: SetupConfiguration, host: ComputerUseSetupStatus['host']): string | undefined {
     if (!config.standard) return 'COMPUTER_USE_CUSTOM_BACKEND'
     if (!config.enabled) return 'COMPUTER_USE_DISABLED'
+    if (!this.deps.hostSetupAllowed()) return managedDesktopRequired
     if (!['darwin', 'win32', 'linux'].includes(host.platform)) return 'COMPUTER_USE_PLATFORM_UNSUPPORTED'
     if (host.session !== 'active') return 'COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED'
     if (this.closed) return 'COMPUTER_USE_SETUP_CLOSED'
@@ -58,7 +61,7 @@ export class ComputerUseSetup {
     const config = this.deps.configuration()
     return !this.closed && this.operation === operation && !operation.controller.signal.aborted
       && Date.now() < Date.parse(operation.view.expires_at) && config.key === operation.config.key
-      && config.enabled && config.standard
+      && config.enabled && config.standard && this.deps.hostSetupAllowed()
   }
 
   /** Called only while constructing an authenticated current core config response. */
@@ -71,9 +74,16 @@ export class ComputerUseSetup {
   async status(): Promise<ComputerUseSetupStatus> {
     const config = this.deps.configuration()
     const host = await this.deps.host()
-    const blocked = this.blocked(config, host)
+    const initialBlock = this.blocked(config, host)
+    const runtime = initialBlock === managedDesktopRequired ? undefined
+      : await this.deps.runtime().catch(() => ({ state: 'uninitialized' as const, reason: 'COMPUTER_USE_AGENT_UNAVAILABLE' }))
+    const blocked = initialBlock ?? this.blocked(config, host)
     if (this.operation && activePhases.has(this.operation.view.phase) && (blocked || !this.current(this.operation))) this.operation.controller.abort()
-    const runtime = await this.deps.runtime().catch(() => ({ state: 'uninitialized' as const, reason: 'COMPUTER_USE_AGENT_UNAVAILABLE' }))
+    if (!runtime || blocked === managedDesktopRequired) return {
+      enabled: config.enabled, standard: config.standard, host, reason: blocked,
+      permissions: { accessibility: 'not_applicable', screen_recording: 'not_applicable' },
+      capture: { status: 'unverified' }, runtime: { state: 'uninitialized' },
+    }
     const status: ComputerUseSetupStatus = { enabled: config.enabled, standard: config.standard, host,
       permissions: { accessibility: host.platform === 'darwin' ? 'unknown' : 'not_applicable', screen_recording: host.platform === 'darwin' ? 'unknown' : 'not_applicable' },
       capture: this.captureKey === config.key ? this.capture : { status: 'unverified' }, runtime,

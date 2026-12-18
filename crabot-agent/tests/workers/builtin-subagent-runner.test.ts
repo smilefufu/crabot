@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { BuiltinSubagentRunner } from '../../src/workers/builtin/subagent-runner.js'
+import { PersonalTaskAdmission } from '../../src/workers/harness/personal-task-admission.js'
 import { BgEntityRegistry } from '../../src/engine/bg-entities/registry.js'
 import type { TraceStore } from '../../src/core/trace-store.js'
 import type { LSPManager } from '../../src/lsp/lsp-manager.js'
@@ -109,6 +110,24 @@ describe('BuiltinSubagentRunner execution boundary', () => {
       { worker_subagent: { worker_id: 'worker-1', parent_trace_id: 'trace-parent' } }, [], executionContext())
     expect(result).toMatchObject({ isError: true, output: expect.stringContaining('PERMISSION_DENIED') })
     expect(spawnPersistentAgent).not.toHaveBeenCalled()
+  })
+
+  it('主任务满额仍能派子 Agent，内存紧张时只暂停新增', async () => {
+    const sample = vi.fn((): 'normal' | 'pressure' => 'normal')
+    const personalTasks = new PersonalTaskAdmission(() => 1, sample)
+    personalTasks.observe('worker-1', true)
+    spawnPersistentAgent.mockResolvedValue('agent-branch')
+    const runner = new BuiltinSubagentRunner({} as TraceStore, lspManager, undefined, registry)
+    const launch = () => runner.run(testSubagent(), { task: '子任务' }, {
+      worker_subagent: { worker_id: 'worker-1', parent_trace_id: 'trace-parent' },
+    }, [], { ...executionContext(), personalTasks })
+    sample.mockReturnValueOnce('pressure')
+    expect(await launch()).toMatchObject({ isError: true, output: expect.stringMatching(/内存.*未启动.*稍后重试/) })
+    expect(spawnPersistentAgent).not.toHaveBeenCalled()
+    expect((await launch()).isError).toBe(false)
+    expect(spawnPersistentAgent).toHaveBeenCalledOnce()
+    expect(sample).toHaveBeenCalledTimes(2)
+    expect(personalTasks.count).toBe(1)
   })
 
   it('执行分支派发子 Agent 时保留自身归属和同一权限守卫', async () => {

@@ -22,7 +22,7 @@ export type IrreversibleConfirmOperation = (typeof IRREVERSIBLE_CONFIRM_OPERATIO
 export const MCP_RELOAD_SCOPE_DESCRIPTION =
   'Manager 下一轮工具目录与新建 builtin Worker 立即生效；已在途的外部 CLI Worker 保持启动时配置快照，新派发任务立即生效。'
 
-export type McpServerRuntimeConnectionState = 'connected' | 'disconnected' | 'error' | 'stale'
+export type McpServerRuntimeConnectionState = 'connected' | 'disconnected' | 'error' | 'stale' | 'on_demand'
 
 export interface McpServerLiveStatus {
   readonly name: string
@@ -104,6 +104,15 @@ export interface ConfirmationRequiredResult {
   readonly expires_at: string
   readonly side_effects: readonly ConfirmationSideEffect[]
   readonly rollback_difficulty: string
+}
+
+export interface AgentMcpCallStatusResult {
+  config_revision: number
+  paused_server_names: string[]
+}
+
+export interface McpCallStatusResult {
+  paused_server_ids: string[]
 }
 
 export interface McpRestartResult {

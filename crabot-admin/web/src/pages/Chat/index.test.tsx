@@ -369,6 +369,14 @@ describe('Master Chat 无占位追加流与已接收标记', () => {
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
+  it('遇到 503 EXECUTION_PROTECTION_UNAVAILABLE 时保留草稿并引导去设置修复', async () => {
+    sendMessage.mockRejectedValueOnce(new ClientError('http', 'private error', 503, { code: 'EXECUTION_PROTECTION_UNAVAILABLE', error: 'private backend' }))
+    await renderAndSend('req-protection-503')
+    expect(toastMocks.error).toHaveBeenCalledWith(expect.stringContaining('到「设置 → 执行保护」查看原因，修复后再发送'))
+    expect(screen.getByRole('textbox')).toHaveValue('帮我看下这个')
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
   it('清空失败保留等待提示，清空成功才收起', async () => {
     await renderAndSend('req-clear')
     clearMessages.mockRejectedValueOnce(new Error('clear failed'))

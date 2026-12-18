@@ -20,6 +20,15 @@ import { installStandaloneCli } from '../standalone-cli-install.mjs'
 
 const bundledNodeHash = createHash('sha256').update(readFileSync(process.execPath)).digest('hex')
 const windows = process.platform === 'win32', name = windows ? 'crabot.exe' : 'crabot'
+test('the system CLI adapter preserves its original unsafe-Root-path error after filesystem extraction', { skip: windows }, async t => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: 'linux' });t.after(() => Object.defineProperty(process, 'platform', platform))
+  t.mock.method(process, 'getuid', () => 0)
+  // Metadata-only Linux selection; the copied platform binary is never executed.
+  const f = await fixture(t), sourceRoot = await f.source('1.2.3')
+  await assert.rejects(prepareCliPayload({ sourceRoot, installRoot: f.installRoot, scope: 'system' }), { code: 'CRABOT_SYSTEM_UNVERIFIED' })
+  assert.equal(await fs.readFile(path.join(sourceRoot, 'cli.mjs'), 'utf8'), 'console.log("1.2.3")')
+})
 async function fixture(t) {
   const parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'Crabot CLI 版本 ')))
   t.after(() => fs.rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
@@ -42,6 +51,8 @@ async function fixture(t) {
       executables: Object.fromEntries(['node', 'python', 'uv', 'bash', 'git', 'rg'].map(name => [name, relativeNode])),
       path_entries: [directory], python_home: directory, memory_packages: directory, seed_wheels: [],
       files: { [relativeNode]: { size: (await fs.stat(node)).size, sha256: bundledNodeHash } } }))
+    await fs.mkdir(path.join(root, 'crabot-agent'), { recursive: true })
+    await fs.writeFile(path.join(root, 'crabot-agent/workspace-data-compat.json'), JSON.stringify({ schema_version: 1, workspace_data_versions: [1] }) + '\n')
     for (const [file, content] of Object.entries(extraFiles)) {
       await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true })
       await fs.writeFile(path.join(root, file), content)
@@ -55,6 +66,39 @@ async function choose(f, prepared, expected = null) {
   const lock = await acquireCliLock(f.dataDir, 'test-cli-select')
   try { await selectCliPayload(prepared, { dataDir: f.dataDir, expected }) } finally { releaseCliLock(lock) }
 }
+
+test('the fresh Linux personal install creates the ordinary default workspace and repairs never recreate a lost root', { skip: windows || process.getuid?.() === 0 }, async t => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { ...platform, value: 'linux' })
+  t.after(() => Object.defineProperty(process, 'platform', platform))
+  const f = await fixture(t), sourceRoot = await f.source('1.2.3')
+  const install = () => installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
+  const first = await install()
+  const file = path.join(f.dataDir, 'workspace-control', 'catalog.json')
+  const original = await fs.readFile(file, 'utf8'), catalog = JSON.parse(original)
+  const root = path.join(f.dataDir, 'workspaces', 'default')
+  assert.equal(catalog.revision, 1)
+  assert.deepEqual(catalog.workspaces.map(item => [item.workspace_id, item.root]), [['default', root]])
+  assert.equal((await fs.stat(root)).uid, process.getuid())
+  assert.equal((await fs.stat(root)).mode & 0o777, 0o700)
+  await fs.writeFile(path.join(root, 'human.txt'), 'original')
+  await fs.rename(root, path.join(f.parent, 'retained-original'))
+  assert.equal((await install()).id, first.id)
+  await assert.rejects(fs.lstat(root), { code: 'ENOENT' })
+  assert.equal(await fs.readFile(file, 'utf8'), original)
+  assert.equal(await fs.readFile(path.join(f.parent, 'retained-original', 'human.txt'), 'utf8'), 'original')
+  await fs.rename(path.join(f.installRoot, 'current-core'), path.join(f.parent, 'retained-selection'))
+  await assert.rejects(install(), { code: 'CRABOT_DATA_MISSING' })
+  assert.equal(readCliSelection(f.installRoot), null)
+  await fs.rename(path.join(f.parent, 'retained-original'), root)
+  await fs.rename(file, path.join(f.parent, 'retained-catalog'))
+  await assert.rejects(install(), /恢复原工作区登记.*重试/)
+  assert.equal(readCliSelection(f.installRoot), null)
+  assert.equal(await fs.readFile(path.join(root, 'human.txt'), 'utf8'), 'original')
+  await fs.rename(path.join(f.parent, 'retained-catalog'), file)
+  assert.equal((await install()).id, first.id)
+  assert.equal(await fs.readFile(file, 'utf8'), original)
+})
 
 test('a CLI install and version switch share a stable native command while preserving old core and user data', async t => {
   const f = await fixture(t), one = await prepareCliPayload({ sourceRoot: await f.source('1.2.3'), installRoot: f.installRoot })
@@ -114,7 +158,11 @@ test('retained CLI code refuses bootstrap before dependency loading when a newer
 
 test('standalone fresh and repeated installs use one payload, never start a service, and refuse an implicit upgrade', async t => {
   const f = await fixture(t), sourceRoot = await f.source('1.2.3')
+  const warning = t.mock.method(console, 'warn', () => {})
   const installed = await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
+  if (process.platform === 'darwin') {
+    assert.equal(warning.mock.callCount(), 0)
+  }
   assert.equal(readCliSelection(f.installRoot), installed.id)
   assert.equal((await promisify(execFile)(installed.command, [])).stdout.trim(), '1.2.3')
   assert.equal((await installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })).id, installed.id)
@@ -170,6 +218,30 @@ test('a downloaded version mismatch is refused before creating the installation'
   assert.deepEqual(await fs.readdir(f.dataDir), [])
 })
 
+
+test('personal CLI explains how to repair a missing runtime before Admin is available', async t => {
+  const f = await fixture(t)
+  const sourceRoot = await f.source('1.2.3', {
+    'cli.mjs': readFileSync(new URL('../../../cli.mjs', import.meta.url)),
+    'scripts/lib/cli-location.cjs': readFileSync(new URL('../cli-location.cjs', import.meta.url)),
+    'scripts/lib/ubuntu-app-binding.cjs': readFileSync(new URL('../ubuntu-app-binding.cjs', import.meta.url)),
+    'scripts/_preflight.mjs': '',
+    'scripts/start.mjs': `import { verifyCoreRelease } from ${JSON.stringify(new URL('../core-release.mjs', import.meta.url).href)}
+      await verifyCoreRelease(process.env.CRABOT_HOME)`,
+    'runtime/sandbox': 'original',
+  })
+  const install = () => installStandaloneCli({ sourceRoot, installRoot: f.installRoot, dataDir: f.dataDir })
+  const initial = await install()
+  await fs.rm(path.join(initial.coreRoot, 'runtime/sandbox'))
+  await assert.rejects(promisify(execFile)(initial.command, ['start']), {
+    code: 1,
+    stderr: /保留数据目录.*已停止.*同版.*完整安装包.*\r?\n运行 crabot start -d.*crabot status.*执行保护[\s\S]*CRABOT_CORE_INTEGRITY/,
+  })
+  assert.equal(readCliSelection(f.installRoot), initial.id)
+  const repaired = await install()
+  assert.equal(repaired.id, initial.id)
+  assert.equal((await promisify(execFile)(repaired.command, ['start'])).stderr, '')
+})
 
 test('reinstalling the same CLI repairs only its stopped payload and retains damaged files and user environments', async t => {
   const f = await fixture(t), sourceRoot = await f.source('1.2.3')

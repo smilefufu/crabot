@@ -35,8 +35,8 @@ class FixedImageTests(unittest.TestCase):
         self.network_mock = self.network.start()
         self.addCleanup(self.network.stop)
 
-    def refresh(self, diff=None, media=None):
-        self.config = json.dumps({'architecture': 'arm64', 'os': 'linux', 'config': {},
+    def refresh(self, diff=None, media=None, arch='arm64'):
+        self.config = json.dumps({'architecture': arch, 'os': 'linux', 'config': {},
                                   'rootfs': {'type': 'layers', 'diff_ids': [diff or digest(self.layer)]}}).encode()
         self.manifest = json.dumps({'schemaVersion': 2, 'mediaType': images.MANIFESTS[0],
                                    'config': {'mediaType': images.CONFIGS[0], 'digest': digest(self.config), 'size': len(self.config)},
@@ -54,8 +54,8 @@ class FixedImageTests(unittest.TestCase):
             return io.BytesIO(self.compressed)
         self.fail('unexpected fake registry request')
 
-    def pull(self, manifest_digest=None):
-        return images.pull(self.store, 'execd', 'fixture/public', manifest_digest or digest(self.manifest))
+    def pull(self, manifest_digest=None, arch='arm64', *, fixed=None):
+        return images.pull(self.store, 'execd', 'fixture/public', manifest_digest or digest(self.manifest), arch, fixed=fixed)
 
     def test_opaque_archive_provenance_and_verified_cache(self):
         result = self.pull()
@@ -73,6 +73,19 @@ class FixedImageTests(unittest.TestCase):
         before = [url for url in self.calls if '/blobs/' in url]
         self.pull()
         self.assertEqual([url for url in self.calls if '/blobs/' in url], before)
+
+    def test_amd64_publishes_only_the_locked_archive_without_replacing_arm64(self):
+        arm = self.pull()
+        self.refresh(arch='amd64')
+        with self.assertRaisesRegex(ValueError, 'config does not match Linux architecture'):
+            self.pull()
+        with self.assertRaisesRegex(ValueError, 'archive does not match fixed image'):
+            self.pull(arch='amd64', fixed={'id': digest(self.config), 'sha256': '0' * 64})
+        self.assertFalse((self.store.path / 'execd-amd64.tar').exists())
+        amd = self.pull(arch='amd64')
+        fixed = {'id': amd['config_id'], 'sha256': amd['archive_sha256']}
+        self.assertEqual(self.pull(arch='amd64', fixed=fixed), amd)
+        self.assertEqual(digest(Path(arm['archive']).read_bytes())[7:], arm['archive_sha256'])
 
     def test_wrong_raw_manifest_digest_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'manifest raw sha256'):

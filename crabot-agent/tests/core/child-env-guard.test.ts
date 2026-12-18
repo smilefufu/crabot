@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import ts from 'typescript'
+import { createRequire } from 'node:module'
+import { runInNewContext } from 'node:vm'
 
 async function sourceFiles(root: string): Promise<string[]> {
   const files: string[] = []
@@ -33,14 +35,15 @@ describe('Agent child environment guard', () => {
       expect(importsChildLauncher(`import ${bindings} from 'node:child_process'`)).toBe(true)
     }
   })
-  it('requires every child process launcher to import the scrubbed environment helper', async () => {
+  it('requires host launchers to use the scrubbed environment helper and rejects broad inheritance everywhere', async () => {
     const root = path.resolve('src')
     for (const file of await sourceFiles(root)) {
       const source = await fs.readFile(file, 'utf8')
       if (!importsChildLauncher(source)) continue
       // P6-B：buildScrubbedChildEnv（worker/installer/setup 的强 allowlist 版）与
-      // buildChildEnv（Slice 0 bearer-scrub 基线）都是受认可的 env helper。
-      expect(source, path.relative(root, file)).toMatch(/buildChildEnv|buildMcpChildEnv|buildScrubbedChildEnv/)
+      // buildChildEnv（Slice 0 bearer-scrub 基线）都是受认可的 env helper，
+      // 另有零继承常量 env: { LANG: 'C' }（如 sysctl 查询）。
+      expect(source, path.relative(root, file)).toMatch(/buildChildEnv|buildMcpChildEnv|buildScrubbedChildEnv|env:\s*\{\s*LANG:\s*'C'\s*\}/)
       expect(source, path.relative(root, file)).not.toMatch(/env:\s*process\.env/)
       expect(source, path.relative(root, file)).not.toMatch(/env:\s*\{\s*\.\.\.process\.env/)
       expect(source, path.relative(root, file)).not.toMatch(/const\s+\w*Env\s*=\s*\{\s*\.\.\.process\.env/)

@@ -11,6 +11,7 @@ interface AdminUnderTest {
   }
   handleGetModuleConfig(params: { module_id: string }): Promise<{ config: Record<string, string> }>
   buildGlobalModelEnv(): Promise<Record<string, string>>
+  handleStartModuleAdmin(params: { module_id: string }): Promise<{ status: 'accepted'; tracking_id: string }>
   handleRestartModuleAdmin(params: { module_id: string; force?: boolean }): Promise<{
     status: 'accepted'
     tracking_id: string
@@ -39,6 +40,55 @@ function buildAdmin(): AdminUnderTest {
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+describe('fixed management module lifecycle', () => {
+  it.each(['system', 'user', 'desktop'])('keeps model and module settings out of the protected %s Admin', async scope => {
+    vi.spyOn(require('../../scripts/lib/cli-location.cjs'), 'assertSelectedCli').mockReturnValue({ scope, selected: true })
+    const admin = buildAdmin()
+    admin.config.moduleId = 'admin-web'
+    const target = { module_id: 'admin-web' }
+    await admin.handleRestartModuleAdmin({ ...target, force: false })
+    await admin.handleStartModuleAdmin(target)
+    expect(admin.rpcClient.callModuleManager.mock.calls).toEqual([
+      ['restart_module', { ...target, force: false }, 'admin-web'],
+      ['start_module', target, 'admin-web'],
+    ])
+    expect(admin.channelManager.ensureInstanceDefinition).not.toHaveBeenCalled()
+    expect(admin.handleGetModuleConfig).not.toHaveBeenCalled()
+    expect(admin.buildGlobalModelEnv).not.toHaveBeenCalled()
+  })
+
+  it.each(['system marker', 'Mac app', 'Ubuntu deb'])('preserves the fixed Admin for a %s without a CLI selection', async kind => {
+    const platform = kind === 'Mac app' ? 'darwin' : 'linux'
+    vi.stubGlobal('process', Object.create(process, { platform: { value: platform } }))
+    vi.spyOn(require('../../scripts/lib/cli-location.cjs'), 'assertSelectedCli').mockReturnValue(null)
+    vi.spyOn(require('../../scripts/lib/system-host-execution.cjs'), 'requiresManagedSystemExecution').mockReturnValue(kind === 'system marker')
+    vi.spyOn(require('../../scripts/lib/mac-app-binding.cjs'), 'macAppPathForCore').mockReturnValue(kind === 'Mac app' ? 'fixture.app' : null)
+    vi.spyOn(require('../../scripts/lib/ubuntu-app-binding.cjs'), 'ubuntuAppForCore').mockReturnValue(kind === 'Ubuntu deb' ? 'fixture-deb' : null)
+    const admin = buildAdmin()
+    await admin.handleRestartModuleAdmin({ module_id: 'admin-web' })
+    expect(admin.rpcClient.callModuleManager.mock.calls[0][1]).not.toHaveProperty('env')
+    expect(admin.buildGlobalModelEnv).not.toHaveBeenCalled()
+  })
+
+  it('preserves ordinary source Admin configuration', async () => {
+    vi.spyOn(require('../../scripts/lib/cli-location.cjs'), 'assertSelectedCli').mockReturnValue(null)
+    vi.spyOn(require('../../scripts/lib/system-host-execution.cjs'), 'requiresManagedSystemExecution').mockReturnValue(false)
+    const admin = buildAdmin()
+    await admin.handleRestartModuleAdmin({ module_id: 'admin-web' })
+    expect(admin.rpcClient.callModuleManager.mock.calls[0][1].env).toEqual({
+      CHANNEL_TOKEN: 'module-value', MODEL_CONFIG: 'resolved-now', SHARED: 'global',
+    })
+  })
+
+  it('does not submit a restart from a replaced installation', async () => {
+    vi.spyOn(require('../../scripts/lib/cli-location.cjs'), 'assertSelectedCli').mockImplementation(() => { throw new Error('selection changed') })
+    const admin = buildAdmin()
+    await expect(admin.handleRestartModuleAdmin({ module_id: 'admin-web' })).rejects.toThrow('selection changed')
+    expect(admin.rpcClient.callModuleManager).not.toHaveBeenCalled()
+    expect(admin.buildGlobalModelEnv).not.toHaveBeenCalled()
+  })
 })
 
 describe('Admin restart delegation', () => {

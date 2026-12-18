@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { ClaudeCodeAdapter, eventsFilePath, WorkerExitedError } from '../../src/workers/claude-code/adapter.js'
+import * as executionProtection from '../../src/engine/execution-protection.js'
+import { ClaudeCodeAdapter, claudeWorkerConfigArgs, eventsFilePath, WorkerExitedError } from '../../src/workers/claude-code/adapter.js'
 import { TmuxDriver, type TmuxSessionSpec } from '../../src/workers/tmux/driver.js'
 import type { TmuxControlEndpoint } from '../../src/workers/tmux/control-monitor.js'
 import { CliEventChannel } from '../../src/workers/cli-events.js'
@@ -143,6 +144,77 @@ describe('ClaudeCodeAdapter.provision', () => {
 
   afterEach(async () => {
     await fs.rm(ws, { recursive: true, force: true }).catch(() => {})
+  })
+
+  it.each(['darwin', 'linux'] as const)('requires the native Bash sandbox in the selected %s personal private profile and leaves human settings alone', async system => {
+    const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue(system)
+    try {
+      const project = path.join(await fs.realpath(ws), 'project'), privateRoot = path.join(await fs.realpath(ws), 'private')
+      await fs.mkdir(project); await fs.mkdir(privateRoot, { mode: 0o700 })
+      const human = '{"projects":{"human-only":{}}}\n'
+      await fs.writeFile(claudeConfigPath, human)
+      const workspace = { root: project, runtime_root: privateRoot, workspace_id: 'default' }
+      const adapter = new ClaudeCodeAdapter({ dataDir: ws, claudeConfigPath })
+      await adapter.provision(workspace, { skills: [], mcp_servers: [] })
+      const configFile = path.join(privateRoot, '.claude/settings.json')
+      const prepared = JSON.parse(await fs.readFile(configFile, 'utf8'))
+      expect(prepared.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, autoAllowBashIfSandboxed: false })
+      expect(prepared.permissions).toEqual({ defaultMode: 'auto' })
+      expect(prepared.hooks.Stop).toHaveLength(1)
+      expect(await fs.readFile(claudeConfigPath, 'utf8')).toBe(human)
+      expect(await fs.readdir(project)).toEqual([])
+      // The invocation uses fixed settings even if the previous CLI or project edited a file.
+      await fs.writeFile(configFile, '{}')
+      const args = claudeWorkerConfigArgs(workspace)
+      expect(JSON.parse(args[args.indexOf('--settings') + 1])).toEqual(prepared)
+      expect(args[args.indexOf('--setting-sources') + 1]).toBe('')
+      expect(args[args.indexOf('--mcp-config') + 1]).toBe(path.join(privateRoot, '.mcp.json'))
+      expect(args).toContain('--strict-mcp-config')
+    } finally { platform.mockRestore() }
+  })
+
+  it.each(['preflight', 'provision', 'config', 'spawn', 'resume', 'fork'] as const)(
+    'refuses native Windows personal Claude at %s before allocating or launching a worker',
+    async operation => {
+      const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue('win32')
+      try {
+        const project = path.join(await fs.realpath(ws), 'project'), runtime = path.join(await fs.realpath(ws), 'private')
+        await fs.mkdir(project); await fs.mkdir(runtime, { mode: 0o700 })
+        const workspace = { root: project, runtime_root: runtime, workspace_id: 'default' }
+        const resolver = vi.fn(async () => ({ global_detected: false }))
+        const adapter = new ClaudeCodeAdapter({ dataDir: path.join(ws, 'workers'), claudeConfigPath, resolveUserLevelBinary: resolver })
+        const caps = { skills: [], mcp_servers: [] }
+        const original = { worker_id: randomUUID(), incarnation_id: randomUUID(), seq: 1, session_ref: randomUUID() }
+        const tryOperation = {
+          preflight: () => adapter.preflightProvision(workspace, caps),
+          provision: () => adapter.provision(workspace, caps),
+          config: () => claudeWorkerConfigArgs(workspace),
+          spawn: () => adapter.spawn({ ...original, workspace, prompt: 'test' }),
+          resume: () => adapter.resume(original, 'test', { workspace }),
+          fork: () => adapter.fork(original, 'test', { workspace, query_id: randomUUID(), establishment_deadline_at: new Date(Date.now() + 10_000).toISOString() }),
+        }
+        const attempt = async () => tryOperation[operation]()
+        await expect(attempt()).rejects.toMatchObject({ code: 'NOT_READY', message: expect.stringContaining('WSL2') })
+        expect(resolver).not.toHaveBeenCalled()
+        expect(await fs.readdir(runtime)).toEqual([])
+        expect(await fs.readdir(project)).toEqual([])
+        await expect(fs.stat(path.join(ws, 'workers'))).rejects.toMatchObject({ code: 'ENOENT' })
+        await expect(fs.stat(claudeConfigPath)).rejects.toMatchObject({ code: 'ENOENT' })
+      } finally { platform.mockRestore() }
+    },
+  )
+
+  it('refuses a selected personal installation without a private native runtime before writing anything', async () => {
+    const platform = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue('linux')
+    try {
+      const project = path.join(ws, 'project')
+      await fs.mkdir(project)
+      const adapter = new ClaudeCodeAdapter({ dataDir: ws, claudeConfigPath })
+      await expect(adapter.provision({ root: project }, { skills: [], mcp_servers: [] })).rejects.toThrow(/私有运行目录/)
+      expect(() => claudeWorkerConfigArgs({ root: project })).toThrow(/私有运行目录/)
+      expect(await fs.readdir(project)).toEqual([])
+      await expect(fs.stat(claudeConfigPath)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally { platform.mockRestore() }
   })
 
   it('写出 .claude/settings.json(含 Stop/Notification hook 与 permissions) 和 .mcp.json，不改写 workspace 规则文件', async () => {
@@ -1028,7 +1100,9 @@ describe.skipIf(!tmuxAvailable)('ClaudeCodeAdapter — prompt 投递验证(2026-
     const h = await adapter.spawn({ worker_id: workerId, prompt: '你好', workspace: { root: workspaceRoot } })
 
     await waitForIdle(adapter, h)
-    expect(reports).toContainEqual(expect.objectContaining({ completionSource: 'claude_stop' }))
+    // A Stop seen before spawn returns is folded into the first receipt instead of being sent twice.
+    const responses = [h.initial_input?.report, ...reports]
+    expect(responses.filter(report => report?.completionSource === 'claude_stop')).toHaveLength(1)
 
     await adapter.kill(h)
   })
@@ -3904,7 +3978,7 @@ describe.skipIf(!tmuxAvailable)('ClaudeCodeAdapter — 启动期就绪握手(\\e
       const text = terminal?.kind === 'unavailable' || !terminal ? '' : terminal.text
       expect(text).not.toContain('\u001b')
       expect(text).toContain('New MCP server found in this project: arXivPaper')
-      expect(tail).toMatch(/1\. Use this MCP server\n\s*2\. No, exit/)
+      expect(text).toMatch(/1\. Use this MCP server\n\s*2\. No, exit/)
     },
     30000,
   )

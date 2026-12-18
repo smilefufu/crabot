@@ -20,3 +20,15 @@ export async function materializeLegacyRelease(root, version = 'v2026.10.15.1', 
   await fs.writeFile(path.join(root, 'VERSION'), version + '\n')
   return originals
 }
+
+// The preview fixture copies only the pinned bytes from its official Linux package.
+export async function materializeLegacySystemPreview(root) {
+  const [version, archive] = Object.entries(sample.linux_system_versions)[0]
+  for (const [name, bytes] of Object.entries(archive.files)) {
+    const file = path.join(root, name)
+    await fs.mkdir(path.dirname(file), { recursive: true })
+    await fs.writeFile(file, Buffer.from(bytes, 'base64'), { mode: name === 'cli.mjs' ? 0o755 : 0o644 })
+  }
+  await fs.writeFile(path.join(root, 'VERSION'), version + '\n')
+  return version
+}

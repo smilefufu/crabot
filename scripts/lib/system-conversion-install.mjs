@@ -43,7 +43,9 @@ export async function confirmSystemConversion() {
 export async function installSystemCore({ sourceRoot, installRoot, version, registry = new SystemRegistry(),
   store = new SystemOperationStore(registry), command = new LegacySystemCommandLink(), install = installStandaloneCli,
   fence = new LegacySystemEntryFence(), checkRoot = verifyRootDirectory, available = systemdAvailable, discoverRelease = discoverLegacySystemRelease, readHints = readLegacySystemHints,
-  preflight = preflightLegacySystemConversion, confirm = confirmSystemConversion, submit = submitSystemOperation, log = console.log }) {
+  preflight = preflightLegacySystemConversion,
+  checkTargetPlatform = async root => (await import('./system-conversion-job.mjs')).preflightSystemConversionTarget(root),
+  confirm = confirmSystemConversion, submit = submitSystemOperation, log = console.log }) {
   registry.authority(); installRoot = path.resolve(installRoot)
   let legacyRoot
   if (await present(path.join(installRoot, 'cli.mjs'))) legacyRoot = installRoot
@@ -94,12 +96,14 @@ export async function installSystemCore({ sourceRoot, installRoot, version, regi
   if (await command.selected(preview) !== 'legacy') throw systemError('共享命令并非原部署入口，未开始转换。')
   log('发现旧system部署 ' + source.version + '，正在准备完整新版；现有实例继续运行。')
   const prepared = await install({ sourceRoot, installRoot: targetRoot, scope: 'system', version })
+  await checkTargetPlatform(prepared.coreRoot)
   const result = await preflight({ root: prepared.coreRoot, sourceRoot: source.installRoot, registry })
   const plan = result.plan
   if (plan.install_root !== prepared.installRoot || plan.target.id !== prepared.id || plan.target.version !== prepared.version
     || !isDeepStrictEqual(plan.source, source)) throw systemError('转换预检来源或目标变化，未进入维护。')
   await command.target(plan)
   log('旧system转换 ' + source.version + ' → ' + prepared.version + '；' + plan.instances.length + '个用户。原数据和端口保持，按本人备份实际迁移的配置/数据库。')
+  log('本次旧无保护部署首次接入需要维护停机和一次管理员整机重启。原入口隔离后先保留作业；重启前不备份、迁移或恢复业务。Crabot 不自动重启服务器，请先保存其它业务工作。')
   for (const { entry, observation } of plan.instances) log(entry.user + '\t' + (observation.runtime_state === 'running' ? '维护停机后恢复' : '保持停止'))
   log('已准备管理入口：' + prepared.command + ' system status；SSH断线后可用此入口检查作业。')
   if (!await confirm()) throw systemError('已取消转换，旧实例和数据保持；准备载荷已保留。')

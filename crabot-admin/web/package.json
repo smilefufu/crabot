@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "crabot-client": "file:../../crabot-client",
+    "@novnc/novnc": "1.7.0",
     "@tanstack/react-query": "5.104.3",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",

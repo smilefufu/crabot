@@ -116,16 +116,19 @@ function requireDataRoot(directory, privateOnly, options) {
 function requireExistingDataRoot(directory, options) { return requireDataRoot(directory, false, options) }
 function requirePrivateDataRoot(directory, options) { return requireDataRoot(directory, true, options) }
 
-function readDesktopManagement(dataDir) {
-  const file = path.join(dataDir, markerName)
-  if (!fs.existsSync(file)) return null
-  const marker = JSON.parse(fs.readFileSync(file, 'utf8'))
+function decodeDesktopManagement(marker) {
   if (marker.schema_version !== 1 || marker.install_kind !== 'desktop'
     || !['127.0.0.1', '::1', '0.0.0.0'].includes(marker.admin_listen_host)
     || Object.keys(marker).some(key => !['schema_version', 'install_kind', 'admin_listen_host'].includes(key))) {
     fail('CRABOT_DESKTOP_STATE_INVALID', '桌面管理记录不兼容，请查看诊断。')
   }
   return marker
+}
+
+function readDesktopManagement(dataDir) {
+  const file = path.join(dataDir, markerName)
+  if (!fs.existsSync(file)) return null
+  return decodeDesktopManagement(JSON.parse(fs.readFileSync(file, 'utf8')))
 }
 
 // Caller holds the common lifecycle lock. Existing business data requires explicit P6 takeover.
@@ -147,4 +150,4 @@ function initializeDesktopManagement(dataDir) {
   return marker
 }
 
-module.exports = { ensurePrivateDataRoot, requirePrivateDataRoot, requireExistingDataRoot, readDesktopManagement, initializeDesktopManagement }
+module.exports = { ensurePrivateDataRoot, requirePrivateDataRoot, requireExistingDataRoot, readDesktopManagement, decodeDesktopManagement, initializeDesktopManagement }

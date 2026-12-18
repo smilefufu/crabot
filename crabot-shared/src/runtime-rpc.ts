@@ -8,7 +8,7 @@ export interface RuntimeRpcCall {
   params: unknown
   metadata?: { authorizationBearer?: string }
 }
-type Handler = (call: RuntimeRpcCall) => unknown | Promise<unknown>
+type Handler = (call: RuntimeRpcCall, envelopeId: string) => unknown | Promise<unknown>
 interface Channel {
   connected?: boolean
   send(message: object, callback: (error: Error | null) => void): boolean | void
@@ -40,6 +40,8 @@ export class RuntimeRpcError extends Error {
   }
 }
 
+export const workerConnectionPrefix = 'worker-connection:'
+
 /** One peer belongs to one exact child, never to its replacement. */
 export class RuntimeRpcPeer {
   private readonly pending = new Map<string, PendingCall>()
@@ -61,10 +63,43 @@ export class RuntimeRpcPeer {
   }
 
   call<R>(call: RuntimeRpcCall, timeoutMs?: number): Promise<R> {
+    return this.send(randomUUID(), call, timeoutMs)
+  }
+
+  /** Bind one original Agent → Admin permission read to Core's current private challenge. */
+  callUserExternalWorkerPermission<R>(target: number, method: 'resolve_request_permission_source' | 'resolve_principal_permissions',
+    params: unknown, bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
+    if (method !== 'resolve_request_permission_source' && method !== 'resolve_principal_permissions') {
+      return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker permission read'))
+    }
+    return this.workerRead(target, method, params, bearer, challengeId, timeoutMs)
+  }
+
+  /** A separate envelope for the one resolver reply observed by the original Core. */
+  callUserExternalWorkerConnection<R>(target: number, params: { impl: 'codex' | 'claude-code'; expected_policy_revision: number },
+    bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
+    if (!params || !['codex', 'claude-code'].includes(params.impl) || !Number.isSafeInteger(params.expected_policy_revision)
+      || params.expected_policy_revision < 1 || Object.keys(params).sort().join(',') !== 'expected_policy_revision,impl') {
+      return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker connection read'))
+    }
+    return this.workerRead(target, 'resolve_worker_connection', params, bearer, challengeId, timeoutMs)
+  }
+
+  private workerRead<R>(target: number, method: string, params: unknown, bearer: string, challengeId: string, timeoutMs: number): Promise<R> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(challengeId)
+      || !Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647
+      || typeof bearer !== 'string' || !bearer || /[\r\n]/.test(bearer)) {
+      return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Invalid private Worker read'))
+    }
+    const id = method === 'resolve_worker_connection' ? workerConnectionPrefix + challengeId : challengeId
+    return this.send(id, { target, source: 'crabot-agent', method, params, metadata: { authorizationBearer: bearer } }, timeoutMs)
+  }
+
+  private send<R>(id: string, call: RuntimeRpcCall, timeoutMs?: number): Promise<R> {
     if (this.closed || this.channel.connected === false) {
       return Promise.reject(new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Runtime channel is closed'))
     }
-    const id = randomUUID()
+    if (this.pending.has(id)) return Promise.reject(new RuntimeRpcError('FORBIDDEN', 'Runtime request already in progress'))
     return new Promise<R>((resolve, reject) => {
       const pending: PendingCall = { resolve: value => resolve(value as R), reject }
       if (timeoutMs !== undefined) pending.timer = setTimeout(() => {
@@ -126,7 +161,7 @@ export class RuntimeRpcPeer {
         throw new RuntimeRpcError('UNAUTHORIZED', 'Invalid Authorization metadata')
       }
       if (!this.handler) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Runtime handler is unavailable')
-      reply = { type: 'crabot:rpc', kind: 'result', id: message.id, value: await this.handler(call) }
+      reply = { type: 'crabot:rpc', kind: 'result', id: message.id, value: await this.handler(call, message.id) }
     } catch (error) {
       const failure = error as Partial<RuntimeRpcError> | null
       reply = {

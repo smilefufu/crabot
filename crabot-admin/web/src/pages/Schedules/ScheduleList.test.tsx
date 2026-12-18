@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
+import type { ReactNode } from 'react'
+import { render, screen } from '@testing-library/react'
+import { ToastProvider } from '../../contexts/ToastContext'
 import { api } from '../../services/api'
 import { scheduleService } from '../../services/schedule'
 import type { Schedule } from '../../types'
@@ -6,11 +9,14 @@ import {
   buildScheduleTargetSession,
   buildScheduleUpdateData,
   formatScriptDeliveryLabel,
+  ScheduleList,
   formToPayload,
   scheduleToForm,
 } from './ScheduleList'
 
 vi.mock('../../services/api', () => ({ api: { get: vi.fn() } }))
+
+vi.mock('../../components/Layout/MainLayout', () => ({ MainLayout: ({ children }: { children: ReactNode }) => children }))
 
 const SCRIPT_SCHEDULE: Schedule = {
   id: 'schedule-1',
@@ -28,6 +34,22 @@ const SCRIPT_SCHEDULE: Schedule = {
   created_at: '2026-09-01T00:00:00.000Z',
   updated_at: '2026-09-01T00:00:00.000Z',
 }
+
+it('shows execution count on schedule card', async () => {
+  const occurrence: Schedule = {
+    ...SCRIPT_SCHEDULE, script: undefined, task_template: { title: '检查状态', description: '', priority: 'normal', tags: [] },
+    enabled: false, trigger: { type: 'once', execute_at: '2026-09-01T02:00:00.000Z' }, execution_count: 1,
+    last_triggered_at: '2026-09-01T02:00:00.000Z',
+  }
+  vi.mocked(api.get).mockImplementation(async url => ({ items: url.startsWith('/schedules') ? [occurrence] : [] }))
+  try {
+    render(<ToastProvider><ScheduleList /></ToastProvider>)
+    const label = await screen.findByText('执行次数')
+    expect(label.parentElement).toHaveTextContent('执行次数1')
+  } finally {
+    vi.mocked(api.get).mockReset()
+  }
+})
 
 describe('buildScheduleTargetSession', () => {
   it('preserves existing platform_session_id when sessions are not loaded during edit', () => {

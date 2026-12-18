@@ -19,6 +19,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createHmac, randomBytes } from 'node:crypto'
+import { externalExecutionRestriction } from './execution-policy.js'
 import type {
   WorkerAdapter,
   WorkerImplId,
@@ -129,7 +130,11 @@ export class ActivationRegistry {
         connection_capabilities: [],
         observed_at: new Date().toISOString(),
       }
-      if (impl === 'builtin' && policy.enabled && this.modelSlotResolvable()) {
+      const restriction = externalExecutionRestriction(impl)
+      if (restriction) {
+        base.execution_restriction = restriction
+        base.detail = restriction
+      } else if (impl === 'builtin' && policy.enabled && this.modelSlotResolvable()) {
         base.installed = true
         base.ready = true
       } else if (impl === 'builtin') {
@@ -311,6 +316,8 @@ export class ActivationRegistry {
       connection_capabilities: [] as WorkerConnectionCapability[],
       observed_at: observedAt,
     }
+    const restriction = externalExecutionRestriction(impl)
+    if (restriction) return { ...base, execution_restriction: restriction, detail: restriction }
     if (!adapter) {
       return { ...base, detail: 'adapter not registered' }
     }

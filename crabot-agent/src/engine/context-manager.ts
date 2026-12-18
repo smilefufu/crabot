@@ -13,8 +13,10 @@ import {
   createAssistantMessage,
 } from './types'
 import { callNonStreaming, type LLMAdapter } from './llm-adapter'
+import { assertExecutionProtection, ExecutionProtectionError } from './execution-protection.js'
 
 export interface ContextManagerOptions {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly maxContextTokens: number
   readonly compactThreshold?: number    // 0-1, default 0.8
   readonly keepRecentMessages?: number  // default 6
@@ -707,6 +709,7 @@ function isAbortError(error: unknown): boolean {
 }
 
 export class ContextManager {
+  private readonly assertExecutionProtectionReady?: () => Promise<void>
   private readonly maxContextTokens: number
   private readonly compactThreshold: number
   private readonly keepRecentMessages: number
@@ -715,6 +718,7 @@ export class ContextManager {
   private tokenEstimateRatio = 1
 
   constructor(options: ContextManagerOptions) {
+    this.assertExecutionProtectionReady = options.assertExecutionProtectionReady
     this.maxContextTokens = options.maxContextTokens
     this.compactThreshold = options.compactThreshold ?? DEFAULT_COMPACT_THRESHOLD
     this.keepRecentMessages = options.keepRecentMessages ?? DEFAULT_KEEP_RECENT
@@ -879,6 +883,7 @@ export class ContextManager {
     readonly signal?: AbortSignal
     readonly onRequestLifecycle?: import('./llm-adapter-types.js').LLMStreamParams['onRequestLifecycle']
   } & CompactionRetryOptions): Promise<IncrementalCompactionResult> {
+    if (this.assertExecutionProtectionReady) await assertExecutionProtection(this.assertExecutionProtectionReady)
     if (args.profile.immutableMessageIds) {
       args = { ...args, profile: { ...args.profile, protectedMessageIds: new Set([
         ...args.profile.protectedMessageIds ?? [], ...args.profile.immutableMessageIds,
@@ -991,6 +996,7 @@ export class ContextManager {
       })
     }
     if (effectiveTarget.kind === 'fit_hard_cap' && result.failedReason && !result.aborted && !result.cause) {
+      if (this.assertExecutionProtectionReady) await assertExecutionProtection(this.assertExecutionProtectionReady)
       result = await this.recoverCapacity({
         ...args,
         state: workingState,
@@ -1282,6 +1288,7 @@ export class ContextManager {
         let response
         try {
           response = await callNonStreaming(runtime.adapter, {
+            assertExecutionProtectionReady: this.assertExecutionProtectionReady,
             messages: [createUserMessage(candidate.prompt)],
             systemPrompt: profile.summarySystemPrompt,
             tools: [],
@@ -1292,6 +1299,7 @@ export class ContextManager {
             ...(signal ? { signal } : {}),
           })
         } catch (error) {
+          if (error instanceof ExecutionProtectionError) throw error
           if (signal?.aborted || isAbortError(error)) {
             return finish({ aborted: true, cause: error })
           }
@@ -1384,6 +1392,7 @@ export class ContextManager {
             totalConsumedMessages: consumedMessages + consumed,
           })
         } catch (error) {
+          if (error instanceof ExecutionProtectionError) throw error
           if (signal?.aborted || isAbortError(error)) {
             return finish({ aborted: true, cause: error })
           }
@@ -1447,6 +1456,7 @@ export class ContextManager {
         ) }, 0)
       }
       // Protected input stays in its original role and position. Only its working body is shortened.
+      if (this.assertExecutionProtectionReady) await assertExecutionProtection(this.assertExecutionProtectionReady)
       if (this.estimateCompactionStateTokens(result.state, profile) > target.hardCapTokens
         || (target.force && result.batchesApplied === 0)) {
         const before = this.estimateCompactionStateTokens(result.state, profile)
@@ -1470,6 +1480,7 @@ export class ContextManager {
       }
       return { ...result, failedReason: undefined }
     } catch (cause) {
+      if (cause instanceof ExecutionProtectionError) throw cause
       if (signal?.aborted || isAbortError(cause)) return { ...result, aborted: true, cause }
       return { ...result, failedReason: `容量恢复失败: ${String(cause)}`, cause }
     }
@@ -1531,6 +1542,7 @@ export class ContextManager {
         try {
           const response = await callNonStreaming(runtime.adapter, {
             messages: [createUserMessage(render(fragment))],
+            assertExecutionProtectionReady: this.assertExecutionProtectionReady,
             systemPrompt: profile.summarySystemPrompt,
             tools: [],
             model: runtime.model,
@@ -1553,6 +1565,7 @@ export class ContextManager {
             break
           }
         } catch (error) {
+          if (error instanceof ExecutionProtectionError) throw error
           if (signal?.aborted || isAbortError(error)) throw error
           if (isContextWindowError(error, true)) {
             unknownProbeAttempts = 0

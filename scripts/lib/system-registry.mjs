@@ -26,12 +26,12 @@ export function validateSystemAccount(account) {
 }
 
 export function validateSystemEntries(entries) {
-  if (!Array.isArray(entries) || entries.length > 99) fail('共享实例注册表格式不兼容，未执行任何操作。')
+  if (!Array.isArray(entries) || entries.length > 200) fail('共享实例注册表格式不兼容，未执行任何操作。')
   const users = new Set(), uids = new Set(), offsets = new Set(), directories = new Set()
   for (const entry of entries) {
     if (!entry || Object.keys(entry).length !== fields.length || fields.some(key => !Object.hasOwn(entry, key))
       || !validAccount(entry) || !absolute(entry.data_dir) || entry.data_dir === '/'
-      || !Number.isInteger(entry.port_offset) || entry.port_offset < 100 || entry.port_offset > 9900 || entry.port_offset % 100 !== 0
+      || !Number.isInteger(entry.port_offset) || entry.port_offset < 100 || entry.port_offset > 20000 || entry.port_offset % 100 !== 0
       || typeof entry.enabled !== 'boolean' || typeof entry.autostart !== 'boolean'
       || users.has(entry.user) || uids.has(entry.uid) || offsets.has(entry.port_offset) || directories.has(entry.data_dir)) {
       fail('共享实例身份、目录或端口重复/不兼容，未执行任何操作。')
@@ -180,7 +180,7 @@ export class SystemRegistry {
       const used = new Set(entries.map(entry => entry.port_offset))
       let port_offset = 100
       while (used.has(port_offset)) port_offset += 100
-      if (port_offset > 9900) fail('没有可用端口偏移，未开通用户。')
+      if (port_offset > 20000) fail('没有可用端口偏移，未开通用户。')
       selected = { ...account, data_dir: path.join(account.home, '.crabot', 'data-' + port_offset), port_offset, enabled: true, autostart: autostart ?? false }
       validateSystemEntries([...entries, selected])
       await prepare(selected)

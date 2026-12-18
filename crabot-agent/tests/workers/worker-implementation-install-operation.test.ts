@@ -5,6 +5,7 @@ import path from 'node:path'
 import { UnifiedAgent } from '../../src/unified-agent.js'
 import { WorkerOperationStore } from '../../src/workers/operations/store.js'
 import type { UnifiedAgentConfig } from '../../src/types.js'
+import * as protection from '../../src/engine/execution-protection.js'
 
 function config(): UnifiedAgentConfig {
   return {
@@ -48,7 +49,49 @@ describe('UnifiedAgent install_worker_implementation', () => {
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
     await fs.rm(dataDir, { recursive: true, force: true })
+  })
+
+  it.each(['codex', 'claude-code'] as const)('rejects system %s install and verification before authorization consumption or reservation', async impl => {
+    vi.spyOn(protection, 'requiresManagedSystemExecution').mockReturnValue(true)
+    const host = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => {})
+    const install = installParams()
+    await expect(agent.handleInstallWorkerImplementation({ ...install, impl, expected: { ...install.expected, impl } })).rejects.toThrow(/system mode/)
+    await expect(agent.handleVerifyWorkerImplementation({
+      impl, operation_id: 'op-verify', assertion: 'one-time-assertion',
+      expected: { action: 'verify', impl, operation_id: 'op-verify' },
+    })).rejects.toThrow(/system mode/)
+    expect(host).not.toHaveBeenCalled()
+    expect(agent.rpcClient.callSensitive).not.toHaveBeenCalled()
+    expect(agent.userLevelInstaller.install).not.toHaveBeenCalled()
+    expect(operations.get('op-install')).toBeUndefined()
+    expect(operations.get('op-verify')).toBeUndefined()
+    expect(agent.activationRegistry.refresh).not.toHaveBeenCalled()
+  })
+
+  it.each(['system', 'unverifiable'] as const)('does not inherit historical executor qualification or run detect in %s deployment', async mode => {
+    vi.spyOn(protection, 'requiresManagedSystemExecution').mockImplementation(() => {
+      if (mode === 'unverifiable') throw Error('private invalid installation')
+      return true
+    })
+    const detect = vi.fn(async () => ({ installed: true, activated: true, version: 'old-version' }))
+    const original = { transaction_id: 'old-transaction', state: 'committed', observation: { codex: { installed: true, activated: true, version: 'old-version' } } }
+    agent.grandfatherBootstrapStore = {
+      currentTransaction: original,
+      recordInspection: vi.fn(async () => original), commit: vi.fn(),
+    }
+    agent.managerStack = { adapters: new Map([['codex', { detect }], ['claude-code', { detect }]]) }
+    expect(await agent.handleInspectWorkerBootstrap({ transaction_id: 'old-transaction' })).toEqual({ observation: {} })
+    expect(agent.grandfatherBootstrapStore.recordInspection).not.toHaveBeenCalled()
+    expect(detect).not.toHaveBeenCalled()
+    expect(agent.grandfatherBootstrapStore.currentTransaction).toBe(original)
+    agent.grandfatherBootstrapStore.currentTransaction = { ...original, state: 'inspected' }
+    agent.activationRegistry.isInitialized = () => true
+    agent.activationRegistry.listStatus = () => [{ policy_revision: 1 }]
+    await expect(agent.handleCommitWorkerBootstrap({ transaction_id: 'old-transaction', policy_revision: 1, grandfather_impls: ['codex'] })).rejects.toThrow(/system mode|部署模式/)
+    expect(agent.grandfatherBootstrapStore.commit).not.toHaveBeenCalled()
+    expect(detect).not.toHaveBeenCalled()
   })
 
   it('核销精确 install assertion 后安装、刷新 activation registry 并收口 operation', async () => {

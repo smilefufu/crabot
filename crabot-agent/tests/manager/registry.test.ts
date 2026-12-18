@@ -43,6 +43,7 @@ import { QueryEstablishmentError } from '../../src/workers/errors.js'
 import { ManagerWorkboardStore } from '../../src/manager/workboard-store.js'
 import { TraceStore } from '../../src/core/trace-store.js'
 import { buildWorkboardTools } from '../../src/manager/tools/workboard-tools.js'
+import { BUILTIN_WORKER_PERMISSIONS } from '../../src/workers/builtin/runtime.js'
 
 // --- Fixtures / helpers（与 tests/manager/loop.test.ts 同一套约定） ---
 
@@ -332,7 +333,8 @@ describe('ManagerRegistry', () => {
     const host = new DailyReflection({ key, store, now: () => '2026-01-01T00:00:00.000Z',
       capture: async () => ({ records: [], gaps: [] }), read: async () => ({ content: '', gaps: [] }),
       analysisWorkers: async () => [], confirm })
-    const memoryCall = vi.fn(async (_port: number, _method: string, args: { id: string }) => {
+    const memoryCall = vi.fn(async (_port: number, method: string, args: { id: string }) => {
+      if (method === 'get_memory') return { id: args.id, status: 'confirmed', frontmatter: {} }
       if (args.id === 'wrong-id') throw new Error('memory entry not found')
       return { deleted: true }
     })
@@ -347,7 +349,11 @@ describe('ManagerRegistry', () => {
         traceWriter: traces.managerTraceWriter(text => text),
         toolFace: (_key, _system, _identity, _human, _permissions, _hooks, _wake, faceState) => buildManagerToolFace({
           dailyReflection: host, profile: 'daily_reflection', isBuiltinDailyReflection: true, isSystemThread: true,
-          harness: FAKE_HARNESS, workerContext: () => ({ managerKey: key, reportTo: { channel_id: 'admin-web', session_id: 'system-tasks' } }),
+          harness: FAKE_HARNESS, workerContext: () => ({ managerKey: key, reportTo: { channel_id: 'admin-web', session_id: 'system-tasks' },
+            principalPermissions: { ...BUILTIN_WORKER_PERMISSIONS, tool_access: {
+              memory: true, messaging: true, task: false, mcp_skill: false, file_io: false, browser: false, shell: false, remote_exec: false, desktop: false,
+            } },
+          }),
           messagingDeps: { ...makeMessagingDeps(), rpcClient: { call: send } as never }, memoryServer, callAdmin: vi.fn(), faceState,
           workboard: { store: new ManagerWorkboardStore(join(dataDir, 'workboard')), managerKey: key },
           projectDocs: { ledger: fakeLedger({}), readWorkerContext: async () => undefined, managerKey: key },
@@ -371,7 +377,9 @@ describe('ManagerRegistry', () => {
       expect(toolSpans.some(span => span.status === 'failed' && JSON.stringify(span).includes('delivery unavailable'))).toBe(true)
       expect(toolSpans.some(span => span.status === 'completed' && JSON.stringify(span).includes('correct-id'))).toBe(true)
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain('memory entry not found')
-      expect(memoryCall).toHaveBeenCalledTimes(2)
+      expect(memoryCall.mock.calls.map(([, method, { id }]) => [method, id])).toEqual([
+        ['get_memory', 'wrong-id'], ['delete_memory', 'wrong-id'], ['get_memory', 'correct-id'], ['delete_memory', 'correct-id'],
+      ])
       expect(send).toHaveBeenCalledTimes(retrySummary ? 2 : 1)
       expect((await store.load(key)).dailyReflection?.summary_delivered).toBe(retrySummary)
       expect(result.dailyReflection?.outcome).toBe(retrySummary ? 'completed' : 'partial')

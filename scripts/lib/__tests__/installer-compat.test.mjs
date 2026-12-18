@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, chmodSync, symlinkSync, readlinkSync, existsSync, realpathSync, constants } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, chmodSync, symlinkSync, readlinkSync, existsSync, realpathSync, statSync, constants } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -74,11 +74,27 @@ test('asset selection uses Windows ZIP and rejects unpublished architectures', (
   assert.match(release.getReleaseUrls('v2026.10.12.4', 'darwin-x64').url, /darwin-x64\.tar\.gz$/)
   assert.throws(() => release.detectPlatform('linux', 'arm64'), /unsupported platform/)
 })
-test('legacy v4 checks Scrapling and rejects mixed or incomplete new Cua packages', async t => {
-  const { verifyReleasePackage } = await import('../release-package.mjs')
+function legacyV4(t) {
   const root = fixture(t)
   const files = ['cli.mjs', 'package.json', 'dist/cli/main.js', 'scripts/start.mjs', 'crabot-memory/pyproject.toml', 'crabot-memory/uv.lock', 'scripts/prepare-scrapling.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/scrapling/runtime.json', 'scrapling-runtime.json']
   for (const file of files) { mkdirSync(join(root, file, '..'), { recursive: true }); writeFileSync(join(root, file), file.endsWith('package.json') ? '{}' : '') }
+  return root
+}
+for (const marker of ['core-files.json', 'product-runtime.json', '.product-runtime']) {
+  test(`upgrade rejects a missing Core manifest before legacy component checks when ${marker} remains`, async t => {
+    const { verifyReleasePackage } = await import('../release-package.mjs')
+    const root = legacyV4(t)
+    if (marker === '.product-runtime') mkdirSync(join(root, marker))
+    else writeFileSync(join(root, marker), '{}')
+    const calls = []
+    await assert.rejects(verifyReleasePackage(root, 'v2026.10.12.4', { run: async (...args) => calls.push(args) }),
+      { code: 'CRABOT_CORE_INTEGRITY' })
+    assert.equal(calls.length, 0)
+  })
+}
+test('legacy v4 checks Scrapling and rejects mixed or incomplete new Cua packages', async t => {
+  const { verifyReleasePackage } = await import('../release-package.mjs')
+  const root = legacyV4(t)
   const calls = []
   await verifyReleasePackage(root, 'v2026.10.12.4', { run: async (...args) => calls.push(args) })
   assert.equal(calls.length, 1)
@@ -252,6 +268,28 @@ function bundledPathFixture(t) {
   return { home, core, installed, env: { HOME: home, TEST_CORE: core, CRABOT_INSTALL_DIR: installed, SHELL: '/bin/bash', PATH: '/usr/bin:/bin:/usr/sbin:/sbin' } }
 }
 
+test('bundled personal installer uses ordinary startup without personal sandbox preparation', unix, t => {
+  for (const [os, arch] of [['Linux', 'x86_64'], ['Linux', 'aarch64'], ['Darwin', 'arm64']]) {
+    const f = bundledPathFixture(t)
+    mkdirSync(join(f.core, 'scripts'))
+    writeFileSync(join(f.core, 'core-release.json'), '{}')
+    writeFileSync(join(f.core, 'scripts/install-core.mjs'), `
+      if (!process.argv.includes('--scope=user')) throw Error('unexpected scope')
+    `)
+    writeFileSync(join(f.installed, 'current-core'), 'fixture\n')
+    const result = bash(`
+      SOURCE_IS_LOCAL=true; SOURCE_DIR="$TEST_CORE"; CRABOT_VERSION=latest
+      uname() { case "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac; }
+      getconf() { echo 'glibc 2.35'; }
+      configure_path() { :; }
+      main
+    `, { ...f.env, TEST_OS: os, TEST_ARCH: arch })
+    assert.equal(result.status, 0, result.stdout + result.stderr)
+    assert.match(result.stdout, /Run 'crabot start'/)
+    assert.doesNotMatch(result.stdout, /个人沙盒|sudo crabot start|--system/)
+  }
+})
+
 test('bundled CLI PATH setup uses its own Node and preserves login preferences without adding nvm', unix, t => {
   const f = bundledPathFixture(t)
   writeFileSync(join(f.home, '.profile'), 'export PRESERVED_PROFILE=present\n')
@@ -268,6 +306,14 @@ test('bundled CLI PATH setup uses its own Node and preserves login preferences w
   }
 })
 
+test('bundled PATH creates private command directories with an inherited 0002 umask', unix, t => {
+  const f = bundledPathFixture(t)
+  const result = bash('umask 0002; BUNDLED_CORE_DIR="$TEST_CORE"; configure_path; test "$(umask)" = 0002', f.env)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  for (const dir of ['.local', '.local/bin']) assert.equal(statSync(join(f.home, dir)).mode & 0o777, 0o700)
+  assert.equal(readlinkSync(join(f.home, '.local/bin/crabot')), join(f.installed, 'bin/crabot'))
+})
+
 test('bundled PATH setup preserves a broken custom link and rejects a shared writable command directory', unix, t => {
   for (const mode of ['broken-link', 'shared-directory']) {
     const f = bundledPathFixture(t), prefix = join(f.home, '.local/bin'), entry = join(prefix, 'crabot')
@@ -277,20 +323,27 @@ test('bundled PATH setup preserves a broken custom link and rejects a shared wri
     const result = bash('BUNDLED_CORE_DIR="$TEST_CORE"; configure_path', f.env)
     assert.notEqual(result.status, 0)
     if (mode === 'broken-link') assert.equal(readlinkSync(entry), '/missing-custom-command')
-    else assert.equal(existsSync(entry), false)
+    else {
+      assert.equal(existsSync(entry), false)
+      assert.equal(statSync(prefix).mode & 0o777, 0o777)
+    }
     assert.equal(existsSync(join(f.home, '.bashrc')), false)
   }
 })
 
 
 test('remote complete releases use bundled Node before host setup and reject broken payloads', unix, t => {
-  for (const mode of ['complete', 'missing-metadata', 'bad-checksum']) {
+  for (const mode of ['complete', 'missing-metadata', 'index-only', 'bad-checksum']) {
     const home = fixture(t), payload = join(home, 'payload'), archive = join(home, 'release.tar.gz')
-    mkdirSync(join(payload, '.product-runtime/node/bin'), { recursive: true })
-    copyFileSync(process.execPath, join(payload, '.product-runtime/node/bin/node'), constants.COPYFILE_FICLONE)
-    chmodSync(join(payload, '.product-runtime/node/bin/node'), 0o755)
-    if (mode !== 'missing-metadata') writeFileSync(join(payload, 'core-release.json'), '{}')
-    mkdirSync(join(payload, 'scripts'))
+    mkdirSync(join(payload, 'scripts'), { recursive: true })
+    if (mode === 'index-only') {
+      writeFileSync(join(payload, 'core-files.json'), '{}')
+    } else {
+      mkdirSync(join(payload, '.product-runtime/node/bin'), { recursive: true })
+      copyFileSync(process.execPath, join(payload, '.product-runtime/node/bin/node'), constants.COPYFILE_FICLONE)
+      chmodSync(join(payload, '.product-runtime/node/bin/node'), 0o755)
+      if (mode !== 'missing-metadata') writeFileSync(join(payload, 'core-release.json'), '{}')
+    }
     writeFileSync(join(payload, 'scripts/install-core.mjs'), "if(!process.argv.includes('--scope=user')||!process.argv.includes('--expected-version=fixture')||!process.argv.some(v=>v.startsWith('--install-root=')))process.exit(98);console.log('BUNDLED_INSTALL_ENTRY');process.exit(47)")
     const packed = spawnSync('tar', ['-czf', archive, '-C', home, 'payload'], { encoding: 'utf8' })
     assert.equal(packed.status, 0, packed.stderr)
@@ -311,7 +364,7 @@ test('remote complete releases use bundled Node before host setup and reject bro
     if (mode === 'complete') assert.match(output, /BUNDLED_INSTALL_ENTRY/)
     else {
       assert.doesNotMatch(output, /BUNDLED_INSTALL_ENTRY/)
-      assert.match(output, mode === 'missing-metadata' ? /metadata is missing/ : /Checksum verification failed/)
+      assert.match(output, mode === 'bad-checksum' ? /Checksum verification failed/ : /metadata is missing/)
     }
     assert.equal(existsSync(join(home, 'installed')), false)
     assert.deepEqual(readdirSync(home).filter(name => name.startsWith('crabot-install.')), [])

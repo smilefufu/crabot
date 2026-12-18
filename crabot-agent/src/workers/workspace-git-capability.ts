@@ -3,6 +3,7 @@ import path from 'node:path'
 import { defineTool, type ToolDefinition } from '../engine/index.js'
 import type { MCPServerConfig } from '../types.js'
 import type { WorkerWorkspaceGitContext } from './types.js'
+import { inspectManagedWorkspaceGit } from './harness/managed-workspace-git.js'
 import { WorkspaceGitInspector } from './harness/workspace-git-inspector.js'
 import { writeSensitiveFileAtomic } from './provision/materialize.js'
 
@@ -26,11 +27,17 @@ export function createWorkspaceGitTool(binding: WorkerWorkspaceGitContext): Tool
     description: '只读刷新当前工作区 Git 状态，并与本化身启动基线比较；提交列表属于整个仓库，不表示任务归属或完成。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     isReadOnly: true,
-    async call(input) {
+    async call(input, context) {
       if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length > 0) {
         return { isError: true, output: 'inspect_workspace_git 不接受参数' }
       }
-      const git = await inspector.inspect(fixed.workspace_root, fixed.baseline)
+      const access = context?.managedFile
+      if (access && (access.worker_id !== fixed.worker_id || access.incarnation_id !== fixed.incarnation_id)) {
+        return { isError: true, output: '当前任务身份已变化，无法核对 Git 状态。' }
+      }
+      const git = access
+        ? await inspectManagedWorkspaceGit(fixed.workspace_root, fixed.baseline, access, context.abortSignal)
+        : await inspector.inspect(fixed.workspace_root, fixed.baseline)
       return { output: JSON.stringify({ worker_id: fixed.worker_id, incarnation_id: fixed.incarnation_id, git }), isError: false }
     },
   })

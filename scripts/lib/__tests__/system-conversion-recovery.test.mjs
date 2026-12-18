@@ -18,13 +18,15 @@ function fixture() {
   })
   const plan = planSystemConversion({ installRoot: '/opt/legacy/.managed', source, target: { id: 'c'.repeat(64), version: '1.2.4' }, instances })
   const prior = { schema_version: 1, kind: 'conversion', id: plan.id, phase: 'interrupted', stage: 'service_configure_dispatched', source_fence_id: randomUUID(),
+    legacy_exit_boot_id:'60000000-0000-4000-8000-000000000001',legacy_exit_machine_id:'a'.repeat(32),
     results: instances.map(({ entry, observation }) => ({ uid: entry.uid, user: entry.user, originally_running: observation.runtime_state === 'running',
       resume_required: observation.runtime_state === 'running', stopped: true, stop_dispatched: observation.runtime_state === 'running', snapshot_dispatched: true, migration_dispatched: true, migrated: true,
       registration_dispatched: true, registered: true, configured: true, state: 'pending',
       snapshot: { id: randomUUID(), system_operation_id: plan.id, target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'd'.repeat(64) } } })) }
   const calls = [], saves = [], states = new Map(instances.map(({ entry }) => [entry.uid, { state: 'stopped', generation: null }]))
   const ready = generation => ({ state: 'running', ready: true, generation, core_id: plan.target.id, core_version: plan.target.version })
-  const operations = { verifyTargetData: async entry => { calls.push('data-check-' + entry.uid); return { verified: true, service_started: false } }, save: async value => { saves.push(structuredClone(value)) }, verify: async () => { calls.push('verify') },
+  const operations = { readLegacyExitIdentity:()=>({boot_id:'60000000-0000-4000-8000-000000000002',machine_id:'a'.repeat(32)}),
+    verifyLegacyExitSource:async()=>{},verifyTargetData: async entry => { calls.push('data-check-' + entry.uid); return { verified: true, service_started: false } }, save: async value => { saves.push(structuredClone(value)) }, verify: async () => { calls.push('verify') },
     observeTarget: async entry => { calls.push('observe-' + entry.uid); return states.get(entry.uid) },
     startTarget: async (entry, previous) => {
       calls.push('start-' + entry.uid); assert.equal(previous.state, 'stopped')
@@ -36,6 +38,79 @@ function fixture() {
     apply: () => assert.fail('not a batch'), selected: () => assert.fail('not a sealed-source upgrade') }
   return { plan, prior, operations, calls, saves, states, ready, run: mode => executeSystemRecovery(plan, prior, { mode, operations }) }
 }
+
+function pendingBoot(){
+  const f=fixture(),boot='60000000-0000-4000-8000-000000000001'
+  f.prior.stage='legacy_exit_boot_recorded';f.prior.legacy_exit_boot_id=boot;f.prior.legacy_exit_machine_id='a'.repeat(32)
+  f.prior.results=f.plan.instances.map(({entry,observation})=>({uid:entry.uid,user:entry.user,
+    originally_running:observation.runtime_state==='running',resume_required:observation.runtime_state==='running',
+    stopped:observation.runtime_state==='stopped',stop_dispatched:observation.runtime_state==='running',state:'unknown'}))
+  let selected='legacy'
+  Object.assign(f.operations,{
+    readLegacyExitIdentity:()=>({boot_id:boot,machine_id:'a'.repeat(32)}),
+    verifyLegacyExitSource:async()=>{f.calls.push('verify-original-fence')},
+    snapshot:async entry=>{f.calls.push('snapshot-'+entry.uid);return {id:randomUUID(),system_operation_id:f.plan.id,
+      target_id:f.plan.target.id,backup:{id:randomUUID(),sha256:'d'.repeat(64)}}},
+    selected:async()=>selected,selectTarget:async()=>{selected='target'},sealSource:async()=>{},
+    prepareTargetPlatform:async()=>{},verifyTargetPlatform:async()=>{},provisionTarget:async()=>{},
+    migrate:async entry=>{f.calls.push('migrate-'+entry.uid);return {migrated:true,service_started:false}},
+    register:async entry=>{f.calls.push('register-'+entry.uid)},configure:async()=>{},
+  })
+  return {...f,boot}
+}
+
+test('legacy boot gate permits inspection and continue but same boot never snapshots or starts',async()=>{
+  const f=pendingBoot();assert.deepEqual(systemRecoveryOptions(f.plan,f.prior),{continue:true,cancel:false})
+  const result=await f.run('continue')
+  assert.equal(result.phase,'interrupted');assert.equal(result.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.equal(result.legacy_exit_boot_id,f.boot)
+  assert.deepEqual(f.calls,['verify-original-fence'])
+})
+
+test('legacy boot gate snapshots and prepares only after a real later host observation under the same original job',async()=>{
+  const f=pendingBoot()
+  f.operations.readLegacyExitIdentity=()=>({boot_id:'60000000-0000-4000-8000-000000000002',machine_id:'a'.repeat(32)})
+  const result=await f.run('continue')
+  assert.equal(result.exit_code,0);assert.equal(result.phase,'completed')
+  assert.equal(result.legacy_exit_boot_id,f.boot)
+  assert.deepEqual(f.calls.filter(x=>x.startsWith('snapshot-')),['snapshot-1001','snapshot-1002'])
+  assert.deepEqual(f.calls.filter(x=>x.startsWith('start-')),['start-1001'])
+  assert.ok(result.results.every(row=>row.stopped&&row.snapshot&&row.provisioned))
+})
+
+test('legacy boot gate records a missing old witness now and still requires a future boot',async()=>{
+  const f=pendingBoot();delete f.prior.legacy_exit_boot_id;delete f.prior.legacy_exit_machine_id
+  const result=await f.run('continue')
+  assert.equal(result.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.equal(result.legacy_exit_boot_id,f.boot);assert.equal(result.legacy_exit_machine_id,'a'.repeat(32))
+  assert.deepEqual(f.calls,['verify-original-fence'])
+})
+test('legacy boot gate never captures a replacement witness after original source verification is lost',async()=>{
+  const f=pendingBoot();delete f.prior.legacy_exit_boot_id;delete f.prior.legacy_exit_machine_id
+  f.operations.verifyLegacyExitSource=async()=>{throw Object.assign(new Error('original fence lost'),{code:'CRABOT_SYSTEM_CONVERSION_UNVERIFIED'})}
+  const result=await f.run('continue')
+  assert.equal(result.error.code,'CRABOT_SYSTEM_CONVERSION_UNVERIFIED')
+  assert.equal(result.legacy_exit_boot_id,undefined);assert.equal(result.legacy_exit_machine_id,undefined)
+  assert.deepEqual(f.calls,[])
+})
+test('legacy boot gate rejects another actual machine without snapshots or changing the original binding',async()=>{
+  const f=pendingBoot()
+  f.operations.readLegacyExitIdentity=()=>({boot_id:'60000000-0000-4000-8000-000000000002',machine_id:'b'.repeat(32)})
+  const result=await f.run('continue')
+  assert.equal(result.error.code,'CRABOT_SYSTEM_CONVERSION_UNVERIFIED')
+  assert.equal(result.legacy_exit_machine_id,'a'.repeat(32));assert.equal(result.legacy_exit_boot_id,f.boot)
+  assert.deepEqual(f.calls,['verify-original-fence'])
+})
+test('legacy boot gate cannot replay an unconfirmed original snapshot',async()=>{
+  const f=pendingBoot();f.prior.results[0].snapshot_dispatched=true
+  await assert.rejects(f.run('continue'),{code:'CRABOT_SYSTEM_CONVERSION_RECOVERY_REQUIRED'})
+  assert.deepEqual(f.calls,[]);assert.deepEqual(f.saves,[])
+})
+test('an already completed legacy conversion missing a new witness does not demand another host reboot',async()=>{
+  const f=fixture();f.prior.phase='completed';delete f.prior.legacy_exit_boot_id;delete f.prior.legacy_exit_machine_id
+  f.operations.readLegacyExitIdentity=()=>assert.fail('completed conversion does not acquire a new witness')
+  const result=await f.run('continue');assert.equal(result.phase,'completed');assert.equal(result.exit_code,0)
+})
 test('completed data/configuration recovery only starts the original unissued running set after fresh checks', async () => {
   const f = fixture(); assert.deepEqual(systemRecoveryOptions(f.plan, f.prior), { continue: true, cancel: true })
   const result = await f.run('continue')
@@ -68,7 +143,7 @@ test('cancel leaves unissued startup stopped and does not undo data, registratio
 for (const changed of ['missing-stop', 'not-migrated', 'not-registered', 'not-configured', 'unknown-migration', 'wrong-receipt', 'missing-fence', 'wrong-original-set', 'wrong-rows']) {
   test('earlier/inconsistent conversion stages cannot reach ordinary UID control: ' + changed, async () => {
     const f = fixture(), row = f.prior.results[0]
-    if (changed === 'missing-stop') delete row.stop_dispatched
+    if (changed === 'missing-stop') {delete row.stop_dispatched;delete f.prior.legacy_exit_boot_id;delete f.prior.legacy_exit_machine_id}
     if (changed === 'not-migrated') row.migrated = false
     if (changed === 'not-registered') row.registered = false
     if (changed === 'not-configured') row.configured = false

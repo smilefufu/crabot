@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,8 +10,29 @@ import {
   type InstallCommandRunner,
 } from '../../src/workers/install/user-level-installer.js'
 import { resolveUserLevelBinary } from '../../src/workers/cli-binary.js'
+import * as protection from '../../src/engine/execution-protection.js'
 
 describe('UserLevelInstaller', () => {
+  it('checks execution before npm and again after asynchronous resolution', async () => {
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('host capability unavailable') })
+    const resolveNpmCli = vi.fn(async () => {
+      gate.mockImplementation(() => { throw new Error('release changed') })
+      return '/fixed/npm-cli.js'
+    })
+    const runCommand = vi.fn()
+    const installer = new UserLevelInstaller({ dataRoot: '/tmp/crabot-test-data', resolveNpmCli, runCommand })
+    try {
+      await expect(installer.install('codex', 'latest')).rejects.toThrow('host capability unavailable')
+      expect(resolveNpmCli).not.toHaveBeenCalled()
+      gate.mockImplementation(() => {})
+      await expect(installer.install('codex', 'latest')).rejects.toThrow('release changed')
+      expect(resolveNpmCli).toHaveBeenCalledOnce()
+      expect(runCommand).not.toHaveBeenCalled()
+    } finally {
+      gate.mockRestore()
+    }
+  })
+
   it('Claude Code 与 Codex 都声明官方 latest 与固定 fallback', () => {
     expect(userLevelInstallManifestFor('claude-code')).toMatchObject({
       packageId: '@anthropic-ai/claude-code', binaryName: 'claude', fallbackVersion: '2.1.227',

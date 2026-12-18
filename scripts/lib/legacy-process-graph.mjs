@@ -24,7 +24,7 @@ function processEntry(current, args) {
   }
   try { return realpathSync(file) } catch {}
 }
-export async function withVerifiedLegacyProcessGraph(root, use, { signal, recordedPid = null } = {}) {
+export function observeLegacyProcessGraph(root, { recordedPid = null } = {}) {
   const self = identity.inspectProcess(process.pid), candidates = []
   const expectedEntries = { mm: path.join(root, 'crabot-core/dist/main.js'), foreground: path.join(root, 'scripts/start.mjs'), daemon: path.join(root, 'scripts/supervisor.mjs') }
   for (const pid of identity.listProcessIds()) {
@@ -48,15 +48,23 @@ export async function withVerifiedLegacyProcessGraph(root, use, { signal, record
     for (const [kind, expected] of Object.entries(expectedEntries)) if (entry === expected) candidates.push({ kind, process: current })
   }
   if (recordedPid && identity.inspectProcess(recordedPid) && !candidates.some(item => item.process.pid === recordedPid && item.kind !== 'mm')) fail('旧 PID 不属于已识别的启动器，未停止任何进程。')
-  if (!candidates.length) return use({ state: 'stopped' }, null)
+  if (!candidates.length) return { state: 'stopped' }
   const controllers = candidates.filter(item => item.kind !== 'mm'), managers = candidates.filter(item => item.kind === 'mm')
   if (controllers.length !== 1 || managers.length !== 1) fail('旧启动来源不明确或仍在变化，保留原安装。')
   const controller = controllers[0], mm = managers[0].process
   if (mm.parent !== controller.process.pid || !samePath(mm.executable, controller.process.executable)) fail('旧 MM 不属于已识别启动器，不能自动接管自定义服务。')
-  const ports = identity.listListeningTcpPorts(mm.pid)
-  if (ports.length !== 1) fail('无法唯一核验旧 MM 管理通道，保留原安装。')
-  const snapshot = { state: 'running', controller: controller.process, mm, mm_port: ports[0], launch_kind: controller.kind }
+  const snapshot = { state: 'running', controller: controller.process, mm, launch_kind: controller.kind }
   assertLegacyProcessesCurrent(snapshot)
-  const rpc = await openLegacyMmRpc(mm, ports[0], { signal })
+  return snapshot
+}
+
+export async function withVerifiedLegacyProcessGraph(root, use, { signal, recordedPid } = {}) {
+  const snapshot = observeLegacyProcessGraph(root, { recordedPid })
+  if (snapshot.state === 'stopped') return use(snapshot, null)
+  const ports = identity.listListeningTcpPorts(snapshot.mm.pid)
+  if (ports.length !== 1) fail('无法唯一核验旧 MM 管理通道，保留原安装。')
+  snapshot.mm_port = ports[0]
+  assertLegacyProcessesCurrent(snapshot)
+  const rpc = await openLegacyMmRpc(snapshot.mm, snapshot.mm_port, { signal })
   try { return await use(snapshot, rpc) } finally { rpc.close() }
 }

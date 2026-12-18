@@ -48,6 +48,24 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 2
+      - name: Make disposable Windows source inputs private
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable hosted runner only' }
+          $root = Get-Item -LiteralPath $env:GITHUB_WORKSPACE
+          if ($root.FullName -ne (Get-Location).Path -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Expected the checkout directory' }
+          $acl = New-Object Security.AccessControl.DirectorySecurity
+          $acl.SetAccessRuleProtection($true, $false)
+          $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $principal = New-Object Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object Security.AccessControl.FileSystemAccessRule($principal, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $root.FullName -AclObject $acl
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -117,6 +135,8 @@ jobs:
           node --test scripts/lib/__tests__/source-installation.test.mjs scripts/lib/__tests__/mac-app-binding.test.mjs scripts/lib/__tests__/development.test.mjs scripts/lib/__tests__/cli-password-input.test.mjs scripts/lib/__tests__/instance-runtime.test.mjs scripts/lib/__tests__/cli-lock-native.test.mjs scripts/lib/__tests__/process-identity.test.mjs scripts/lib/__tests__/program-references.test.mjs scripts/lib/__tests__/private-file-paths.test.mjs scripts/lib/__tests__/directory-move.test.mjs scripts/lib/__tests__/file-move.test.mjs scripts/lib/__tests__/directory-pin.test.mjs scripts/lib/__tests__/workspace-file-metadata.test.mjs scripts/lib/__tests__/workspace-copy-job.test.mjs scripts/lib/__tests__/workspace-sync.test.mjs scripts/lib/__tests__/workspace-tar.test.mjs scripts/lib/__tests__/known-process-exit.test.mjs scripts/lib/__tests__/known-process-termination.test.mjs scripts/lib/__tests__/known-process-stop.test.mjs scripts/lib/__tests__/owned-process-tree.test.mjs scripts/lib/__tests__/tmux-process-tree.test.mjs scripts/lib/__tests__/spawned-process-tree.test.mjs scripts/lib/__tests__/local-auth-transport.test.mjs scripts/lib/__tests__/desktop-frames.test.mjs scripts/lib/__tests__/stop-windows.test.mjs scripts/lib/__tests__/background-core.test.mjs scripts/lib/__tests__/supervisor-bootstrap.test.mjs scripts/lib/__tests__/mm-startup.test.mjs
           node --test scripts/lib/__tests__/system-*.test.mjs
           node --test scripts/lib/__tests__/desktop-session.test.mjs
+          node --test scripts/desktop/__tests__/windows-payload.test.mjs
+          node --test scripts/lib/__tests__/source-native.test.mjs
           (cd scripts/lib && node node_modules/vitest/vitest.mjs run __tests__/check.test.mjs __tests__/mm-probe.test.mjs --maxWorkers=1 --minWorkers=1)
       - name: Workspace files and interrupted recovery regressions
         if: matrix.suite == 'regression'

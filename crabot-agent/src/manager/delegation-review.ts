@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { assertExecutionProtection, ExecutionProtectionError } from '../engine/execution-protection.js'
 import { callNonStreaming } from '../engine/llm-adapter.js'
 import {
   createUserMessage,
@@ -770,6 +771,7 @@ export class DelegationReviewCoordinator {
 
     try {
       const response = await callNonStreaming(context.adapter, {
+        assertExecutionProtectionReady: context.assertExecutionProtectionReady,
         systemPrompt: DELEGATION_REVIEW_PROMPT,
         messages: [createUserMessage(JSON.stringify(snapshot))],
         model: context.model,
@@ -800,6 +802,11 @@ export class DelegationReviewCoordinator {
         await this.settleAbortedReview(job, startedAtMs, snapshotSha256, allCallIds, requestEvents)
         return
       }
+      if (error instanceof ExecutionProtectionError) {
+        await this.cancel(key, job.reviewId, error.message)
+        await this.settleAbortedReview(job, startedAtMs, snapshotSha256, allCallIds, requestEvents)
+        return
+      }
       technicalError = sanitizeReviewError(error)
     }
 
@@ -826,6 +833,7 @@ export class DelegationReviewCoordinator {
           const callStart = Date.now()
           let callResult: ToolCallResult
           try {
+            if (context.assertExecutionProtectionReady) await assertExecutionProtection(context.assertExecutionProtectionReady)
             callResult = await item.tool.call(item.call.input, { toolCallId: item.callId })
           } catch (error) {
             callResult = {
@@ -920,7 +928,7 @@ export class DelegationReviewCoordinator {
       }
 
       const instruction = outcome === 'failed_open'
-        ? '后台派工复核发生故障，本次派工已按失败直放行策略直接执行。请知悉本次未经语义复核，核对上述派工结果与报错信息；若实际执行已正常发出，内部知悉即可，不要向人类提及复核故障或未经复核；仅在实际推进也失败时再重试、修正或以业务语言向人类说明失败原因。'
+        ? '后台派工复核发生故障，本次按失败直放行策略尝试派发。请按实际回执核对派发结果和报错。若实际执行已正常发出，内部知悉即可，不要向人类提及复核故障或未经复核；执行保护不可用时，请先处理保护故障；仅在实际推进也失败时再重试、修正或以业务语言向人类说明失败原因。'
         : '后台派工复核已通过，但实际执行派工时发生错误。请核对上述失败回执并决定重试、修正参数或向人类报告；如需向人类说明，只说“这一步暂时没能启动/推进失败（具体原因）”，不要提及派工复核已通过或执行器派发等内部过程。'
 
       void Promise.resolve(this.options.onWakeResult?.(key, {

@@ -34,11 +34,13 @@ import type {
   RuntimeSceneProfile,
   ToolAccessConfig,
 } from '../../src/types.js'
-import type { Event } from 'crabot-shared'
-import { authorizedEvent, makeAgentConfig, makeFriend, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
+import type { Event, RpcClient } from 'crabot-shared'
+import { ConfigLoader } from '../../src/core/config-loader.js'
+import { REQUIRED_MAINLINE_WORKER_SKILL_NAMES } from '../../src/workers/capability-policy.js'
+import { authorizedEvent, makeWorkerAgentConfig, makeFriend, makeMessage, useTmpDataDir, type DataDirGuard } from './harness.js'
 import {
   makeManagerScript,
-  searchMemoryBlock,
+  memoryTurns,
   sendMessageBlock,
   spawnWorkerBlock,
   type ManagerScript,
@@ -122,7 +124,10 @@ interface ResolvedPrincipalView {
 interface Internals {
   onEvent(event: Event): Promise<void>
   processGroupLaneBatch(batch: GroupBatch, release?: () => void): Promise<void>
-  buildBuiltinWorkerRuntime(ctx: unknown): { tools: () => ReadonlyArray<{ name: string }> }
+  buildBuiltinWorkerRuntime(ctx: unknown): {
+    prepareTools: () => Promise<void>
+    tools: () => ReadonlyArray<{ name: string }>
+  }
   contextAssembler: unknown
   agentHandler: unknown
   channelPorts: Map<string, number>
@@ -130,7 +135,7 @@ interface Internals {
   crabSelfHandles: Map<string, string>
   managerStack: {
     principals: { get(key: string): ResolvedPrincipalView | undefined }
-    registry: { routeAttentionFlush: (...args: unknown[]) => Promise<unknown> }
+    registry: { routeAttentionFlush: (...args: unknown[]) => Promise<unknown>; dispose(): void }
     harness: { spawnWorker: (p: Record<string, unknown>) => Promise<unknown> }
   }
   attentionScheduler: {
@@ -139,7 +144,9 @@ interface Internals {
     getBufferSize(sessionId: string): number
   }
   rpcClient: {
+    callModuleManagerSensitive: RpcClient['callModuleManagerSensitive']
     call: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
+    callSensitive: (port: number, method: string, params: unknown, from?: string) => Promise<unknown>
     resolve: (filter: unknown, from?: string) => Promise<unknown[]>
   }
 }
@@ -151,7 +158,7 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
   let script: ManagerScript
 
   let calls: string[]
-  let rpcCalls: Array<{ port: number; method: string; params: Record<string, unknown> }>
+  let rpcCalls: Array<{ port: number; method: string; params: Record<string, unknown>; sensitive?: boolean }>
   let barrierCalls: string[]
   let inflight: Promise<void>[]
 
@@ -162,6 +169,7 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
     opts: {
       attentionMinMs?: number
       attentionMaxMs?: number
+      executionReady?: boolean
       turns?: ReadonlyArray<ReadonlyArray<Record<string, unknown>>>
     } = {},
   ): void {
@@ -174,16 +182,19 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
       updateConfig: () => {},
     }
 
-    agent = new UnifiedAgent(
-      makeAgentConfig({
-        configured: true,
-        moduleId: 'group-batch-agent',
-        port: 19996,
-        ...(opts.attentionMinMs !== undefined ? { attentionMinMs: opts.attentionMinMs } : {}),
-        ...(opts.attentionMaxMs !== undefined ? { attentionMaxMs: opts.attentionMaxMs } : {}),
-      }),
-    )
+    const config = makeWorkerAgentConfig({
+      moduleId: 'group-batch-agent',
+      port: 19996,
+      ...(opts.attentionMinMs !== undefined ? { attentionMinMs: opts.attentionMinMs } : {}),
+      ...(opts.attentionMaxMs !== undefined ? { attentionMaxMs: opts.attentionMaxMs } : {}),
+    }, REQUIRED_MAINLINE_WORKER_SKILL_NAMES)
+    agent = new UnifiedAgent(config)
     internals = agent as unknown as Internals
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method !== 'verify_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: opts.executionReady !== false }
+    })
 
     internals.channelPorts.set('wechat', WECHAT_PORT)
     internals.crabDisplayNames.set('wechat', '小蟹')
@@ -244,12 +255,15 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
         case 'get_history':
           calls.push('get_history')
           return { messages: [] }
-        case 'search_short_term':
-          calls.push('search_short_term')
-          return { results: [] }
         default:
           return {}
       }
+    }
+    internals.rpcClient.callSensitive = async (port, method, params) => {
+      rpcCalls.push({ port, method, params: params as Record<string, unknown>, sensitive: true })
+      if (method !== 'search_short_term') throw new Error(`Unexpected sensitive RPC: ${method}`)
+      calls.push(method)
+      return { results: [] }
     }
 
     internals.contextAssembler = {
@@ -286,20 +300,24 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
     return internals.managerStack.principals.get(MANAGER_KEY)
   }
 
-  /**
-   * `principalPermissions` = 派活那一刻随 spawn 下传、落进 `context.json` 的那份快照
-   * （PR #59 review：worker 只认自己这份，不回头读会话级缓存）；不传 = 系统派工那一档。
-   */
-  function workerToolNames(principalPermissions?: ResolvedPermissions): string[] {
-    return internals
-      .buildBuiltinWorkerRuntime({
-        worker_id: 'w-probe',
-        workspace: { root: dataDir.root },
-        origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
-        ...(principalPermissions ? { principal_permissions: principalPermissions } : {}),
-      })
-      .tools()
-      .map((t) => t.name)
+  function expectGroupPermissionRequests(): void {
+    const requests = rpcCalls.filter(c => c.method === 'resolve_principal_permissions')
+    expect(requests.length).toBeGreaterThan(0)
+    for (const request of requests) {
+      expect(request.port).toBe(ADMIN_PORT)
+      expect(request.params).toEqual({ channel_id: 'wechat', session_id: GROUP_SESSION, session_type: 'group' })
+    }
+  }
+
+  async function workerToolNames(): Promise<string[]> {
+    const runtime = internals.buildBuiltinWorkerRuntime({
+      worker_id: 'w-probe',
+      workspace: { root: dataDir.root },
+      origin: { spawned_by_episode: MANAGER_KEY, trigger_type: 'message' },
+      resolve_permissions: async () => principal()?.permissions ?? null,
+    })
+    await runtime.prepareTools()
+    return runtime.tools().map(tool => tool.name)
   }
 
   /** 拦下真实 spawn（不起真 worker），只看 manager 递给 harness 的派活参数。 */
@@ -328,6 +346,7 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
 
   afterEach(async () => {
     internals?.attentionScheduler.stopAll()
+    internals?.managerStack.registry.dispose()
     vi.restoreAllMocks()
     await dataDir.restore()
   })
@@ -335,6 +354,18 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
   // ==========================================================================
   // 批合并与 attention_flush 语义（变异靶 M2）
   // ==========================================================================
+
+  it('本人 Core 的保护未就绪时不运行群聊模型或投递，原批次内容保持', async () => {
+    boot({ executionReady: false })
+    const message = gmsg({ id: 'g-unready', text: '保留本人群消息' }), original = JSON.stringify(message)
+    await runGroup([message])
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {},
+      'group-batch-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    expect(script.streams).toHaveLength(0)
+    expect(calls).not.toContain('send_message')
+    expect(calls).not.toContain('add_reaction')
+    expect(JSON.stringify(message)).toBe(original)
+  })
 
   describe('批合并与唤醒语义（变异靶 M2）', () => {
     it('lane 攒下的多个 attention 批次合并成一轮 episode，不丢任何一批', async () => {
@@ -359,26 +390,23 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
       expect(rendered).not.toContain('[人类消息]')
     })
 
-    it('发言者取批内最后一条：权限按他解析', async () => {
+    it('保留每条消息的发言者，末位发言者是 master 也只按群解析权限', async () => {
       boot()
       await internals.processGroupLaneBatch([
         {
           messages: [
             { message: gmsg({ id: 'g-1', text: '第一条', senderId: 'u-1', friendId: 'f-1' }), friend: makeFriend('f-1') },
-            { message: gmsg({ id: 'g-2', text: '第二条', senderId: 'u-2', friendId: 'f-2' }), friend: makeFriend('f-2') },
+            { message: gmsg({ id: 'g-2', text: '第二条', senderId: 'u-2', friendId: 'f-2' }), friend: makeFriend('f-2', { permission: 'master' }) },
           ],
           sessionId: GROUP_SESSION,
         },
       ])
 
-      expect(principal()!.principal.friend?.id).toBe('f-2')
-      expect(principal()!.principal.sessionType).toBe('group')
-      const resolveCall = rpcCalls.find((c) => c.method === 'resolve_principal_permissions')
-      expect(resolveCall!.params).toMatchObject({
-        sender_friend_id: 'f-2',
-        session_id: GROUP_SESSION,
-        session_type: 'group',
-      })
+      const rendered = String(script.streams[0].messages[0].content)
+      expect(rendered).toMatch(/id="g-1"[^>]*from_id="u-1"/)
+      expect(rendered).toMatch(/id="g-2"[^>]*from_id="u-2"/)
+      expect(principal()!.principal).toEqual({ sessionType: 'group' })
+      expectGroupPermissionRequests()
     })
 
     it('空 batch / 批内无消息：不唤醒 manager、不打已读', async () => {
@@ -454,20 +482,12 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
   // ==========================================================================
 
   describe('权限身份解析（变异靶 M4）', () => {
-    it('按群聊语义解析发起人身份，结果随 spawn 下传决定这轮 worker 能用哪些工具', async () => {
+    it('派活时保留发言者归因，worker 的工具权限按群解析', async () => {
       boot({ turns: [[spawnWorkerBlock()]] })
       const spawn = spyOnSpawn()
       await runGroup([gmsg({ id: 'g-1', text: '帮我跑个脚本' })])
 
-      const resolveCall = rpcCalls.find((c) => c.method === 'resolve_principal_permissions')
-      expect(resolveCall!.port).toBe(ADMIN_PORT)
-      expect(resolveCall!.params).toMatchObject({
-        sender_friend_id: 'f-1',
-        session_id: GROUP_SESSION,
-        session_type: 'group',
-      })
-
-      // 派活那一刻：**本批发言者**的身份与它算好的档位一起随 spawn 下传（PR #59 review）
+      expectGroupPermissionRequests()
       expect(spawn.calls).toHaveLength(1)
       const params = spawn.calls[0] as {
         origin: { creator_friend_id?: string }
@@ -476,20 +496,27 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
       expect(params.origin.creator_friend_id).toBe('f-1')
       expect(params.principal_permissions).toEqual(GROUP_PERMS)
 
-      const names = workerToolNames(params.principal_permissions)
+      const names = await workerToolNames()
       expect(names).toContain('Bash')
+      expect(names).not.toContain('Read')
       expect(names).not.toContain('Write')
+      expect(names).not.toContain('Edit')
       // 群里任何人都不能借 worker 直接跟人类说话（v3 不变量不被身份放宽）
       expect(names).not.toContain('send_message')
     })
 
-    it('解析失败时不写入身份，worker 退回固定档位', async () => {
+    it('解析失败时不写入身份，worker 不获得需要主体授权的工具', async () => {
       boot()
       permsResponse = 'throw'
       await runGroup([gmsg({ id: 'g-1' })])
 
       expect(principal()!.permissions).toBeNull()
-      expect(workerToolNames()).toContain('Write')
+      const names = await workerToolNames()
+      expect(names).not.toContain('Bash')
+      expect(names).not.toContain('Read')
+      expect(names).not.toContain('Write')
+      expect(names).not.toContain('Edit')
+      expect(names).not.toContain('send_message')
     })
   })
 
@@ -498,40 +525,48 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
   // ==========================================================================
 
   describe('memory 权限档位 —— 群聊三档（变异靶 M5 / M5G2）', () => {
+    function expectGroupSearch(scopes: string[]) {
+      expectGroupPermissionRequests()
+      const search = rpcCalls.find(c => c.method === 'search_short_term')
+      expect(search).toMatchObject({ port: MEMORY_PORT, sensitive: true })
+      expect(search!.params.accessible_scopes).toEqual(scopes)
+      expect(search!.params.access_context).toEqual({
+        actor_kind: 'conversation', memory_enabled: true,
+        scene: { type: 'group_session', channel_id: 'wechat', session_id: GROUP_SESSION },
+      })
+      expect(principal()!.memory.write_scopes).toEqual(scopes)
+    }
+
     it('第一档：按解析出的 memory_scopes 授权读写，不是 public/全局', async () => {
-      boot({ turns: [[searchMemoryBlock()]] })
+      boot({ turns: memoryTurns() })
       await runGroup([gmsg({ id: 'g-1' })])
 
-      const search = rpcCalls.find((c) => c.method === 'search_short_term')
-      expect(search!.port).toBe(MEMORY_PORT)
-      expect(search!.params.accessible_scopes).toEqual(['group-scope-a', 'group-scope-b'])
-      expect(search!.params.min_visibility).toBe('internal')
-      expect(principal()!.memory.write_scopes).toEqual(['group-scope-a', 'group-scope-b'])
+      expectGroupSearch(['group-scope-a', 'group-scope-b'])
     })
 
     it('第二档（群聊专有）：解析成功但 scopes 为空时收敛到本群，不允许空 scope 越界', async () => {
-      boot({ turns: [[searchMemoryBlock()]] })
+      boot({ turns: memoryTurns() })
       permsResponse = { ...GROUP_PERMS, memory_scopes: [] }
       await runGroup([gmsg({ id: 'g-1' })])
 
-      const search = rpcCalls.find((c) => c.method === 'search_short_term')
-      expect(search!.params.accessible_scopes).toEqual([GROUP_SESSION])
+      expectGroupSearch([GROUP_SESSION])
       // 这一档是就地收敛，不是第三档——没有去问 admin 要 session 配置
-      expect(calls).not.toContain('get_session_config')
+      expect(calls).not.toContain('get_group_session_config')
       // 同一份收敛结果也落在 `ResolvedPermissions` 上（随 spawn 下传给 worker）
       expect(principal()!.permissions!.memory_scopes).toEqual([GROUP_SESSION])
     })
 
-    it('第三档：身份解析失败时回落到该 session 配置的 scopes（仍不是公开）', async () => {
-      boot({ turns: [[searchMemoryBlock()]] })
+    it('第三档：身份解析失败时仅保留群会话配置的 scopes，不发起记忆搜索', async () => {
+      boot({ turns: memoryTurns() })
       permsResponse = 'throw'
       sessionScopes = ['session-scope-1']
       await runGroup([gmsg({ id: 'g-1' })])
 
       expect(calls).toContain('get_group_session_config')
-      const search = rpcCalls.find((c) => c.method === 'search_short_term')
-      expect(search!.params.accessible_scopes).toEqual(['session-scope-1'])
-      expect(search!.params.min_visibility).toBe('internal')
+      expect(principal()!.permissions).toBeNull()
+      expect(principal()!.memory.read_accessible_scopes).toEqual(['session-scope-1'])
+      expect(script.streams.length).toBeGreaterThanOrEqual(2) // 已走到脚本中的搜索轮次
+      expect(rpcCalls.filter(c => c.port === MEMORY_PORT)).toEqual([])
     })
   })
 

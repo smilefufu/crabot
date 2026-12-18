@@ -62,6 +62,8 @@ export interface ConfigMutationHooks {
 export interface CoreAgentConfigMutationCoordinatorOptions {
   /** Must return a nonsecret semantic projection. Its values may derive from secrets. */
   readSemanticSnapshot: () => Promise<unknown> | unknown
+  /** Original projection of the same loaded sources, for a pending pre-retirement outbox only. */
+  readBeforeGitRetirement?: () => unknown
   publishInvalidation: (payload: { config_revision: number; domains: ConfigDomain[] }) => Promise<void> | void
   /** 发布失败（outbox 已保留）时通知宿主挂后台 drain 重试，避免运行期无重试入口。 */
   onInvalidationPublishFailure?: (error: unknown) => void
@@ -162,24 +164,32 @@ export class CoreAgentConfigMutationCoordinator {
         this.assertRecord(storedRecord)
         this.record = storedRecord
       }
-      if (outbox) await this.recoverOutbox(outbox, false)
-      const liveFingerprint = await this.fingerprint()
-      if (!this.equal(liveFingerprint, this.record!.semantic_fingerprint_hmac)) {
-        // fail-open（protocol-admin 0.2.5 §3.19.8.1）：无 pending outbox 时的投影漂移不再拒绝
-        // 启动——记警告并以 live 指纹重记账后继续。不回写域源数据；改变投影的启动期源写入
-        // 必须在 recoverOutbox 之后经 durable mutation 收敛落盘（见 Admin 启动 seeding）。
-        const previousRevision = this.record!.revision
-        this.record = {
-          schema_version: 1,
-          revision: previousRevision + 1,
-          semantic_fingerprint_hmac: liveFingerprint,
-          updated_at: new Date().toISOString(),
-        }
-        await atomicWrite(this.recordPath, this.record)
-        console.warn(`[CoreAgentConfig] live config projection drifted from committed revision ${previousRevision}; accepted and re-baselined to revision ${this.record.revision} (fail-open)`)
+      if (outbox) {
+        const usedPrevious = await this.recoverOutbox(outbox, false)
+        // Keep the old revision and its exact notification pending until normal publication succeeds.
+        if (usedPrevious && outbox.state === 'committed') return this.record!
       }
+      await this.reconcileLiveFingerprint()
       return this.record!
     })
+  }
+
+  private async reconcileLiveFingerprint(): Promise<void> {
+    const liveFingerprint = await this.fingerprint()
+    if (!this.equal(liveFingerprint, this.record!.semantic_fingerprint_hmac)) {
+      // fail-open（protocol-admin 0.2.5 §3.19.8.1）：无 pending outbox 时的投影漂移不再拒绝
+      // 启动——记警告并以 live 指纹重记账后继续。不回写域源数据；改变投影的启动期源写入
+      // 必须在 recoverOutbox 之后经 durable mutation 收敛落盘（见 Admin 启动 seeding）。
+      const previousRevision = this.record!.revision
+      this.record = {
+        schema_version: 1,
+        revision: previousRevision + 1,
+        semantic_fingerprint_hmac: liveFingerprint,
+        updated_at: new Date().toISOString(),
+      }
+      await atomicWrite(this.recordPath, this.record)
+      console.warn(`[CoreAgentConfig] live config projection drifted from committed revision ${previousRevision}; accepted and re-baselined to revision ${this.record.revision} (fail-open)`)
+    }
   }
 
   async current(): Promise<CoreAgentConfigRevisionRecord> {
@@ -417,16 +427,23 @@ export class CoreAgentConfigMutationCoordinator {
       const outbox = await readJson<CoreAgentConfigMutationOutboxRecord>(this.outboxPath)
       if (!outbox) return
       this.assertOutbox(outbox)
-      await this.recoverOutbox(outbox, true)
+      if (await this.recoverOutbox(outbox, true)) await this.reconcileLiveFingerprint()
     })
   }
 
-  private async recoverOutbox(outbox: CoreAgentConfigMutationOutboxRecord, publish: boolean): Promise<void> {
+  /** True when this transaction was confirmed using the exact previous release projection. */
+  private async recoverOutbox(outbox: CoreAgentConfigMutationOutboxRecord, publish: boolean): Promise<boolean> {
     this.assertOutbox(outbox)
     this.recoveredMutation = { ...outbox, domains: [...outbox.domains] }
-    const currentFingerprint = await this.fingerprint()
-    const isBefore = this.equal(currentFingerprint, outbox.before_fingerprint_hmac)
-    const isAfter = this.equal(currentFingerprint, outbox.after_fingerprint_hmac)
+    let fingerprint = await this.fingerprint()
+    const previous = this.options.readBeforeGitRetirement
+    let usedPrevious = false
+    if (previous && !this.equal(fingerprint, outbox.before_fingerprint_hmac) && !this.equal(fingerprint, outbox.after_fingerprint_hmac)) {
+      fingerprint = this.fingerprintSnapshot(previous())
+      usedPrevious = true
+    }
+    const isBefore = this.equal(fingerprint, outbox.before_fingerprint_hmac)
+    const isAfter = this.equal(fingerprint, outbox.after_fingerprint_hmac)
     if (outbox.state === 'prepared') {
       if (isBefore) {
         if (outbox.source_journal_sha256) {
@@ -438,7 +455,7 @@ export class CoreAgentConfigMutationCoordinator {
           await atomicWrite(this.receiptPath, receipt)
         }
         await durableRemoveFile(this.outboxPath)
-        return
+        return usedPrevious
       }
       if (!isAfter) throw new Error('Ambiguous prepared config mutation recovery')
       outbox.state = 'data_persisted'
@@ -454,6 +471,7 @@ export class CoreAgentConfigMutationCoordinator {
       }
       if (publish) await this.drainOutbox(outbox)
     }
+    return usedPrevious
   }
 
   private async commitRevision(outbox: CoreAgentConfigMutationOutboxRecord): Promise<void> {

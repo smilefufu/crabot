@@ -17,6 +17,8 @@ import { materializeLegacyRelease } from './fixtures/legacy-release.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../core-release.mjs'
 import { installSystemCore } from '../system-conversion-install.mjs'
 const options = { skip: process.platform === 'win32' }
+const targetPlatform = { checkTargetPlatform: async () => {}, prepareTargetPlatform: async () => {},
+  verifyTargetPlatform: async () => {}, provisionTarget: async () => {} }
 async function fixture(t, { running = false } = {}) {
   const parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'crabot-conversion-install-')))
   t.after(() => fs.rm(parent, { recursive: true, force: true }))
@@ -45,6 +47,7 @@ async function fixture(t, { running = false } = {}) {
       await fs.writeFile(path.join(installRoot, 'bin/crabot'), launcher, { mode: 0o755 })
       return { installRoot, coreRoot, id: release.inventory_sha256, version: release.version, command: path.join(installRoot, 'bin/crabot') }
     },
+    checkTargetPlatform: async () => {},
     preflight: async value => {
       calls.push('preflight')
       return preflightLegacySystemConversion({ ...value, discoverRelease, readHints, checkRoot: () => {},
@@ -68,6 +71,20 @@ async function fixture(t, { running = false } = {}) {
   }
   return { parent, old, sourceRoot, global, hintsFile, accounts, registry, store, command, calls, messages, args, release,
     invoke: extra => installSystemCore({ ...args, ...extra }), submitted: () => submitted }
+}
+async function completeFixtureConversion(f,conversion){
+  const plan=f.submitted()
+  let host={boot_id:'60000000-0000-4000-8000-000000000001',machine_id:'a'.repeat(32)}
+  const operations={observeTarget:()=>assert.fail('missing fixture target observation'),startTarget:()=>assert.fail('originally stopped target must remain stopped'),
+    ...conversion,readLegacyExitIdentity:()=>host,selected:()=>f.command.selected(plan),
+    verify:async()=>{},verifyTargetData:async()=>({verified:true,service_started:false})}
+  const first=await f.store.run(plan.id,{conversion:operations})
+  assert.equal(first.error.code,'CRABOT_SYSTEM_LEGACY_REBOOT_REQUIRED')
+  assert.ok(first.results.every(row=>row.snapshot===undefined))
+  host={...host,boot_id:'60000000-0000-4000-8000-000000000002'}
+  operations.verifyLegacyExitSource=async()=>assert.equal((await f.args.fence.inspect(f.old)).id,first.source_fence_id)
+  const attempt=await f.store.prepareRecovery(plan.id,'continue',{checkCoordinator:async()=>{}})
+  return f.store.runRecovery(plan.id,attempt.recovery.id,operations)
 }
 for (const separate of [false, true]) test('installer prepares the original conversion with one confirmation and no employee data I/O: ' + separate, options, async t => {
   const f = await fixture(t), installRoot = separate ? path.join(f.parent, 'chosen') : f.old
@@ -119,18 +136,27 @@ test('a noninteractive conversion cannot silently accept maintenance', options, 
   await assert.rejects(f.invoke({ confirm: undefined }), /交互终端/)
   await assert.rejects(fs.lstat(f.registry.directory), { code: 'ENOENT' })
 })
+test('unqualified execution protection prevents legacy conversion before asking to stop the instance', options, async t => {
+  const f = await fixture(t, { running: true })
+  await assert.rejects(f.invoke({ checkTargetPlatform: async () => { throw new Error('target architecture is unqualified') } }), /unqualified/)
+  assert.deepEqual(f.calls, ['install'])
+  assert.equal(await fs.readlink(f.global), path.join(f.old, 'cli.mjs'))
+  await assert.rejects(fs.lstat(f.registry.directory), { code: 'ENOENT' })
+})
+
 for (const incomplete of [false, true, 'migration', 'unsettled']) test('rerunning the original installer uses only an independently completed conversion: ' + incomplete, options, async t => {
   const f = await fixture(t); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
-  const result = await f.store.run(plan.id, { conversion: {
+  const result = await completeFixtureConversion(f,{
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id),
     snapshot: async () => ({ id: randomUUID(), system_operation_id: plan.id, target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'c'.repeat(64) } }),
     selectTarget: () => f.command.select(plan),
     sealSource: (id, operation) => fence.seal(f.old, id, operation),
     migrate: async () => ({ migrated: true, service_started: false }),
     register: entry => f.registry.registerConverted(entry, { operationId: plan.id }),
-    configure: async () => {}, observeTarget: async () => ({ state: 'stopped' }),
-  } })
+    configure: async () => {}, observeTarget: async () => ({ state: 'stopped',generation:null }),
+  })
   assert.equal(result.exit_code, 0)
   if (incomplete) {
     const file = f.store.file(plan.id), job = f.store.read(file, true)
@@ -148,20 +174,20 @@ for (const incomplete of [false, true, 'migration', 'unsettled']) test('rerunnin
   for (const { entry } of plan.instances) await assert.rejects(fs.lstat(entry.data_dir), { code: 'ENOENT' })
 })
 
-test('a restored pre-data failure can be previewed and confirmed again without deleting old protection', options, async t => {
+test('post-boot backup failure retains the original job and prevents a new installer conversion', options, async t => {
   const f = await fixture(t); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
-  const result = await f.store.run(plan.id, { conversion: {
+  const result = await completeFixtureConversion(f,{
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id), snapshot: async () => { throw Error('controlled backup failure') },
     selected: () => f.command.selected(plan), cancelSnapshot: async () => {},
     restoreSource: (id, operation) => fence.restore(f.old, id, operation),
-  } })
-  assert.equal(result.exit_code, 1); assert.equal(result.phase, 'completed')
-  assert.equal((await fence.inspect(f.old)).phase, 'restored')
-  const retried = await f.invoke()
-  assert.equal(retried.installRoot, plan.install_root)
-  assert.equal(f.calls.filter(call => call === 'confirm').length, 2)
-  assert.notEqual(f.submitted().id, plan.id)
+  })
+  assert.equal(result.exit_code, 1); assert.equal(result.phase, 'interrupted')
+  assert.equal((await fence.inspect(f.old)).phase, 'fenced')
+  await assert.rejects(f.invoke())
+  assert.equal(f.calls.filter(call => call === 'confirm').length, 1)
+  assert.equal(f.submitted().id, plan.id)
   assert.equal(await f.command.selected(plan), 'legacy')
 })
 
@@ -198,16 +224,20 @@ if status is None or os.waitstatus_to_exitcode(status)!=0: sys.exit(1)
 test('a safely observed conversion recovery permits repeating the original installer despite its historical nonzero action result', options, async t => {
   const f = await fixture(t, { running: true }); await f.invoke()
   const plan = f.submitted(), fence = f.args.fence
-  const original = await f.store.run(plan.id, { conversion: {
+  const original = await completeFixtureConversion(f,{
+    ...targetPlatform,
     fence: () => fence.fence(plan.source, plan.id), stop: async () => ({ state: 'stopped', request_acknowledged: true }),
     snapshot: async () => ({ id: randomUUID(), system_operation_id: plan.id, target_id: plan.target.id, backup: { id: randomUUID(), sha256: 'c'.repeat(64) } }),
     selectTarget: () => f.command.select(plan), sealSource: (id, operation) => fence.seal(f.old, id, operation),
     migrate: async () => ({ migrated: true, service_started: false }), register: entry => f.registry.registerConverted(entry, { operationId: plan.id }),
-    configure: async () => {}, observeTarget: async () => ({ state: 'stopped' }), startTarget: async () => { throw Error('controlled lost startup reply') },
-  } })
+    configure: async () => {}, observeTarget: async () => ({ state: 'stopped',generation:null }), startTarget: async () => { throw Error('controlled lost startup reply') },
+  })
   assert.equal(original.exit_code, 1); assert.equal(original.results[0].state, 'unknown')
   const prepared = await f.store.prepareRecovery(plan.id, 'continue', { checkCoordinator: async () => {} })
   const restored = await f.store.runRecovery(plan.id, prepared.recovery.id, {
+    readLegacyExitIdentity:()=>({boot_id:'60000000-0000-4000-8000-000000000002',machine_id:'a'.repeat(32)}),
+    verifyLegacyExitSource:async()=>assert.equal((await fence.inspect(f.old)).phase,'data_changing'),
+    verifyTargetPlatform: targetPlatform.verifyTargetPlatform,
     verify: async () => assert.equal(await f.command.selected(plan), 'target'),
     verifyTargetData: async () => ({ verified: true, service_started: false }),
     observeTarget: async entry => entry.uid === plan.instances[0].entry.uid

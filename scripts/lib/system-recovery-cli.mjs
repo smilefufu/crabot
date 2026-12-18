@@ -5,7 +5,7 @@ import { assertCoordinatorStopped } from './system-coordinator.mjs'
 import { systemRecoveryOptions } from './system-recovery.mjs'
 import { systemdAvailable } from './system-service.mjs'
 import { systemConversionRecoveryOperations } from './system-conversion-job.mjs'
-import { submitSystemOperation } from './system-job-client.mjs'
+import { submitSystemOperation, systemOperationStage } from './system-job-client.mjs'
 import { systemError } from './system-registry.mjs'
 
 export async function recoverSystemOperation({ root, registry, store, args }) {
@@ -19,6 +19,10 @@ export async function recoverSystemOperation({ root, registry, store, args }) {
   const selected = plan.kind === 'upgrade' ? cliLocation.readCliSelection(plan.install_root) : undefined
   if (['upgrade', 'conversion'].includes(plan.kind) && plan.install_root !== installation?.root) throw systemError('共享作业不属于此安装。')
   const options = systemRecoveryOptions(plan, record.progress, selected)
+  if (plan.execution_handoff && record.progress?.stage) {
+    console.log('执行保护交接阶段：' + systemOperationStage(record.progress.stage))
+    if (record.progress.error) console.log(record.progress.error.message)
+  }
   if (plan.kind === 'conversion') await systemConversionRecoveryOperations(plan, { root, registry, prior: record.progress })
   for (const item of plan.instances ?? plan.items) {
     try { registry.verifyAccount(item.entry) }

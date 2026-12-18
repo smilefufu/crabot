@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
+import { flushSync } from 'react-dom'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { chatService } from '../../services/chat'
 import type { ChatMessageContent, ChatServerMessage, ChatTaskSnapshot, ConnectionStatus } from '../../types/chat'
@@ -61,6 +62,10 @@ export const Chat: React.FC = () => {
   const messagesRef = useRef(messages)
   messagesRef.current = messages
   const scope = useServerScope()
+  const messagesScope = useRef(scope)
+  const historySuspended = useRef(false)
+  const pageEpoch = useRef(0)
+  const readingSnapshot = useRef<symbol | undefined>(undefined)
   const snapshotController = useMemo(() => new ChatSnapshotController({
     history: (...args) => chatService.loadHistory(...args), task: (...args) => chatService.getTaskSnapshot(...args),
   }, scope), [scope])
@@ -180,12 +185,15 @@ export const Chat: React.FC = () => {
   }
 
   const refreshSnapshot = useCallback(async (known: readonly MessageState[] = messagesRef.current) => {
+    if (historySuspended.current) return
+    const reading = Symbol()
+    readingSnapshot.current = reading
     setSyncStatus('syncing')
     try {
       const snapshot = await snapshotController.refresh(known, PAGE_SIZE)
       if (!snapshot) return
-      settleWaiting(snapshot.messages.filter(message => message.role === 'assistant')
-        .flatMap(message => message.request_ids ?? (message.request_id ? [message.request_id] : [])))
+      settleWaiting(snapshot.messages.flatMap(message => message.role === 'assistant'
+        ? message.request_ids ?? (message.request_id ? [message.request_id] : []) : []))
       const chronological = [...snapshot.messages].sort((a, b) => a.timestamp.localeCompare(b.timestamp))
       const view = chronological.map(message => ({ ...message, status: 'completed' as const }))
       messagesRef.current = view
@@ -202,17 +210,46 @@ export const Chat: React.FC = () => {
       })
       setSyncStatus(snapshot.incomplete ? 'partial' : 'synced')
     } catch { setSyncStatus('error') }
+    finally { if (readingSnapshot.current === reading) readingSnapshot.current = undefined }
   }, [snapshotController, settleWaiting])
 
   useEffect(() => {
+    messagesScope.current = scope
+    historySuspended.current = false
+    pendingSend.current = null
+    setIsSending(false)
     messagesRef.current = []
     setMessages([]); setTaskStatuses(new Map())
     setWaitingRequests(new Map())
     setLoadingMore(false); isLoadingHistoryRef.current = false
     initialPositionedRef.current = false; setUnreadCount(0); setShowScrollButton(false)
     void refreshSnapshot()
-    return () => { snapshotController.dispose(); paginationEpoch.current++; olderAbort.current?.abort() }
-  }, [refreshSnapshot, snapshotController])
+    const closeReads = () => {
+      pageEpoch.current++
+      snapshotController.dispose(); paginationEpoch.current++; olderAbort.current?.abort()
+    }
+    const hide = (event: PageTransitionEvent) => {
+      if (!event.persisted) return
+      historySuspended.current = true
+      closeReads()
+      flushSync(() => {
+        setWaitingRequests(new Map())
+        setIsSending(false)
+      })
+    }
+    const restore = (event: PageTransitionEvent) => {
+      if (!event.persisted) return
+      historySuspended.current = false
+      void refreshSnapshot()
+    }
+    window.addEventListener('pagehide', hide)
+    window.addEventListener('pageshow', restore)
+    return () => {
+      window.removeEventListener('pagehide', hide)
+      window.removeEventListener('pageshow', restore)
+      closeReads()
+    }
+  }, [refreshSnapshot, snapshotController, scope])
 
   // A connected socket invalidates HTTP facts; it is not evidence that the view has synchronized.
   useEffect(() => {
@@ -496,6 +533,8 @@ export const Chat: React.FC = () => {
     if ((!content.trim() && attachments.length === 0) || connectionStatus !== 'connected') return
     if (isSending) return
 
+    const epoch = pageEpoch.current
+    const isCurrent = () => epoch === pageEpoch.current && scope === getServerScope() && !historySuspended.current
     setIsSending(true)
     const composed = composeWithQuote(content), files = attachments, quoteAtSend = quote
     const previous = pendingSend.current
@@ -508,7 +547,7 @@ export const Chat: React.FC = () => {
       const { message } = files.length
         ? await chatService.sendMessageWithAttachments(composed, files, requestId)
         : await chatService.sendMessage(composed, requestId)
-      if (scope !== getServerScope()) return
+      if (!isCurrent()) return
       updateWaiting(requestId, 'waiting')
       setMessages(prev => prev.some(item => item.message_id === message.message_id)
         ? prev : [...prev, { ...message, status: 'sent' as const }])
@@ -520,14 +559,18 @@ export const Chat: React.FC = () => {
       inputRef.current?.focus()
       void refreshSnapshot()
     } catch (error) {
-      if (scope === getServerScope()) {
-        if (error instanceof ClientError && ['unreachable', 'timeout', 'cancelled'].includes(error.kind)) updateWaiting(requestId, 'unknown')
-        else settleWaiting([requestId])
-      }
-      toast.error(error instanceof ClientError && ['unreachable', 'timeout', 'cancelled'].includes(error.kind)
-        ? '发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。' : '发送失败，草稿已保留，请重试')
+      if (!isCurrent()) return
+      const uncertain = error instanceof ClientError && ['unreachable', 'timeout', 'cancelled'].includes(error.kind)
+      if (uncertain) updateWaiting(requestId, 'unknown')
+      else settleWaiting([requestId])
+      const executionProtectionUnavailable = error instanceof ClientError && error.status === 503
+        && typeof error.body === 'object' && error.body !== null
+        && (error.body as { code?: unknown }).code === 'EXECUTION_PROTECTION_UNAVAILABLE'
+      toast.error(executionProtectionUnavailable
+        ? '执行保护当前不可用，消息未发送。请到「设置 → 执行保护」查看原因，修复后再发送'
+        : (uncertain ? '发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。' : '发送失败，草稿已保留，请重试'))
     } finally {
-      setIsSending(false)
+      if (isCurrent()) setIsSending(false)
     }
   }
 

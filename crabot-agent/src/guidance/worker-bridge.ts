@@ -6,7 +6,7 @@ import { BUILTIN_WORKER_PROMPT } from '../prompts/builtin-worker.js'
 import { guidanceCatalog } from './catalog.js'
 
 export const GUIDANCE_MCP_SERVER_NAME = 'crabot-guidance'
-export const WORKER_TASK_INSTRUCTIONS = [BUILTIN_WORKER_PROMPT, WORKER_WORKFLOW_GUIDANCE, guidanceCatalog('worker')].join('\n\n')
+export const WORKER_TASK_INSTRUCTIONS = workerTaskInstructions(false)
 
 /** Static product text only: no execution identity, credentials, RPC or workspace access. */
 export function createGuidanceMcpServerConfig(computerUse = false): MCPServerConfig {
@@ -23,7 +23,12 @@ export function createGuidanceMcpServerConfig(computerUse = false): MCPServerCon
 }
 
 export function workerTaskInstructions(computerUse: boolean): string {
-  return [BUILTIN_WORKER_PROMPT, WORKER_WORKFLOW_GUIDANCE, guidanceCatalog('worker', { computerUse })].join('\n\n')
+  return [
+    BUILTIN_WORKER_PROMPT,
+    '个人版中，管理 Crabot 的操作交回主控。不索取管理凭据或改用人类身份，其它已授权工作继续。',
+    WORKER_WORKFLOW_GUIDANCE,
+    guidanceCatalog('worker', { computerUse }),
+  ].join('\n\n')
 }
 
 export function workspaceWorkerTaskInstructions(root: string): string {

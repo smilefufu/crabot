@@ -1,9 +1,11 @@
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { join } from 'node:path'
 import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
 import type { WorkerProcessObservation } from '../types.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 
 type JsonObject = Record<string, unknown>
 
@@ -109,6 +111,7 @@ export class CodexAppServerClient {
     readonly cwd: string
     readonly env: Record<string, string>
   }) {
+    assertHostExecutionAllowed()
     const shell = resolveNativeShellPath()
     this.exitedPromise = new Promise((resolve) => {
       this.resolveExited = resolve
@@ -234,6 +237,11 @@ export class CodexAppServerClient {
     this.write({ method, params })
   }
 
+  /** Only the query fork claims this process. Probes and read-only inspection are not side questions. */
+  bindPersonalWorker(): Promise<void> | undefined {
+    return currentWorkerLaunch()?.bindProcess(this.child)
+  }
+
   /** A protocol disconnect is not process exit; keep observing the actual child object. */
   captureExecutionProcesses(allowObservedExit?: true): WorkerProcessObservation {
     if (this.processExited && allowObservedExit !== true) throw Object.assign(new Error('app-server进程已退出，无法重新捕获其后代。'), { code: 'CRABOT_PROCESS_SCOPE' })
@@ -279,6 +287,7 @@ export class CodexAppServerClient {
   }
 
   private write(message: JsonObject): void {
+    assertHostExecutionAllowed()
     if (this.exited || !this.child.stdin.writable) throw new Error('codex app-server stdin is closed')
     this.child.stdin.write(`${JSON.stringify(message)}\n`)
   }

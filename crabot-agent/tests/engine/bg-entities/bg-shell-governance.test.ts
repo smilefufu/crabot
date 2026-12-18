@@ -378,6 +378,31 @@ describe('BgShellWatchdog', () => {
     }
   })
 
+  it('does not send a judge request after a stop while resolving the Worker goal', async () => {
+    const record = makeShellRecord({ entity_id: 'shell_canceled00001' })
+    await registry.register(record)
+    let resolveGoal!: (goal: string) => void
+    const goal = new Promise<string>(resolve => { resolveGoal = resolve })
+    const resolveWorkerGoal = vi.fn(() => goal)
+    const judge = vi.fn(async () => ({ decision: 'extend' as const, reason: 'should not run' }))
+    const watchdog = new BgShellWatchdog({
+      registry, judge, resolveWorkerGoal, onGovernanceTerminated: () => {},
+      judgeDelayMs: 10, maxTtlMs: 2_000,
+    })
+
+    try {
+      watchdog.watch(record)
+      await vi.waitFor(() => expect(resolveWorkerGoal).toHaveBeenCalledOnce())
+      watchdog.unwatch(record.entity_id)
+      resolveGoal('test goal')
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(judge).not.toHaveBeenCalled()
+    } finally {
+      resolveGoal('')
+      watchdog.stop()
+    }
+  })
+
   it('does not kill or overwrite status when shell already completed before judge fires', async () => {
     const logFile = path.join(tmpDir, 'done.log')
     fs.writeFileSync(logFile, 'ok\n', 'utf8')

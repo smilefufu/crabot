@@ -13,6 +13,7 @@
 import { existsSync, readdirSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 import { createRequire } from 'node:module'
+import { verifyWindowsExecutionBindings, verifyWindowsExecutionPrograms } from '../../scripts/desktop/windows-payload.mjs'
 import runtime from '../../scripts/lib/scrapling-runtime.cjs'
 import computerUseRuntime from '../../scripts/lib/computer-use-runtime.cjs'
 
@@ -72,12 +73,15 @@ const required = [
   'scripts/computer-use/runtime.json',
   'crabot-mcp-tools/dist/computer-use/service.js',
   'crabot-mcp-tools/dist/computer-use/runtime-guard.js',
+  'crabot-mcp-tools/dist/lsp/main.js',
   'scripts/prepare-scrapling.mjs',
   'scripts/lib/scrapling-runtime.cjs',
   'scripts/lib/scrapling-prepare.mjs',
   'scrapling-runtime.json',
   'scripts/lib/registry.mjs',
   'scripts/lib/web-port.mjs',
+  'scripts/lib/system-boot-autostart.mjs',
+  'scripts/lib/system-controller-diagnostics.mjs',
   'crabot-agent/crabot-module.yaml',
   'crabot-memory/schema_version',
   'crabot-memory/uv.lock',
@@ -86,14 +90,24 @@ const required = [
 const expected = [...new Set([...skillPayload, ...required])].sort()
 const missing = expected.filter((rel) => !existsSync(join(stagingDir, rel)))
 
+if (existsSync(join(stagingDir, 'crabot-mcp-tools/dist/git'))) {
+  throw new Error('Release still contains the retired server in crabot-mcp-tools/dist/git')
+}
+
 if (missing.length > 0) {
   console.error(`[verify-release-payload] 缺少 ${missing.length} 个运行时文件：`)
   for (const m of missing) console.error(`  - ${m}`)
   process.exit(1)
 }
 
-const native = createRequire(join(resolve(stagingDir), 'package.json'))('./crabot-native/build/Release/crabot-native.node')
+if (process.platform === 'win32') await verifyWindowsExecutionPrograms(repoRoot, stagingDir)
+const stagedRequire = createRequire(join(resolve(stagingDir), 'package.json'))
+const native = stagedRequire('./crabot-native/build/Release/crabot-native.node')
 if (native.inspectProcess(process.pid)?.pid !== process.pid) throw new Error('Release native process helper cannot inspect its own runtime')
+if (process.platform === 'win32') {
+  const binding = stagedRequire('./scripts/lib/process-identity.cjs')
+  verifyWindowsExecutionBindings(native, binding)
+}
 runtime.loadRuntime(stagingDir, { full: true })
 computerUseRuntime.loadRuntime(stagingDir, { full: true })
 

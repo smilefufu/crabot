@@ -9,7 +9,11 @@ import product from '../lib/product-runtime.cjs'
 import scrapling from '../lib/scrapling-runtime.cjs'
 import computerUse from '../lib/computer-use-runtime.cjs'
 import { slimCore } from './slim-core.mjs'
+import { stageWindowsNativePrograms, verifyWindowsExecutionPrograms } from './windows-payload.mjs'
+import { stageMacNativeBinaries } from './macos-payload.mjs'
 import { writeCoreRelease, verifyCoreRelease } from '../lib/core-release.mjs'
+import { readExecutionRuntime } from '../lib/execution-runtime.mjs'
+import { readExecutionImages } from '../lib/execution-images.mjs'
 
 const excluded = new Set(['node_modules', 'node_modules_link_check', '.git', '.env', '.venv', '__pycache__', '__tests__', 'tests', 'test'])
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -24,6 +28,8 @@ async function copySource(source, target, { module = false, python = false } = {
     filter: item => {
       const relative = path.relative(source, item), parts = relative.split(path.sep)
       const repositoryPath = path.relative(root, item).split(path.sep).join('/')
+      // Incremental TypeScript builds can leave the retired server in dist.
+      if (repositoryPath === 'crabot-mcp-tools/dist/git') return false
       const compiled = repositoryPath === 'dist' || repositoryPath.startsWith('dist/') || /^crabot-[^/]+\/dist(?:\/|$)/.test(repositoryPath)
       if (!compiled && !trackedFiles.has(repositoryPath) && !trackedDirectories.has(repositoryPath)) return false
       if (parts.some(part => excluded.has(part))) return false
@@ -42,6 +48,9 @@ try { await fs.lstat(output); throw new Error('Core staging already exists; choo
 const runtime = product.loadProductRuntime(root, { required: true, full: true })
 scrapling.loadRuntime(root, { full: true })
 const cua = computerUse.loadRuntime(root, { full: true })
+const execution = process.platform === 'linux' ? await readExecutionRuntime(root) : null
+const images = process.platform === 'linux' ? await readExecutionImages(root) : null
+if (images && !execution) throw new Error('Execution images require their fixed backend payload')
 const nodeEnv = product.productEnvironment(runtime, path.join(root, '.desktop-build/build-cache'), process.env)
 const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
 const sourceDirty = !!execFileSync('git', ['status', '--porcelain'], { cwd: root, encoding: 'utf8' }).trim()
@@ -62,6 +71,10 @@ for (const [directory, script, args] of [
 ]) await runBounded(runtime.executables.node, [path.join(root, directory, script), ...args], { cwd: path.join(root, directory), timeout: 120_000 })
 await runBounded(runtime.executables.node, [path.join(root, 'scripts/build-native.mjs')], { cwd: root, timeout: 120_000 })
 for (const module of modules) await fs.access(path.join(root, module, 'dist'))
+if (images) {
+  const { parseLinuxExecutionInstalledProfile } = await import('../../crabot-core/dist/execution-installed-profile.js')
+  parseLinuxExecutionInstalledProfile(images.profile)
+}
 await fs.access(path.join(root, 'dist/cli/main.js'))
 await fs.access(path.join(root, 'crabot-native/build/Release/crabot-native.node'))
 await fs.mkdir(path.dirname(output), { recursive: true })
@@ -72,10 +85,17 @@ try {
   await copySource(path.join(root, 'scripts'), path.join(output, 'scripts'))
   for (const module of modules) await copySource(path.join(root, module), path.join(output, module), { module: true })
   await copySource(path.join(root, 'crabot-memory'), path.join(output, 'crabot-memory'), { module: true, python: true })
-  await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
+  if (process.platform === 'darwin') await stageMacNativeBinaries(root, output, 'v' + runtime.manifest.versions.node)
+  else if (process.platform === 'win32') await stageWindowsNativePrograms(root, output)
+  else await fs.cp(path.join(root, 'crabot-native/build/Release'), path.join(output, 'crabot-native/build/Release'), { recursive: true })
   const cuaRelative = path.relative(root, cua.directory).split(path.sep).join('/')
   const resourceFiles = new Set([...Object.keys(runtime.manifest.files), ...Object.keys(JSON.parse(await fs.readFile(path.join(cua.directory, 'ready.json'), 'utf8')).files)
     .map(file => cuaRelative + '/' + file), cuaRelative + '/ready.json'])
+  if (execution) for (const file of [...Object.keys(execution.manifest.files), 'ready.json']) resourceFiles.add('.execution-runtime/' + file)
+  if (images) {
+    for (const file of images.files) resourceFiles.add('.execution-images/' + file)
+    await fs.copyFile(path.join(images.directory, 'profile.json'), path.join(output, 'execution-profile.json'))
+  }
   const resourceDirectories = new Set()
   for (const file of resourceFiles) {
     let parent = path.posix.dirname(file)
@@ -123,7 +143,8 @@ try {
   }
   await fs.mkdir(path.join(output, 'bin'))
   const nativeCommand = process.platform === 'win32' ? 'crabot.exe' : 'crabot'
-  await fs.copyFile(path.join(root, 'crabot-native/build/Release', nativeCommand), path.join(output, 'bin', nativeCommand))
+  const nativeRoot = process.platform === 'linux' ? root : output
+  await fs.copyFile(path.join(nativeRoot, 'crabot-native/build/Release', nativeCommand), path.join(output, 'bin', nativeCommand))
   if (process.platform !== 'win32') await fs.chmod(path.join(output, 'bin/crabot'), 0o755)
   const cmd = relative => '@echo off\r\nsetlocal DisableDelayedExpansion\r\n"%~dp0' + relative + 'bin\\crabot.exe" %*\r\nexit /b %errorlevel%\r\n'
   await fs.writeFile(path.join(output, 'bin/crabot.cmd'), cmd('..\\'))
@@ -146,7 +167,11 @@ try {
     }
   }
   console.log('Core slimming: ' + JSON.stringify(await slimCore(output)))
+  await runBounded(runtime.executables.node, [path.join(root, 'scripts/desktop/capture-builtin-mcp-catalog.mjs'),
+    output, path.join(output, 'builtin-mcp-catalog.json')],
+    { cwd: output, timeout: 60_000 })
   await preparePayload(output)
+  if (process.platform === 'win32') await verifyWindowsExecutionPrograms(root, output)
   product.loadProductRuntime(output, { required: true, full: true })
   scrapling.loadRuntime(output, { full: true })
   computerUse.loadRuntime(output, { full: true })

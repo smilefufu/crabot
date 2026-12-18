@@ -138,6 +138,12 @@ export interface OutputWaitEntry {
 }
 
 export interface ToolCallContext {
+  /** Trusted assembly only; never a model argument or cached readiness result. */
+  readonly assertExecutionProtectionReady?: () => Promise<void>
+  /** Current original business authorization before an on-demand MCP dispatch. */
+  readonly authorizeMcpCall?: () => Promise<boolean>
+  readonly authorizeManagedFileCall?: () => Promise<boolean>
+  readonly managedFile?: import('./managed-file-tool.js').ManagedFileToolAccess
   /** Trusted assembly fields; never part of model tool arguments. */
   readonly computerUseCredential?: string
   readonly computerUseCaller?: { readonly worker_id: string; readonly incarnation_id: string }
@@ -422,6 +428,7 @@ export type EndTurnGateResult =
   | null
 
 export interface ToolBatchContext {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly systemPrompt: string
   readonly messages: ReadonlyArray<EngineMessage>
   readonly tools: ReadonlyArray<ToolDefinition>
@@ -439,6 +446,7 @@ export interface ToolBatchContext {
 }
 
 export interface EngineOptions {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   /** Per-run admission hook; replacement tools still pass the original permission/hook pipeline. */
   readonly prepareToolBatch?: (context: ToolBatchContext) => Promise<ReadonlyArray<ToolDefinition>>
   readonly onRequestLifecycle?: (event: LLMRequestEvent, purpose: 'inference' | 'compaction') => void
@@ -680,6 +688,7 @@ export interface EngineResult {
   readonly error?: string
   /** Confirmed at the adapter request boundary; missing provenance is not an LLM failure. */
   readonly llmFailure?: true
+  readonly executionProtectionBlocked?: true
   /** Capacity processing stopped; retain the current execution for continuation. */
   readonly contextRecoveryRequired?: true
   readonly finalMessages: ReadonlyArray<EngineMessage>

@@ -40,38 +40,40 @@ describe('TmuxDriver.capturePane', () => {
 describe('TmuxDriver.readProcessCarrier', () => {
   const name = 'crabot-w-scope-one'
   it('reads only the exact registered session and returns identity metadata without pane text', async () => {
-    const driver = new TmuxDriver(), run = vi.fn(async () => ({ stdout: `${name}\t$7\t%12\t123\t0\t99\n`, stderr: '' }))
+    const driver = new TmuxDriver(), run = vi.fn(async () => ({ stdout: `${name}|$7|%12|123|0|99\n`, stderr: '' }))
     ;(driver as any).run = run
     expect(await driver.readProcessCarrier(name)).toEqual({ session_name: name, session_id: '$7', pane_id: '%12', pane_pid: 123, dead: false, server_pid: 99 })
-    expect(run.mock.calls[0][0]).toEqual(['list-panes', '-s', '-t', '=' + name, '-F', '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'])
+    expect(run.mock.calls[0][0]).toEqual(['list-panes', '-s', '-t', '=' + name, '-F', '#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pid}'])
   })
   it.each(['', 'crabot-w-scope', 'other', 'crabot-w-scope-one:0', 'crabot-w-scope-one\nnext'])('rejects an invalid or ambiguous carrier observation: %j', async value => {
     const driver = new TmuxDriver(), run = vi.fn(async () => ({ stdout: value, stderr: '' })); (driver as any).run = run
     await expect(driver.readProcessCarrier(name)).rejects.toThrow()
   })
-  it.each(['bad session', 'bad pane', 'bad pid', 'bad dead', 'bad server', 'multiple panes'])('does not turn %s into a guessed process', async damage => {
+  it.each(['bad session', 'bad pane', 'bad pid', 'bad dead', 'bad server', 'extra field', 'multiple panes'])('does not turn %s into a guessed process', async damage => {
     const values = [name, '$7', '%12', '123', '0', '99']
     if (damage === 'bad session') values[1] = '$-1'
     if (damage === 'bad pane') values[2] = '12'
     if (damage === 'bad pid') values[3] = '0'
     if (damage === 'bad dead') values[4] = 'unknown'
     if (damage === 'bad server') values[5] = '2147483648'
-    const line = values.join('\t'), driver = new TmuxDriver()
+    if (damage === 'extra field') values.push('extra')
+    const line = values.join('|'), driver = new TmuxDriver()
     ;(driver as any).run = vi.fn(async () => ({ stdout: damage === 'multiple panes' ? line + '\n' + line : line, stderr: '' }))
     await expect(driver.readProcessCarrier(name)).rejects.toThrow()
   })
   it('rejects otherwise valid metadata from a prefix-matched different session', async () => {
-    const driver = new TmuxDriver(); (driver as any).run = vi.fn(async () => ({ stdout: `${name}-other\t$7\t%12\t123\t0\t99\n`, stderr: '' }))
+    const driver = new TmuxDriver(); (driver as any).run = vi.fn(async () => ({ stdout: `${name}-other|$7|%12|123|0|99\n`, stderr: '' }))
     await expect(driver.readProcessCarrier(name)).rejects.toMatchObject({ code: 'WORKER_CARRIER_UNVERIFIED' })
   })
   it('rejects tmux target selectors before calling the command and propagates native query failures', async () => {
     const driver = new TmuxDriver(), run = vi.fn(async () => { throw new Error('tmux unavailable') }); (driver as any).run = run
     await expect(driver.readProcessCarrier('crabot-w-scope-one:0')).rejects.toThrow()
+    await expect(driver.readProcessCarrier(name + '|other')).rejects.toThrow()
     expect(run).not.toHaveBeenCalled()
     await expect(driver.readProcessCarrier(name)).rejects.toThrow('tmux unavailable')
   })
   it('preserves dead-pane status without interpreting its retained PID as a live execution', async () => {
-    const driver = new TmuxDriver(); (driver as any).run = vi.fn(async () => ({ stdout: `${name}\t$7\t%12\t123\t1\t99\n`, stderr: '' }))
+    const driver = new TmuxDriver(); (driver as any).run = vi.fn(async () => ({ stdout: `${name}|$7|%12|123|1|99\n`, stderr: '' }))
     expect(await driver.readProcessCarrier(name)).toMatchObject({ dead: true, pane_pid: 123 })
   })
 })
@@ -81,14 +83,14 @@ function hasTmuxBinary(): boolean {
 }
 
 describe.skipIf(process.platform === 'win32' || !hasTmuxBinary())('TmuxDriver private process carrier', () => {
-  it('binds the exact private pane to a real OS scope without using the default tmux server', async () => {
+  it('binds the exact private pane to a real OS scope under LANG=C', async () => {
     const { default: native } = await import('../../../scripts/lib/process-identity.cjs')
     const { default: tree } = await import('../../../scripts/lib/tmux-process-tree.cjs')
     const { default: processExit } = await import('../../../scripts/lib/known-process-exit.cjs')
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-private-carrier-'))
     const socket = 'crabot-carrier-' + randomUUID(), workerId = 'scope-' + randomUUID(), name = `crabot-w-${workerId}-1`
     const wrapper = path.join(directory, 'tmux-private'), ready = path.join(directory, 'ready')
-    await fs.writeFile(wrapper, `#!/bin/sh\nexec tmux -L ${socket} "$@"\n`, { mode: 0o700 })
+    await fs.writeFile(wrapper, `#!/bin/sh\nunset LC_ALL LC_CTYPE\nexport LANG=C\nexec tmux -L ${socket} "$@"\n`, { mode: 0o700 })
     const driver = new TmuxDriver({ tmuxBin: wrapper }), quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'"
     const source = `require('node:fs').writeFileSync(${JSON.stringify(ready)},String(process.pid));const timer=setInterval(()=>{},1000);setTimeout(()=>clearInterval(timer),30000)`
     let endpoint: TmuxControlEndpoint | undefined
@@ -161,6 +163,21 @@ describe.skipIf(process.platform === 'win32' || !hasTmuxBinary())('TmuxDriver', 
   it('available() reflects the real tmux binary', async () => {
     await expect(driver.available()).resolves.toBe(true)
     await expect(new TmuxDriver({ tmuxBin: 'definitely-not-a-real-tmux-binary' }).available()).resolves.toBe(false)
+  })
+
+  it('passes a literal dash to a scoped terminal as one key', async () => {
+    const privateDriver = new TmuxDriver({ privateScope: { socketPath: path.join(tempDir, 'scoped.sock'), libraryPath: '' } })
+    const program = "process.stdin.setRawMode(true);process.stdout.write('ready\\r\\n');" +
+      "process.stdin.on('data',bytes=>process.stdout.write('key:'+bytes.toString('hex')+'\\r\\n'));process.stdin.resume()"
+    const endpoint = await privateDriver.newSession({ name: sessionName, cwd: tempDir, argv: [process.execPath, '-e', program] })
+    try {
+      await waitFor(async () => (await privateDriver.capturePane(sessionName)).text.includes('ready'))
+      await privateDriver.sendKeys(sessionName, ['-'])
+      await waitFor(async () => /^key:2d$/m.test((await privateDriver.capturePane(sessionName)).text))
+    } finally {
+      await privateDriver.killSession(sessionName)
+      await removeTmuxControlEndpoint(endpoint)
+    }
   })
 
   it('实时画面由 capture-pane 读取，且不含 ANSI 转义序列', async () => {
@@ -257,10 +274,10 @@ describe('TmuxDriver exact optional process carrier', () => {
   })
   it('reads current exact identity through the original strict reader after presence succeeds', async () => {
     const driver = new TmuxDriver(), run = vi.fn().mockResolvedValueOnce({ stdout: '', stderr: '' })
-      .mockResolvedValueOnce({ stdout: `${name}\t$7\t%12\t123\t0\t99\n`, stderr: '' }); (driver as any).run = run
+      .mockResolvedValueOnce({ stdout: `${name}|$7|%12|123|0|99\n`, stderr: '' }); (driver as any).run = run
     expect(await driver.readOptionalProcessCarrier(name)).toMatchObject({ session_name: name, pane_pid: 123, dead: false })
     expect(run).toHaveBeenCalledTimes(2)
-    expect(run.mock.calls[1][0]).toEqual(['list-panes', '-s', '-t', '=' + name, '-F', '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'])
+    expect(run.mock.calls[1][0]).toEqual(['list-panes', '-s', '-t', '=' + name, '-F', '#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pid}'])
   })
   it('keeps an observation lost after successful presence unknown', async () => {
     const error = absent(`can't find session: ${name}\n`), driver = new TmuxDriver()

@@ -1,3 +1,4 @@
+import type { WorkerProcessIdentity } from 'crabot-shared'
 import type { ConversationRequestBinding } from '../../manager/conversation-request.js'
 import type { ModuleId, FriendId, SessionId, TaskId } from '../../types'
 import type { IncarnationEndReason, IncarnationId, WorkerContractState, WorkerImplId, WorkspaceInstructionSnapshot, WorkspaceGitObservation } from '../types'
@@ -171,6 +172,20 @@ export interface LedgerWorker {
   incarnations: Incarnation[]
   /** Worktrees attributed to this worker via builtin Bash `git worktree add`. */
   managed_worktrees?: ManagedWorktreeRecord[]
+  external_presences?: Array<{
+    incarnation_id: string
+    impl: 'codex' | 'claude-code'
+    phase: 'prepared' | 'dispatching'
+    carrier?:
+      | { kind: 'tmux'; session_name: string; session_id: string; pane_id: string; server: WorkerProcessIdentity; pane: WorkerProcessIdentity }
+      | { kind: 'process'; process: WorkerProcessIdentity }
+  }>
+  capacity_wait?: {
+    incarnation_id: string
+    impl: 'codex' | 'claude-code'
+    request_sha256: string
+    initial?: { delivery_id: string; sha256: string }
+  }
   /** Missing on historical ledgers means no recovery work is inferred. */
   recovery_notices?: WorkerRecoveryNotice[]
   legacy_source?: LegacySourceRef

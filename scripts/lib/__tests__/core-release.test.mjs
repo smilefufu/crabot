@@ -29,6 +29,13 @@ test('ordinary installed checks validate version and CLI without scanning unrela
   await assert.rejects(readInstalledCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
 })
 
+test('new sealed metadata remains employee-readable under a private build umask', { skip: process.platform === 'win32' }, async t => {
+  const f = await fixture(t), previous = process.umask(0o077)
+  try { await writeCoreRelease(f.root, f.release) } finally { process.umask(previous) }
+  for (const name of ['core-files.json', 'core-release.json']) assert.equal((await fs.stat(path.join(f.root, name))).mode & 0o777, 0o644)
+  await verifyCoreRelease(f.root)
+})
+
 test('the complete core survives relocation and rejects version/platform mixing', async t => {
   const f = await fixture(t)
   const size = await writeCoreRelease(f.root, f.release)
@@ -99,17 +106,31 @@ test('inventory stays byte-compatible with sorted depth-first manifests across m
   await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
 })
 
+test('inventory hashes complete files across short, empty and multi-block reads without reusing a result', async t => {
+  const f = await fixture(t)
+  const sizes = [0, 1, 262143, 262144, 262145, 786495, 2, 786432, 3, 1, 7, 0]
+  const expected = []
+  for (const [i, size] of sizes.entries()) {
+    const bytes = Buffer.alloc(size, i)
+    await fs.writeFile(path.join(f.root, 'payload-' + i), bytes)
+    expected.push(createHash('sha256').update(bytes).digest('hex'))
+  }
+  await writeCoreRelease(f.root, f.release)
+  const { files } = JSON.parse(await fs.readFile(path.join(f.root, 'core-files.json'), 'utf8'))
+  assert.deepEqual(expected.map((_, i) => files['payload-' + i].sha256), expected)
+  await verifyCoreRelease(f.root)
+  const handle = await fs.open(path.join(f.root, 'payload-5'), 'r+')
+  try { await handle.write(Buffer.from([99]), 0, 1, 262144) }
+  finally { await handle.close() }
+  await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
+})
+
 for (const damage of ['extra-name', 'changed-size']) test('known invalid inventory metadata is rejected before reading payload bytes: ' + damage, async t => {
   const f = await fixture(t)
   await writeCoreRelease(f.root, f.release)
   if (damage === 'extra-name') await fs.writeFile(path.join(f.root, 'extra'), 'not indexed')
   else await fs.appendFile(path.join(f.root, 'bin/node'), 'changed size')
-  const fsModule = (await import('node:fs')).default
-  const { syncBuiltinESMExports } = await import('node:module')
-  const reader = t.mock.method(fsModule, 'createReadStream', () => { throw new Error('Unnecessary payload read') })
-  syncBuiltinESMExports()
-  try {
-    await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
-    assert.equal(reader.mock.callCount(), 0)
-  } finally { reader.mock.restore(); syncBuiltinESMExports() }
+  const reader = t.mock.method(fs, 'open', () => { throw new Error('Unnecessary payload read') })
+  await assert.rejects(verifyCoreRelease(f.root), { code: 'CRABOT_CORE_INTEGRITY' })
+  assert.equal(reader.mock.callCount(), 0)
 })

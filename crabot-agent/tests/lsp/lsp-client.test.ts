@@ -1,5 +1,21 @@
-import { describe, it, expect } from 'vitest'
-import { detectLanguage } from '../../src/lsp/configs'
+import { describe, it, expect, vi } from 'vitest'
+import { spawn } from 'child_process'
+import { detectLanguage, LSP_CONFIGS } from '../../src/lsp/configs'
+import { createLSPClient } from '../../src/lsp/lsp-client'
+import * as protection from '../../src/engine/execution-protection'
+
+vi.mock('child_process', () => ({ spawn: vi.fn() }))
+
+it('refuses a local language server before starting its executable', async () => {
+  const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw Error('execution protection denied') })
+  try {
+    const client = createLSPClient('typescript', LSP_CONFIGS.typescript)
+    await expect(client.initialize('/workspace')).rejects.toThrow('execution protection denied')
+    expect(spawn).not.toHaveBeenCalled()
+  } finally {
+    gate.mockRestore()
+  }
+})
 
 describe('detectLanguage', () => {
   it('detects TypeScript', () => {

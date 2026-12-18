@@ -1,9 +1,18 @@
 import { api } from './api'
+import type { McpCallStatusResult, McpRestartResult } from 'crabot-shared'
 import type { MCPServerRegistryEntry, EssentialToolsConfig } from '../types'
 
 export const mcpService = {
   async list(): Promise<MCPServerRegistryEntry[]> {
     return api.get<MCPServerRegistryEntry[]>('/mcp-servers')
+  },
+
+  async callStatus(): Promise<McpCallStatusResult> {
+    return api.get<McpCallStatusResult>('/mcp-servers/runtime/call-status')
+  },
+
+  async restart(id: string): Promise<McpRestartResult> {
+    return api.post<McpRestartResult>(`/mcp-servers/${encodeURIComponent(id)}/restart`, {})
   },
 
   async get(id: string): Promise<MCPServerRegistryEntry> {

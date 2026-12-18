@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
+import { verifyRootOwnedPath } from './root-protected-path.mjs'
 import { randomUUID } from 'node:crypto'
 import { systemError, validateSystemEntries, validateSystemAccount } from './system-registry.mjs'
 import { createLegacySystemConversionPermit, validateLegacySystemConversionPermit } from './system-conversion-permit.mjs'
@@ -34,16 +35,12 @@ export function systemUserCommand(entry, { node, helper, action }) {
 }
 
 function verifyRootPath(file, directory) {
-  file = path.resolve(file)
-  for (let current = file;; current = path.dirname(current)) {
-    const stat = fs.lstatSync(current)
-    if (stat.isSymbolicLink() || stat.uid !== 0 || stat.mode & 0o022 || current === file && !(directory ? stat.isDirectory() : stat.isFile())
-      || current !== file && !stat.isDirectory()) throw systemError('共享安装路径并非管理员只读：' + current + '（uid=' + stat.uid + '，mode=' + (stat.mode & 0o7777).toString(8) + '）；未执行。')
-    if (current === '/') break
+  try { return verifyRootOwnedPath(file, directory) }
+  catch (error) {
+    if (error.code === 'CRABOT_ROOT_PATH_UNVERIFIED') throw systemError(error.message)
+    throw error
   }
-  return file
 }
-
 export function verifyRootExecutable(file) { return verifyRootPath(file, false) }
 export function verifyRootDirectory(file) { return verifyRootPath(file, true) }
 
@@ -106,10 +103,10 @@ export async function runLegacySystemConversion(entry, { root, operationId, acti
 export function validateLegacyAccountRequest({ account, release, port_offset_hint }) {
   validateSystemAccount(account)
   if (!release || Object.keys(release).length !== 3 || typeof release.version !== 'string'
-    || !/^v\d{4}\.\d{2}\.\d{2}\.\d+$/.test(release.version) || typeof release.installRoot !== 'string'
+    || !/^v\d{4}\.\d{2}\.\d{1,2}\.\d+$/.test(release.version) || typeof release.installRoot !== 'string'
     || !path.posix.isAbsolute(release.installRoot) || path.posix.normalize(release.installRoot) !== release.installRoot
     || /[\0\r\n]/.test(release.installRoot) || !/^[a-f0-9]{64}$/.test(release.code_fingerprint ?? '')
-    || !Number.isInteger(port_offset_hint) || port_offset_hint < 100 || port_offset_hint > 9900 || port_offset_hint % 100 !== 0) throw systemError('旧账号发现上下文无法核验。')
+    || !Number.isInteger(port_offset_hint) || port_offset_hint < 100 || port_offset_hint > 20000 || port_offset_hint % 100 !== 0) throw systemError('旧账号发现上下文无法核验。')
 }
 export function readLegacySystemAccountPermit(fd = 3, ownerUid = 0) {
   const permit = readRootPermit(fd, ownerUid)

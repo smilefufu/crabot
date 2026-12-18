@@ -1,5 +1,7 @@
 import type { WorkerRequestToolScope } from '../harness/request-tools.js'
+import { PersonalTaskBusy, type PersonalTaskAdmission } from '../harness/personal-task-admission.js'
 import type { EngineOptions } from '../../engine/types.js'
+import { assertExecutionProtection } from '../../engine/execution-protection.js'
 import { observationFile, persistObservation, requestObservation, readObservation, executionObservation } from '../../permissions/execution-observation.js'
 import { authorizeTool, roleAuthorization } from '../../permissions/tool-authorization.js'
 import { ChildExecutionSession } from './child-execution-session.js'
@@ -31,6 +33,8 @@ import { createBuiltinWorkerHookRegistry } from './runtime.js'
 const WORKER_OWNER = '__builtin_worker__'
 
 export interface BuiltinSubagentExecutionContext {
+  readonly personalTasks?: PersonalTaskAdmission
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly prepareTools?: () => Promise<void>
   readonly getParentTools?: () => ReadonlyArray<ToolDefinition>
   readonly getResolvedPermissions?: () => ResolvedPermissions
@@ -143,6 +147,7 @@ export class BuiltinSubagentRunner {
     parentTools: ReadonlyArray<ToolDefinition>,
     execution: BuiltinSubagentExecutionContext,
   ): Promise<ToolCallResult> {
+    if (execution.assertExecutionProtectionReady) await assertExecutionProtection(execution.assertExecutionProtectionReady)
     const registry = this.requireRegistry()
     const worker = context.worker_subagent
     if (!worker?.parent_trace_id) {
@@ -176,6 +181,12 @@ export class BuiltinSubagentRunner {
       asyncShellContinuation: true,
     })
 
+    if (execution.assertExecutionProtectionReady) await assertExecutionProtection(execution.assertExecutionProtectionReady)
+    try { execution.personalTasks?.checkPressure() }
+    catch (error) {
+      if (error instanceof PersonalTaskBusy) return { output: error.message, isError: true }
+      throw error
+    }
     const entityId = await spawnPersistentAgent({
       createExecution: (entityId, signal) => {
         const session = new ChildExecutionSession(registry, entityId, signal)
@@ -201,6 +212,7 @@ export class BuiltinSubagentRunner {
         let capabilities = childCapabilities
         const currentCapabilities = () => this.capabilitiesFor(subagent, execution.getParentTools?.() ?? parentTools, execution)
         return {
+          assertExecutionProtectionReady: execution.assertExecutionProtectionReady,
           prepareTools: execution.prepareTools,
           getResolvedPermissions: execution.getResolvedPermissions,
           tools: () => {

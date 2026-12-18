@@ -8,6 +8,7 @@
 import { promises as fs } from 'fs'
 import type { ImageBlock } from '../engine/types.js'
 import type { ChannelMessage } from '../types'
+import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 export const MAX_IMAGE_SIZE = 20 * 1024 * 1024 // 20MB
 const SUPPORTED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/webp'])
@@ -51,12 +52,31 @@ export async function readImageFile(filePath: string): Promise<Buffer | null> {
 /** 下载远程图片（非 2xx / 超大小 / 网络失败 / 超时返回 null）。供 manager 入站图片注入复用。 */
 export async function fetchRemoteImage(url: string, timeoutMs?: number): Promise<Buffer | null> {
   try {
+    assertHostExecutionAllowed()
     const response = await fetch(url, timeoutMs !== undefined ? { signal: AbortSignal.timeout(timeoutMs) } : undefined)
-    if (!response.ok) return null
-    const arrayBuffer = await response.arrayBuffer()
-    const buffer = Buffer.from(arrayBuffer)
-    if (buffer.length > MAX_IMAGE_SIZE) return null
-    return buffer
+    if (!response.body) return null
+    const reader = response.body.getReader()
+    try {
+      if (!response.ok) return null
+      let image = Buffer.alloc(0)
+      let bytes = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return image.subarray(0, bytes)
+        const next = bytes + value.byteLength
+        if (next > MAX_IMAGE_SIZE) return null
+        if (next > image.length) {
+          const expanded = Buffer.allocUnsafe(Math.min(MAX_IMAGE_SIZE, Math.max(next, image.length * 2)))
+          image.copy(expanded, 0, 0, bytes)
+          image = expanded
+        }
+        image.set(value, bytes)
+        bytes = next
+      }
+    } finally {
+      void reader.cancel().catch(() => {})
+      reader.releaseLock()
+    }
   } catch {
     return null
   }

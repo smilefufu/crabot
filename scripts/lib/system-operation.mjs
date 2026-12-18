@@ -10,7 +10,7 @@ import { readSystemBootId } from './system-context.mjs'
 import { executeSystemRecovery, systemRecoveryOptions } from './system-recovery.mjs'
 import { assertCoordinatorStopped } from './system-coordinator.mjs'
 import { executeSystemBatch } from './system-batch.mjs'
-import { executeSystemConversion, validateSystemConversionPlan } from './system-conversion.mjs'
+import { executeSystemConversion, validateSystemConversionPlan, verifySystemConversionRegistry } from './system-conversion.mjs'
 
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value)
 export class SystemOperationStore {
@@ -110,8 +110,26 @@ export class SystemOperationStore {
         if (this.registry.read().length) throw systemError('受管注册表已变化，未开始旧部署转换。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
         for (const item of record.plan.instances) this.registry.verifyAccount(item.entry)
       } else if (record.plan.kind !== undefined && !isUpgrade) throw systemError('共享操作种类不兼容。')
-      record.phase = 'running'
       record.boot_id = readSystemBootId()
+      if (isUpgrade && typeof upgrade === 'function') {
+        try {
+          upgrade = await upgrade(record.plan)
+          if (!upgrade?.executionHandoff || record.plan.execution_handoff
+            && JSON.stringify(record.plan.execution_handoff) !== JSON.stringify(upgrade.executionHandoff)) {
+            throw systemError('目标协调器未核实本次保护交接的发行绑定。', 'CRABOT_SYSTEM_UPGRADE_NOT_READY')
+          }
+          const bound = { ...record.plan, execution_handoff: structuredClone(upgrade.executionHandoff) }
+          validateSystemDeployment(bound)
+          record.plan = bound
+        } catch (error) {
+          const result = { schema_version: 1, id, kind: 'upgrade', phase: 'completed', stage: 'platform_preflight', exit_code: 1,
+            results: record.plan.instances.map(({ entry }) => ({ uid: entry.uid, user: entry.user, state: 'pending' })),
+            error: { code: error.code ?? 'CRABOT_SYSTEM_UPGRADE_NOT_READY', message: error.message } }
+          this.persistProgress(record, result)
+          return result
+        }
+      }
+      record.phase = 'running'
       this.write(this.file(id), record, 0o600)
       const execute = isConversion ? executeSystemConversion : isUpgrade ? executeSystemUpgrade : executeSystemBatch
       const result = await execute(record.plan, { ...(isConversion ? conversion : isUpgrade ? upgrade : { apply, progress }),
@@ -137,10 +155,17 @@ export class SystemOperationStore {
     try {
       const record = this.read(this.file(id), true), maintenance = this.maintenance()
       if (!record || maintenance?.id !== id) throw systemError('此作业不再持有当前维护保护，未修改其他作业。')
-      if (record.plan.kind === 'conversion') systemRecoveryOptions(record.plan, record.progress)
+      if (record.plan.kind === 'conversion' && !systemRecoveryOptions(record.plan, record.progress)[mode]) {
+        throw systemError('原转换尚在准备保护或开通，当前仅可继续核对。', 'CRABOT_SYSTEM_CONVERSION_RECOVERY_REQUIRED')
+      }
       await checkCoordinator(record)
-      const items = record.plan.instances ?? record.plan.items, entries = this.registry.read()
-      for (const item of items) if (!entries.some(entry => entry.enabled && JSON.stringify(entry) === JSON.stringify(item.entry))) throw systemError('恢复期间用户绑定变化，未执行。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      const items = record.plan.instances ?? record.plan.items
+      if (record.plan.kind === 'conversion') {
+        verifySystemConversionRegistry(this.registry, record.plan, record.progress)
+      } else {
+        const entries = this.registry.read()
+        for (const item of items) if (!entries.some(entry => entry.enabled && JSON.stringify(entry) === JSON.stringify(item.entry))) throw systemError('恢复期间用户绑定变化，未执行。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
+      }
       if (record.phase === 'completed' && maintenance.phase === 'completed' && !maintenance.unsettled.length) return null
       const attempt = randomUUID(), checkpoint = path.join(this.directory, 'jobs', attempt + '.checkpoint.json')
       this.write(checkpoint, { schema_version: 1, operation_id: id, attempt_id: attempt, previous: record }, 0o600)

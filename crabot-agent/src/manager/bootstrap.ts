@@ -1,4 +1,7 @@
-import { assertWorkspaceExecutionAllowed, workspaceMaintenancePending } from 'crabot-shared'
+import { RuntimeRpcError, assertWorkspaceExecutionAllowed, workspaceMaintenancePending } from 'crabot-shared'
+import { installedPersonalExecutionPlatform, requiresManagedSystemExecution } from '../engine/execution-protection.js'
+import { PersonalWorkerPresences } from '../workers/harness/personal-worker-presence.js'
+import { TmuxDriver } from '../workers/tmux/driver.js'
 import { isDeepStrictEqual } from 'node:util'
 import { allowed } from '../permissions/tool-authorization.js'
 import { ConversationRequestRunner, resolveExecuteRequestSource } from './conversation-request-runner.js'
@@ -57,7 +60,7 @@ import type { ManagerKey } from '../workers/harness/ledger-types'
 import { BuiltinWorkerAdapter } from '../workers/builtin/adapter.js'
 import { ClaudeCodeAdapter } from '../workers/claude-code/adapter.js'
 import { CodexWorkerAdapter } from '../workers/codex/adapter.js'
-import type { WorkerAdapter, WorkerImplId, CapabilityBundle, WorkerCapabilityContext } from '../workers/types.js'
+import type { IncarnationHandle, WorkerAdapter, WorkerImplId, CapabilityBundle, WorkerCapabilityContext, SpawnSpec } from '../workers/types.js'
 import type { BuiltinRuntimeFactory } from '../workers/builtin/runtime.js'
 
 import { ManagerRegistry, SYSTEM_TASKS_MANAGER_KEY } from './registry.js'
@@ -274,6 +277,9 @@ export interface BootstrapDeps {
   readonly builtinSpawnDefaults?: BuiltinRuntimeFactory
   /** Reject new worker incarnations while runtime config is stale. */
   readonly assertExecutionAdmission?: () => void
+  readonly personalTasks?: HarnessDeps['personalTasks']
+  readonly managedFileRpc?: HarnessDeps['managedFileRpc']
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly assertExecutionPolicy?: import('../workers/harness/harness.js').HarnessDeps['assertExecutionPolicy']
   /** Worker event routing must close before adapter disposal begins. */
   readonly isClosing?: () => boolean
@@ -331,6 +337,7 @@ export interface BootstrapDeps {
   readonly onNativeActivityCollected?: (handle: import('../workers/types.js').IncarnationHandle) => void
   /** P6-A §3.2：episode 消费后结算未 claim 的 Admin Chat request IDs（写 correlation store）。 */
   readonly onAdminChatWakeConsumed?: (key: import('../workers/harness/ledger-types.js').ManagerKey, requestIds: string[]) => void
+  readonly onAdminChatWakeProtectionBlocked?: (key: import('../workers/harness/ledger-types.js').ManagerKey, requestIds: string[]) => Promise<void>
   /** 任务板系统输入被成功消费后的 notice 结算出口。 */
   readonly onWorkboardAdminUpdateConsumed?: (key: import('../workers/harness/ledger-types.js').ManagerKey, noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
   /**
@@ -505,7 +512,38 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       ceilings: [bound.request.permission_sources.group, ...(bound.worker.origin.request!.execution_scope === 'request' && bound.request.permission_sources.friend ? [bound.request.permission_sources.friend] : [])],
     } }))
   } : undefined
+  // Selection is lazy: constructing the stack must not probe an installation or an external tool.
+  const tmux = new TmuxDriver({ original: async name => getPersonalWorkerPresences()?.verifiedTerminal(name) })
+  let personalOwner: PersonalWorkerPresences | undefined
+  function getPersonalWorkerPresences(): PersonalWorkerPresences | undefined {
+    const selected = !requiresManagedSystemExecution() && installedPersonalExecutionPlatform()
+    if (!selected) {
+      if (personalOwner) throw new RuntimeRpcError('FORBIDDEN', '无法核实原个人安装。')
+      return undefined
+    }
+    if (!personalOwner) {
+      const original = deps.coreRuntimeBearer?.()
+      const { assertExecutionAdmission, assertExecutionProtectionReady } = deps
+      if (!original || !assertExecutionAdmission || !assertExecutionProtectionReady) {
+        throw new RuntimeRpcError('FORBIDDEN', '个人 Agent 的启动身份尚未就绪。')
+      }
+      const check = () => {
+        if (deps.coreRuntimeBearer?.() !== original || deps.isClosing?.()
+          || requiresManagedSystemExecution() || installedPersonalExecutionPlatform() !== selected) {
+          throw new RuntimeRpcError('FORBIDDEN', '无法核实原个人 Agent。')
+        }
+        assertExecutionAdmission()
+      }
+      personalOwner = new PersonalWorkerPresences(ledger, async () => {
+        check()
+        await assertExecutionProtectionReady()
+        check()
+      }, tmux)
+    }
+    return personalOwner
+  }
   const harnessDeps: HarnessDeps = {
+    getPersonalWorkerPresences,
     resolvePermissions: async (_worker, context) => {
       const target = context.target_session
       if (!target || context.manager_key !== `${target.channel_id}::${target.session_id}`) return null
@@ -602,6 +640,9 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     redactFailureReason: deps.redactFailureReason,
     builtinSpawnDefaults: resolveBuiltinRuntime,
     assertExecutionAdmission: deps.assertExecutionAdmission,
+    personalTasks: deps.personalTasks,
+    managedFileRpc: deps.managedFileRpc,
+    assertExecutionProtectionReady: deps.assertExecutionProtectionReady,
     assertMaintenanceAdmission: () => assertWorkspaceExecutionAllowed(deps.dataRoot),
     assertExecutionPolicy: deps.assertExecutionPolicy,
     capabilityBundle: deps.capabilityBundle,
@@ -649,6 +690,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
 
   // --- step 2:把空壳 Map 交给 harness ---
   const harness = new WorkerHarness(harnessDeps)
+  const readOriginalNativeHistory = async (handle: IncarnationHandle) => {
+    const original = await harness.readOriginalNativeHistory(handle)
+    return original && { ...original, connectionHome: join(agentDir, 'worker-impls', 'runtime', handle.worker_id) }
+  }
 
   // --- step 3 + 4:构造三个 adapter 时传 harness.handleStateChange,再 set 回同一个 Map ---
   adapters.set(
@@ -668,7 +713,9 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   adapters.set(
     'claude-code',
     new ClaudeCodeAdapter({
+      tmux,
       dataDir: adapterDataDir('claude-code'),
+      readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,
@@ -678,7 +725,9 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   adapters.set(
     'codex',
     new CodexWorkerAdapter({
+      tmux,
       dataDir: adapterDataDir('codex'),
+      readOriginalNativeHistory,
       readWorkspaceHistory: handle => handle.incarnation_id ? harness.workspaceHistoryRead(handle.worker_id, handle.incarnation_id) : Promise.resolve(null),
       onStateChange: harness.handleStateChange,
       onNativeActivity: harness.handleNativeActivity,
@@ -884,6 +933,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     dailyReflectionFor,
     traceWriter: deps.traceWriter,
     onAdminChatWakeConsumed: deps.onAdminChatWakeConsumed,
+    onAdminChatWakeProtectionBlocked: deps.onAdminChatWakeProtectionBlocked,
     onWorkboardAdminUpdateConsumed: deps.onWorkboardAdminUpdateConsumed,
     store: sessionStore,
     policy: DEFAULT_MANAGER_COMPACTION_POLICY,
@@ -911,6 +961,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     now: () => new Date(deps.now()),
     isClosing: deps.isClosing,
     assertExecutionAdmission: () => assertWorkspaceExecutionAllowed(deps.dataRoot),
+    assertExecutionProtectionReady: deps.assertExecutionProtectionReady,
     readCurrentWorkboard: (key) => workboardStore.load(key),
     timezone: deps.timezone,
     managerKeyFor: (key) => key,

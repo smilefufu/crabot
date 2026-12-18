@@ -10,7 +10,8 @@ import { acquireCliLock, releaseCliLock, cliLockToken } from './cli-lock.mjs'
 import { verifyCoreRelease } from './core-release.mjs'
 import { inspectInstance } from './instance-runtime.mjs'
 import location from './cli-location.cjs'
-import { verifyRootDirectory } from './system-user.mjs'
+import { ensureRootReadonlyDirectory, verifyRootReadonlyFile as systemFile,
+  verifyRootReadonlyTree as systemTree } from './root-readonly-payload.mjs'
 const { readCliMetadata: metadata, readCliSelection, locateCliInstallation } = location
 export { readCliSelection, locateCliInstallation }
 
@@ -41,49 +42,12 @@ function authority(scope) {
     fail('共享 CLI 安装只能由 Linux 系统管理员更新。')
   }
 }
-// Only freshly created shared directories are made public. Existing private or
-// employee-writable paths are rejected rather than having their permissions widened.
 async function systemDirectory(directory) {
-  if (!await present(directory)) {
-    await systemDirectory(path.dirname(directory))
-    let created = false
-    try { await fs.mkdir(directory, { mode: 0o755 }); created = true }
-    catch (error) { if (error.code !== 'EEXIST') throw error }
-    if (created) await fs.chmod(directory, 0o755)
+  try { return await ensureRootReadonlyDirectory(directory) }
+  catch (error) {
+    if (error.code === 'CRABOT_ROOT_PATH_UNVERIFIED') error.code = 'CRABOT_SYSTEM_UNVERIFIED'
+    throw error
   }
-  verifyRootDirectory(directory)
-  for (let current = directory;; current = path.dirname(current)) {
-    if (!((await fs.lstat(current)).mode & 0o001)) fail('共享安装目录不可由员工访问：' + current)
-    if (current === '/') break
-  }
-}
-async function systemFile(file) {
-  const stat = await fs.lstat(file)
-  if (!stat.isFile() || stat.uid !== 0 || stat.mode & 0o7022 || !(stat.mode & 0o004)) fail('共享安装文件并非管理员所有且员工只读：' + file)
-}
-async function systemTree(root, claim = false) {
-  // claim is used only inside a new root-private staging tree. Never adopt an
-  // already published tree: an employee may still hold an old writable handle.
-  const directory = await fs.lstat(root)
-  if (!directory.isDirectory() || directory.isSymbolicLink() || directory.uid !== 0
-    || (claim ? (directory.mode & 0o777) !== 0o700 : directory.mode & 0o7022 || (directory.mode & 0o005) !== 0o005)) fail('共享核心目录归属或权限无法核验。')
-  async function walk(file) {
-    const stat = await fs.lstat(file)
-    if (stat.isSymbolicLink()) {
-      const target = path.relative(root, await fs.realpath(file))
-      if (target === '..' || target.startsWith('..' + path.sep) || path.isAbsolute(target)) fail('共享核心链接超出安装目录。')
-      if (claim) await fs.lchown(file, 0, 0)
-      else if (stat.uid !== 0) fail('共享核心链接并非管理员所有：' + file)
-      return
-    }
-    if (!stat.isFile() && !stat.isDirectory()) fail('共享核心包含不支持的文件。')
-    if (claim) await fs.chown(file, 0, 0)
-    else if (stat.uid !== 0) fail('共享核心并非管理员所有：' + file)
-    if (stat.mode & 0o7022 || !(stat.mode & 0o004) || (stat.isDirectory() || stat.mode & 0o111) && !(stat.mode & 0o001)) fail('共享核心权限不支持员工只读运行：' + file)
-    if (stat.isDirectory()) for (const name of await fs.readdir(file)) await walk(path.join(file, name))
-  }
-  // The staging root remains 0700 until the complete payload is verified.
-  for (const name of await fs.readdir(root)) await walk(path.join(root, name))
 }
 async function installSystemLauncher(original, launcher) {
   const temporary = await fs.mkdtemp(path.join(path.dirname(launcher), '.preparing-'))

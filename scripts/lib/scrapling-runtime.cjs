@@ -3,7 +3,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { createHash } = require('node:crypto')
 
-const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'server.py', 'build.py']
+const INPUTS = ['runtime.json', 'requirements.lock', 'linux-resources.json', 'python-archives.json', 'server.py', 'managed_display.py', 'managed_desktop_stdio.py', 'build.py']
+const RUNTIME_SCRIPTS = ['server.py', 'packages/crabot_managed_display.py', 'packages/crabot_managed_desktop_stdio.py']
 function fingerprint(root) {
   const hash = createHash('sha256')
   for (const file of INPUTS) {
@@ -11,6 +12,7 @@ function fingerprint(root) {
   }
   hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-runtime.cjs')))
   hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-prepare.mjs')))
+  hash.update(fs.readFileSync(path.join(root, 'scripts', 'lib', 'scrapling-python-cache.mjs')))
   return hash.digest('hex').slice(0, 16)
 }
 function inside(root, relative) {
@@ -45,13 +47,13 @@ function validateDirectory(root, directory, { full = false } = {}) {
     const product = require('./product-runtime.cjs').loadProductRuntime(root, { required: true })
     if (fs.realpathSync(path.resolve(directory, manifest.node)) !== fs.realpathSync(product.executables.node)) throw new Error('product Node mismatch')
   }
-  const required = ['server.py', manifest.command, manifest.browser, ...sharedNode ? [] : [manifest.node]]
+  const required = [...RUNTIME_SCRIPTS, manifest.command, manifest.browser, ...sharedNode ? [] : [manifest.node]]
   if (required.some(file => !manifest.files[file])) throw new Error('incomplete resource inventory')
   const files = full ? Object.entries(manifest.files) : required.map(p => [p, manifest.files[p]])
   for (const [relative, record] of files) {
     const file = inside(directory, relative)
     if (!record || !fs.statSync(file).isFile() || fs.statSync(file).size !== record.size) throw new Error(`missing or damaged resource: ${relative}`)
-    if ((full || relative === 'server.py') && createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== record.sha256) throw new Error(`resource checksum mismatch: ${relative}`)
+    if ((full || RUNTIME_SCRIPTS.includes(relative)) && createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== record.sha256) throw new Error(`resource checksum mismatch: ${relative}`)
   }
   return { directory, manifest }
 }
@@ -71,7 +73,7 @@ function resolveScraplingConfig(root, dataDir, entry, config) {
   return { ...config, command: inside(directory, manifest.command), args: ['-I', '-B', inside(directory, 'server.py')], env: {
     ...config.env,
     CRABOT_SCRAPLING_DATA_DIR: path.resolve(dataDir),
-    CRABOT_SCRAPLING_SYSTEM: fs.existsSync('/etc/crabot/cluster.version') ? '1' : '0',
+    CRABOT_SCRAPLING_SYSTEM: require('./system-host-execution.cjs').requiresManagedWork(root) ? '1' : '0',
     PLAYWRIGHT_BROWSERS_PATH: inside(directory, 'browsers'),
     PYTHONNOUSERSITE: '1', PYTHONDONTWRITEBYTECODE: '1',
   } }

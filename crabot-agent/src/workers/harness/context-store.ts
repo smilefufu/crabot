@@ -91,7 +91,7 @@ function normalizeResolvedPermissionsForWrite(value: unknown, path: string): Res
   }
 }
 
-function validatePersistedContext(value: unknown, path: string): WorkerContext {
+export function validatePersistedContext(value: unknown, path: string): WorkerContext {
   if (!isRecord(value) || !hasOnlyKeys(value, CONTEXT_KEYS)) {
     throw new Error(`WorkerContextStore: invalid context at ${path}`)
   }

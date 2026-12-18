@@ -30,7 +30,7 @@ export class ReadoptReaper {
   private timer: ReturnType<typeof setInterval> | null = null
 
   constructor(
-    private readonly registry: BgEntityRegistry,
+    private readonly registry: Pick<BgEntityRegistry, 'reapShellIfDead' | 'get'>,
     private readonly onReadoptedExit: (info: ReadoptedExitInfo) => void,
     private readonly pollIntervalMs: number = DEFAULT_POLL_INTERVAL_MS,
   ) {}
@@ -70,8 +70,8 @@ export class ReadoptReaper {
         continue // 本轮探测失败，下轮再试
       }
       if (!reaped) {
-        const latest = await this.registry.get(id).catch(() => null)
-        if (!latest || latest.status !== 'running') {
+        const latest = await this.registry.get(id).catch(() => undefined)
+        if (latest === null || latest && latest.status !== 'running') {
           this.watched.delete(id)
         }
         continue

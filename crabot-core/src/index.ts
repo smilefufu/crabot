@@ -12,6 +12,7 @@ import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Socket } from 'node:net'
+import { waitForInitialModuleProtection } from './initial-module-protection-wait.js'
 import {
   type Request,
   type Response,
@@ -19,6 +20,18 @@ import {
   RuntimeRpcError,
   type RuntimeRpcCall,
   type HealthResult,
+  type VerifyExecutionReadyParams,
+  type VerifyExecutionReadyResult,
+  type ExecutionProtectionStatus,
+  type GetExecutionProtectionStatusParams,
+  type GetExecutionProtectionStatusResult,
+  isExecutionProtectionStatus,
+  EXECUTION_PROTECTION_UNAVAILABLE,
+  EXECUTION_PROTECTION_RETRY_MESSAGE,
+  type VerifyAdminChatExecutionReadyParams,
+  type VerifyAdminChatExecutionReadyResult,
+  parseManagedDesktopRequest,
+  type ManagedDesktopResult,
   type ModuleId,
   type ModuleDefinition,
   type ModuleInfo,
@@ -102,6 +115,7 @@ import {
   runtimeToResolved,
 } from './types.js'
 import { PortAllocator } from './port-allocator.js'
+import { ExecutionManagedDesktopAdmin } from './execution-managed-desktop-admin.js'
 import { MemoryPipeChannel } from './memory-pipe.js'
 import { scheduleRestart } from './restart-policy.js'
 import { checkDiskLow } from './disk-watcher.js'
@@ -118,7 +132,7 @@ import type {
 // 类型定义
 // ============================================================================
 
-interface RpcHandlerContext { authorizationBearer?: string }
+interface RpcHandlerContext { authorizationBearer?: string; runtimeChild?: ChildProcess }
 interface WorkspaceInterruptedServiceContext {
   request: import('crabot-shared').WorkspaceInterruptedRecoveryRequest
   observing: boolean
@@ -212,9 +226,24 @@ interface EventSubscription {
   eventTypes: string[]
 }
 
+interface InitialModuleStart {
+  runtime: ModuleRuntime
+  controller: AbortController
+}
+
 export interface ModuleManagerOptions {
   transport?: 'ipc'
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
+  /** Trusted startup hook; never provided by an RPC or module definition. */
+  assertExecutionReady?: () => Promise<void>
+  allowDevelopmentAdminChat?: boolean
+  observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
+  /** Trusted local-domain owner; never supplied by an Agent RPC or module definition. */
+  agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
+  agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
+  agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
+  agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
+  agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
   confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
 }
 
@@ -255,6 +284,7 @@ interface ManagedChildState {
   child: ChildProcess
   rootPid?: number
   rootExited: boolean
+  mcpIdentity?: WorkerProcessIdentity
   processJob?: object
   reachedRunning: boolean
   intentionalReason?: ModuleStopReason
@@ -454,6 +484,17 @@ export class ModuleManager {
   private stopPromise: Promise<void> | null = null
   private readonly logsDir: string
   private readonly dataDir: string
+  private readonly assertExecutionReady?: () => Promise<void>
+  private readonly initialModuleStarts = new Map<ModuleId, InitialModuleStart>()
+  private readonly initialModuleStartsUsed = new Set<ModuleId>()
+  private readonly allowDevelopmentAdminChat: boolean
+  private readonly observeExecutionProtection?: () => Promise<ExecutionProtectionStatus>
+  private readonly agentMcpDomains?: import('./execution-agent-mcp-registry.js').ExecutionAgentMcpRegistry
+  private readonly agentMcpBroker?: import('./execution-agent-mcp-broker.js').ExecutionAgentMcpBroker
+  private readonly managedDesktopAdmin?: ExecutionManagedDesktopAdmin
+  private readonly agentScheduleBroker?: import('./execution-agent-schedule-broker.js').ExecutionAgentScheduleBroker
+  private readonly agentBuiltinShellBroker?: import('./execution-agent-builtin-shell-broker.js').ExecutionAgentBuiltinShellBroker
+  private readonly agentBuiltinFileBroker?: import('./execution-agent-builtin-file-broker.js').ExecutionAgentBuiltinFileBroker
 
   constructor(
     config: Partial<ModuleManagerConfig> = {},
@@ -462,6 +503,15 @@ export class ModuleManager {
   ) {
     this.config = { ...DEFAULT_CONFIG, ...config }
     this.useIpc = options.transport === 'ipc'
+    this.assertExecutionReady = options.assertExecutionReady
+    this.allowDevelopmentAdminChat = options.allowDevelopmentAdminChat === true
+    this.observeExecutionProtection = options.observeExecutionProtection
+    this.agentMcpDomains = options.agentMcpDomains
+    this.agentMcpBroker = options.agentMcpBroker
+    this.managedDesktopAdmin = this.agentMcpBroker && new ExecutionManagedDesktopAdmin(this.agentMcpBroker, dataDir)
+    this.agentScheduleBroker = options.agentScheduleBroker
+    this.agentBuiltinShellBroker = options.agentBuiltinShellBroker
+    this.agentBuiltinFileBroker = options.agentBuiltinFileBroker
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
@@ -506,6 +556,14 @@ export class ModuleManager {
     this.registerMethod('prepare_workspace_relocation_worker_stops', this.handlePrepareWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('complete_workspace_relocation_worker_stops', this.handleCompleteWorkspaceRelocationWorkerStops.bind(this))
     this.registerMethod('verify_core_agent_runtime', this.handleVerifyCoreAgentRuntime.bind(this))
+    this.registerMethod('verify_execution_ready', this.handleVerifyExecutionReady.bind(this))
+    this.registerMethod('get_execution_protection_status', this.handleGetExecutionProtectionStatus.bind(this))
+    this.registerMethod('verify_admin_chat_execution_ready', this.handleVerifyAdminChatExecutionReady.bind(this))
+    this.registerMethod('managed_desktop', this.handleManagedDesktop.bind(this))
+    this.registerMethod('agent_mcp', this.handleAgentMcp.bind(this))
+    this.registerMethod('agent_schedule_script', this.handleAgentScheduleScript.bind(this))
+    this.registerMethod('agent_builtin_shell', this.handleAgentBuiltinShell.bind(this))
+    this.registerMethod('agent_builtin_file', this.handleAgentBuiltinFile.bind(this))
     this.registerMethod('verify_voice_runtime', this.handleVerifyVoiceRuntime.bind(this))
     this.registerMethod('register_voice_runtime', this.handleRegisterVoiceRuntime.bind(this))
     this.registerMethod('complete_core_agent_cutover', this.handleCompleteCoreAgentCutover.bind(this))
@@ -644,11 +702,16 @@ export class ModuleManager {
     this.startAutoStartModules().catch(console.error)
   }
 
-  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>): Promise<unknown> {
+  private async dispatchRuntimeCall(call: RuntimeRpcCall, bindings?: Map<number, { child: ChildProcess; peer: RuntimeRpcPeer }>, runtimeChild?: ChildProcess, _envelopeId?: string): Promise<unknown> {
     if (call.target === this.config.port) {
       const handler = this.methodHandlers.get(call.method)
       if (!handler) throw new RuntimeRpcError(GlobalErrorCode.METHOD_NOT_FOUND, `Method "${call.method}" not found`)
-      return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer })
+      return handler(call.params, { authorizationBearer: call.metadata?.authorizationBearer,
+        ...(runtimeChild && (call.method === 'agent_mcp' || call.method === 'agent_schedule_script' || call.method === 'agent_builtin_shell'
+          || call.method === 'agent_builtin_file' || call.method === 'get_execution_protection_status'
+          || call.method === 'verify_admin_chat_execution_ready'
+          || call.method === 'managed_desktop') ? { runtimeChild } : {}),
+      })
     }
     const runtime = Array.from(this.modules.values()).find(module => module.port === call.target)
     const child = runtime && this.processes.get(runtime.module_id)
@@ -661,7 +724,32 @@ export class ModuleManager {
       throw new RuntimeRpcError('STALE_INSTANCE', 'Pinned module runtime has changed')
     }
     bindings?.set(call.target, { child, peer })
-    return peer.call(call)
+    if (call.method !== 'get_mcp_call_admission_status') return peer.call(call)
+    if (runtime.module_id !== 'crabot-agent') throw new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+    const verifyAdmin = this.pinCurrentChild('admin-web', 'admin', runtimeChild)
+    const verifyAgent = this.pinCurrentChild('crabot-agent', 'agent', child)
+    const result = await peer.call(call)
+    verifyAdmin()
+    verifyAgent()
+    return result
+  }
+
+  private pinCurrentChild(moduleId: ModuleId, type: 'admin' | 'agent' | 'channel', child?: ChildProcess): () => void {
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin to Agent IPC is required')
+    const runtime = this.modules.get(moduleId), pid = child?.pid
+    const peer = child && this.runtimePeers.get(child), state = child && this.childStates.get(child)
+    const generation = state?.runtimeId
+    if (!this.useIpc || !runtime || !child || !pid || !peer || !state || !generation) throw forbidden()
+    const verify = (): void => {
+      if (this.isShuttingDown || this.modules.get(moduleId) !== runtime || runtime.module_type !== type || (type === 'channel' ? !runtime.is_installed : runtime.is_installed)
+        || runtime.pid !== pid || runtime.status !== 'running' || this.processes.get(moduleId) !== child
+        || this.runtimePeers.get(child) !== peer || this.childStates.get(child) !== state || state.moduleId !== moduleId
+        || state.child !== child || state.rootPid !== pid || state.runtimeId !== generation || !state.reachedRunning
+        || state.rootExited || state.finalizeStarted || state.termination || child.pid !== pid
+        || child.exitCode !== null || child.signalCode !== null) throw forbidden()
+    }
+    verify()
+    return verify
   }
 
   /**
@@ -670,6 +758,7 @@ export class ModuleManager {
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise
     this.isShuttingDown = true
+    for (const initial of this.initialModuleStarts.values()) initial.controller.abort()
     this.stopPromise = this.performStop().catch((error) => {
       this.isShuttingDown = false
       this.stopPromise = null
@@ -722,6 +811,8 @@ export class ModuleManager {
         () => this.stopModuleProcess(moduleId, 'shutdown'),
       )),
     )
+    await Promise.all([this.agentMcpDomains?.drain(), this.agentScheduleBroker?.drain(), this.agentBuiltinShellBroker?.drain(),
+      this.agentBuiltinFileBroker?.drain()])
 
     await this.localControl?.close()
     this.localControl = undefined
@@ -871,9 +962,177 @@ export class ModuleManager {
     return { verified: true }
   }
 
+  private async handleAgentMcp(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentMcpResult> {
+    const broker = this.agentMcpBroker
+    if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private protectedChildRuntime(moduleId: ModuleId, child: ChildProcess | undefined,
+    denial = 'The original protected desktop runtime is required', type: 'admin' | 'agent' | 'channel' = moduleId === 'admin-web' ? 'admin' : 'agent') {
+    const verifyState = this.pinCurrentChild(moduleId, type, child)
+    const original = child && this.childStates.get(child)
+    const identity = original?.mcpIdentity
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', denial)
+    if (!child?.pid || !original || !identity) throw forbidden()
+    const pid = child.pid
+    const native = require('../../scripts/lib/process-identity.cjs')
+    const assertCurrent = (): void => {
+      verifyState()
+      let sameProcess = false
+      try { sameProcess = native.sameProcess(identity, native.inspectProcess(pid)) } catch { /* Fail closed. */ }
+      if (!sameProcess) throw forbidden()
+    }
+    assertCurrent()
+    return { original, assertCurrent }
+  }
+
+  private async handleManagedDesktop(params: unknown, context?: RpcHandlerContext): Promise<ManagedDesktopResult> {
+    const desktop = this.managedDesktopAdmin
+    if (!desktop) throw new RuntimeRpcError('NOT_READY', 'Managed desktop protection is unavailable')
+    const admin = this.protectedChildRuntime('admin-web', context?.runtimeChild)
+    const request = parseManagedDesktopRequest(params)
+    if (request.operation !== 'prepare') return desktop.call(request, admin)
+    if (!this.assertExecutionReady || this.managementOnly) throw new RuntimeRpcError('NOT_READY', 'Execution protection is unavailable')
+    const agent = this.protectedChildRuntime('crabot-agent', this.processes.get('crabot-agent'))
+    this.assertWorkspaceStartAllowed('crabot-agent')
+    await this.assertExecutionReady()
+    this.assertWorkspaceStartAllowed('crabot-agent')
+    return desktop.call(request, admin, { agent: agent.original, current: agent.assertCurrent })
+  }
+
+  private async handleAgentScheduleScript(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentScheduleScriptResult> {
+    const broker = this.agentScheduleBroker
+    if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private async handleAgentBuiltinShell(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentBuiltinShellResult> {
+    const broker = this.agentBuiltinShellBroker
+    if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private async handleAgentBuiltinFile(params: unknown, context?: RpcHandlerContext): Promise<import('crabot-shared').AgentBuiltinFileResult> {
+    const broker = this.agentBuiltinFileBroker
+    if (!broker) throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    const { state, current, workAllowed } = this.agentExecutionCaller(context)
+    return broker.call(state, params, current, workAllowed)
+  }
+
+  private agentExecutionCaller(context?: RpcHandlerContext, requireConnected = false) {
+    const child = context?.runtimeChild, state = child && this.childStates.get(child)
+    const original = this.runtimeBearers.get('crabot-agent')
+    if (!this.useIpc || !child || !state || state.moduleId !== 'crabot-agent') {
+      throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+    }
+    const native = require('../../scripts/lib/process-identity.cjs')
+    const current = (): void => {
+      this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, context)
+      let sameProcess = false
+      try { sameProcess = !!state.mcpIdentity && native.sameProcess(state.mcpIdentity, native.inspectProcess(child.pid)) } catch { /* Fail closed. */ }
+      if (!original || !state.mcpIdentity
+        || state.moduleId !== 'crabot-agent' || state.child !== child || this.processes.get('crabot-agent') !== child
+        || this.childStates.get(child) !== state || this.runtimeBearers.get('crabot-agent') !== original || original.child !== child
+        || state.finalizeStarted || state.rootExited || child.signalCode !== null || child.exitCode !== null
+        || (requireConnected && !child.connected) || !sameProcess) {
+        throw Object.assign(new Error('Original direct Agent IPC is required'), { code: 'FORBIDDEN' })
+      }
+    }
+    const workAllowed = (): void => {
+      if (this.isShuttingDown || this.managementOnly) throw Object.assign(new Error('Execution is unavailable'), { code: 'SERVICE_UNAVAILABLE' })
+      this.assertWorkspaceStartAllowed('crabot-agent')
+    }
+    current()
+    return { state, current, workAllowed }
+  }
+
   private isVoiceModule(moduleId: ModuleId): boolean {
     const runtime = this.modules.get(moduleId)
     return runtime?.module_type === 'channel' && runtime.env?.CRABOT_CHANNEL_IMPLEMENTATION_ID === 'channel-voice'
+  }
+
+  private requireCurrentAdmin(context?: RpcHandlerContext): () => void {
+    const forbidden = () => new RuntimeRpcError('FORBIDDEN', 'Current direct Admin IPC is required')
+    const child = context?.runtimeChild, state = child && this.childStates.get(child)
+    const runtime = this.modules.get('admin-web')
+    if (!this.useIpc || !child?.pid || !state?.runtimeId || state.moduleId !== 'admin-web'
+      || this.processes.get('admin-web') !== child || !runtime) throw forbidden()
+    const pid = child.pid, runtimeId = state.runtimeId, native = require('../../scripts/lib/process-identity.cjs')
+    const inspect = () => {
+      try { return native.inspectProcess(pid) }
+      catch { return null }
+    }
+    const original = inspect()
+    return () => {
+      const current = inspect()
+      if (this.isShuttingDown || this.processes.get('admin-web') !== child || this.childStates.get(child) !== state
+        || this.modules.get('admin-web') !== runtime || runtime.module_type !== 'admin' || runtime.is_installed
+        || runtime.status !== 'running' || runtime.pid !== pid || state.child !== child || state.rootPid !== pid || state.runtimeId !== runtimeId
+        || !state.reachedRunning || state.rootExited || state.finalizeStarted || state.termination
+        || child.pid !== pid || child.exitCode !== null || child.signalCode !== null || !original || !current
+        || !native.sameProcess(original, current)) throw forbidden()
+    }
+  }
+
+  private async handleVerifyAdminChatExecutionReady(
+    params: VerifyAdminChatExecutionReadyParams, context?: RpcHandlerContext,
+  ): Promise<VerifyAdminChatExecutionReadyResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'Admin Chat readiness accepts an empty request only')
+    }
+    const verify = this.requireCurrentAdmin(context)
+    const unavailable = () => new RuntimeRpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+    verify()
+    if (this.managementOnly || (!this.assertExecutionReady && !this.allowDevelopmentAdminChat)) throw unavailable()
+    try { await this.assertExecutionReady?.() }
+    catch { verify(); throw unavailable() }
+    verify()
+    if (this.managementOnly) throw unavailable()
+    return { ready: true }
+  }
+
+  private async handleGetExecutionProtectionStatus(
+    params: GetExecutionProtectionStatusParams, context?: RpcHandlerContext,
+  ): Promise<GetExecutionProtectionStatusResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw new RuntimeRpcError('INVALID_PARAMS', 'Execution protection status accepts an empty request only')
+    }
+    const verify = this.requireCurrentAdmin(context)
+    verify()
+    const observe = this.observeExecutionProtection
+    const result: ExecutionProtectionStatus = observe ? await observe() : {
+      deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: new Date().toISOString(),
+    }
+    verify()
+    if (!isExecutionProtectionStatus(result)) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Execution protection observation is unavailable')
+    return result
+  }
+
+  private async handleVerifyExecutionReady(params: VerifyExecutionReadyParams, context?: RpcHandlerContext): Promise<VerifyExecutionReadyResult> {
+    if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+      throw Object.assign(new Error('Execution readiness accepts an empty request only'), { code: 'INVALID_PARAMS' })
+    }
+    const credential = { authorizationBearer: context?.authorizationBearer }
+    this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, credential)
+    const original = this.runtimeBearers.get('crabot-agent')!
+    const assertCurrent = (): void => {
+      if (this.runtimeBearers.get('crabot-agent') !== original || this.processes.get('crabot-agent') !== original.child || original.child.signalCode !== null) {
+        throw Object.assign(new Error('Runtime credential revoked'), { code: 'FORBIDDEN' })
+      }
+      this.handleVerifyCoreAgentRuntime({ expected_module_id: 'crabot-agent' }, credential)
+    }
+    const unavailable = () => Object.assign(new Error('Execution protection is unavailable'), { code: 'SERVICE_UNAVAILABLE' })
+    assertCurrent()
+    if (this.isShuttingDown || this.managementOnly || typeof this.assertExecutionReady !== 'function') throw unavailable()
+    try { await this.assertExecutionReady() }
+    catch { assertCurrent();throw unavailable() }
+    assertCurrent()
+    if (this.isShuttingDown || this.managementOnly) throw unavailable()
+    return { ready: true }
   }
 
   private handleVerifyVoiceRuntime(
@@ -1168,10 +1427,19 @@ export class ModuleManager {
   }
 
   private assertCoreLifecycleInput(moduleId: ModuleId, entryOverride?: string, env?: Record<string, string>): void {
-    if (moduleId !== 'crabot-agent') return
+    if (moduleId !== 'crabot-agent' && !(this.assertExecutionReady && moduleId === 'admin-web')) return
     if (entryOverride !== undefined || (env !== undefined && Object.keys(env).length > 0)) {
-      throw Object.assign(new Error('Core Agent executable and environment are immutable'), { code: 'MODULE_MANAGER_CORE_MODULE_IMMUTABLE' })
+      const message = moduleId === 'crabot-agent' ? 'Core Agent executable and environment are immutable' : 'Protected management executable and environment are immutable'
+      throw Object.assign(new Error(message), { code: 'MODULE_MANAGER_CORE_MODULE_IMMUTABLE' })
     }
+  }
+
+  private async assertModuleExecutionReady(moduleId: ModuleId): Promise<void> {
+    if (!this.assertExecutionReady) return
+    const runtime = this.modules.get(moduleId)
+    const management = this.config.modules.find(module => module.module_id === 'admin-web' && module.module_type === 'admin')
+    if (moduleId === 'admin-web' && management && runtime?.module_type === 'admin' && !runtime.is_installed) return
+    await this.assertExecutionReady()
   }
 
   private revokeRuntimeBearer(moduleId: ModuleId): void {
@@ -1179,17 +1447,26 @@ export class ModuleManager {
     if (bearer) bearer.revoked = true
   }
 
+  private cancelInitialModuleStart(moduleId: ModuleId): void {
+    this.initialModuleStarts.get(moduleId)?.controller.abort()
+  }
+
   private async handleStartModule(params: {
     module_id: ModuleId
     entry_override?: string
     env?: Record<string, string>
-  }): Promise<{ status: 'accepted'; tracking_id: string }> {
+  }, context?: RpcHandlerContext): Promise<{ status: 'accepted'; tracking_id: string }> {
     this.assertLifecycleRequestsAllowed()
     this.assertManagementOnlyAllowed(params.module_id)
     this.assertAgentLifecycleAllowed(params.module_id)
     this.assertCoreLifecycleInput(params.module_id, params.entry_override, params.env)
     this.assertWorkspaceStartAllowed(params.module_id)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(params.module_id)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(params.module_id)
+    this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
     this.enqueueLifecycle(params.module_id, async () => {
@@ -1211,6 +1488,7 @@ export class ModuleManager {
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
     this.assertLifecycleRequestsAllowed()
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.revokeRuntimeBearer(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
@@ -1235,7 +1513,12 @@ export class ModuleManager {
     this.assertAgentLifecycleAllowed(params.module_id)
     this.assertCoreLifecycleInput(params.module_id, undefined, params.env)
     this.assertWorkspaceStartAllowed(params.module_id)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(params.module_id)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(params.module_id)
+    this.assertWorkspaceStartAllowed(params.module_id)
     const trackingId = generateId()
+    this.cancelInitialModuleStart(params.module_id)
     this.revokeRuntimeBearer(params.module_id)
     this.cancelAutoRestart(params.module_id)
 
@@ -4774,11 +5057,30 @@ export class ModuleManager {
     entryOverride?: string,
     envOverride?: Record<string, string>,
     validationPermit?: object,
-    restorationGuard?: WorkspaceModuleRestorationGuard
+    restorationGuard?: WorkspaceModuleRestorationGuard,
+    initial?: InitialModuleStart
   ): Promise<void> {
     this.assertManagementOnlyAllowed(moduleId)
     this.assertAgentLifecycleAllowed(moduleId)
     this.assertCoreLifecycleInput(moduleId, entryOverride, envOverride)
+    if (initial) {
+      try {
+        await waitForInitialModuleProtection({
+          signal: initial.controller.signal,
+          verify: () => {
+            this.assertLifecycleRequestsAllowed()
+            this.assertManagementOnlyAllowed(moduleId)
+            this.assertWorkspaceStartAllowed(moduleId)
+            if (this.initialModuleStarts.get(moduleId) !== initial || this.modules.get(moduleId) !== initial.runtime
+              || !initial.runtime.auto_start) throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Initial module start is no longer current')
+          },
+          assertReady: () => this.assertModuleExecutionReady(moduleId),
+          observe: () => this.observeExecutionProtection!(),
+        })
+      } finally {
+        if (this.initialModuleStarts.get(moduleId) === initial) this.initialModuleStarts.delete(moduleId)
+      }
+    } else if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
     await this.assertWorkspaceProcessStartAllowed(moduleId, validationPermit, restorationGuard)
     const runtime = this.modules.get(moduleId)
     if (!runtime) {
@@ -4855,6 +5157,10 @@ export class ModuleManager {
     }
 
     await this.assertWorkspaceProcessStartAllowed(moduleId, validationPermit, restorationGuard)
+    if (this.assertExecutionReady) await this.assertModuleExecutionReady(moduleId)
+    this.assertLifecycleRequestsAllowed()
+    this.assertManagementOnlyAllowed(moduleId)
+    this.assertWorkspaceProcessStartCurrent(moduleId, validationPermit, restorationGuard)
     runtime.status = 'starting'
     runtime.health_check_failures = 0
 
@@ -4915,10 +5221,9 @@ export class ModuleManager {
       ...(adminRpcPort && moduleId !== 'admin-web' ? { CRABOT_ADMIN_ENDPOINT: `http://localhost:${adminRpcPort}` } : {}),
       ...(moduleId === 'admin-web' ? { CRABOT_ADMIN_STARTUP_MODE: 'core-agent-cutover', CRABOT_ADMIN_CUTOVER_BEARER: (() => { const token = crypto.randomBytes(32).toString('base64url'); (runtime as ModuleRuntime & { _pendingCutover?: { token: string; child: ChildProcess; revoked: boolean } })._pendingCutover = { token, child: undefined as unknown as ChildProcess, revoked: false }; return token })() } : {}),
     }
-    if (moduleId !== 'admin-web') {
-      for (const key of Object.keys(childEnv)) {
-        if (['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(key.toUpperCase())) delete childEnv[key]
-      }
+    for (const key of Object.keys(childEnv)) {
+      const name = key.toUpperCase()
+      if (moduleId !== 'admin-web' && ['CRABOT_JWT_SECRET', 'CRABOT_ADMIN_PASSWORD', 'CRABOT_ADMIN_CUTOVER_BEARER'].includes(name)) delete childEnv[key]
     }
     delete childEnv.CRABOT_VOICE_RUNTIME_BEARER
     // Runtime credentials bind only the exact core Agent or voice child.
@@ -4941,6 +5246,8 @@ export class ModuleManager {
     let runtimeGate: { child: ChildProcess; ready(): Promise<unknown>; start(input: unknown): Promise<unknown>; observe(): Promise<unknown>; close(): void } | undefined
     let proc: ChildProcess
     try {
+      this.assertLifecycleRequestsAllowed()
+      this.assertManagementOnlyAllowed(moduleId)
       this.assertWorkspaceProcessStartCurrent(moduleId, validationPermit, restorationGuard)
       if (recoveryId) {
         runtimeGate = require('../../scripts/lib/workspace-runtime-gate.mjs').createWorkspaceRuntimeGate({ transport: pipe ? 'pipe' : ipc ? 'ipc' : undefined })
@@ -4987,7 +5294,7 @@ export class ModuleManager {
     const runtimePeer = ipc || pipe ? new RuntimeRpcPeer(pipe ? new MemoryPipeChannel(proc) : proc) : undefined
     if (runtimePeer) {
       this.runtimePeers.set(proc, runtimePeer)
-      runtimePeer.handle(async call => {
+      runtimePeer.handle(async (call, envelopeId) => {
         await admitted
         if (this.processes.get(moduleId) !== proc || this.childStates.get(proc)?.finalizeStarted) {
           throw new RuntimeRpcError('SERVICE_UNAVAILABLE', 'Caller runtime is no longer current')
@@ -4996,7 +5303,7 @@ export class ModuleManager {
           && (call.params as { module_id?: unknown })?.module_id !== moduleId) {
           throw new RuntimeRpcError('FORBIDDEN', 'Registration must belong to the calling runtime')
         }
-        return this.dispatchRuntimeCall(call)
+        return this.dispatchRuntimeCall(call, undefined, proc, envelopeId)
       })
     }
     let spawnError: Error | undefined
@@ -5102,6 +5409,12 @@ export class ModuleManager {
       logEnded: false,
     }
     this.childStates.set(proc, childState)
+    if (this.agentMcpBroker && (moduleId === 'crabot-agent' || moduleId === 'admin-web')) {
+      try {
+        const identity = require('../../scripts/lib/process-identity.cjs').inspectProcess(proc.pid)
+        if (identity?.parent === process.pid) childState.mcpIdentity = Object.freeze({ ...identity })
+      } catch { /* Missing native birth leaves the corresponding execution interface closed. */ }
+    }
     admitRuntime()
 
     // 处理输出：同时落盘 + 终端转发（dev/调试可见）
@@ -5430,6 +5743,14 @@ export class ModuleManager {
     const runtime = this.modules.get(state.moduleId)
     const bearer = this.runtimeBearers.get(state.moduleId)
     if (bearer && bearer.child === state.child) bearer.revoked = true
+    if (state.moduleId === 'admin-web') this.managedDesktopAdmin?.retireAdmin(state)
+    if (state.moduleId === 'crabot-agent') {
+      this.agentMcpBroker?.revokeDesktopPreparation(state)
+      this.agentMcpDomains?.revokeOwner(state)
+      this.agentScheduleBroker?.revokeOwner(state)
+      this.agentBuiltinShellBroker?.revokeOwner(state)
+      this.agentBuiltinFileBroker?.revokeOwner(state)
+    }
     const cutover = this.cutoverBearers.get(state.moduleId)
     if (cutover && cutover.child === state.child) cutover.revoked = true
 
@@ -5439,6 +5760,10 @@ export class ModuleManager {
         throw Object.assign(new Error('迁移期间模块意外退出，进程范围尚待核验。'), { code: 'CRABOT_WORKSPACE_MODULE_SCOPE' })
       }
       await this.ensureChildTreeTerminated(state)
+      if (state.moduleId === 'crabot-agent') {
+        this.agentMcpDomains?.retireOwner(state)
+        this.agentScheduleBroker?.retireOwner(state)
+      }
       await this.runtimeRegistry.removeRuntime(state.runtimeId)
       const isCurrent = this.processes.get(state.moduleId) === state.child
       if (!isCurrent || !runtime) return
@@ -5489,6 +5814,12 @@ export class ModuleManager {
     }
 
     if (this.workspaceRecoveryPaused(runtime.module_id)) return
+
+    if (this.assertExecutionReady) {
+      try { await this.assertModuleExecutionReady(runtime.module_id) }
+      catch { return }
+      if (this.isShuttingDown || this.workspaceRecoveryPaused(runtime.module_id)) return
+    }
 
     const decision = scheduleRestart(runtime.restart_history ?? { attempts: [] }, Date.now())
     runtime.restart_history = decision.next_history
@@ -5765,19 +6096,43 @@ export class ModuleManager {
         && (!this.managementOnly || m.module_id === 'admin-web'))
       .sort((a, b) => (a.module_id === 'crabot-agent' ? -1 : b.module_id === 'crabot-agent' ? 1 : a.start_priority - b.start_priority))
 
-    for (const module of autoStartModules) {
-      try {
-        const env: Record<string, string> = {}
-        if (module.module_id === 'crabot-agent') this.envOverrides.delete(module.module_id)
-        else this.envOverrides.set(module.module_id, env)
-        await this.enqueueLifecycle(
-          module.module_id,
-          () => this.startModuleProcess(module.module_id, undefined, env),
-        )
-        // 等待模块启动完成
-        await new Promise((resolve) => setTimeout(resolve, 1000))
-      } catch (error) {
-        console.error(`[ModuleManager] Failed to auto-start module ${module.module_id}:`, error)
+    // Register both fixed intents before waiting so a stop can cancel a later module too.
+    const starts = autoStartModules.map(module => {
+      const eligible = this.assertExecutionReady && this.observeExecutionProtection && !module.is_installed
+        && (module.module_id === 'crabot-agent' && module.module_type === 'agent'
+          || module.module_id === 'memory-default' && module.module_type === 'memory')
+        && this.config.modules.some(definition => definition.module_id === module.module_id && definition.module_type === module.module_type)
+      if (!eligible) return { module }
+      if (this.initialModuleStartsUsed.has(module.module_id)) return { module, skip: true }
+      this.initialModuleStartsUsed.add(module.module_id)
+      const initial = { runtime: module, controller: new AbortController() }
+      this.initialModuleStarts.set(module.module_id, initial)
+      return { module, initial }
+    })
+    try {
+      for (const { module, initial, skip } of starts) {
+        if (this.isShuttingDown) break
+        if (skip || initial?.controller.signal.aborted) continue
+        try {
+          const env: Record<string, string> = {}
+          if (module.module_id === 'crabot-agent') this.envOverrides.delete(module.module_id)
+          else this.envOverrides.set(module.module_id, env)
+          await this.enqueueLifecycle(
+            module.module_id,
+            () => this.startModuleProcess(module.module_id, undefined, env, undefined, undefined, initial),
+          )
+          // 等待模块启动完成
+          await new Promise((resolve) => setTimeout(resolve, 1000))
+        } catch (error) {
+          console.error(`[ModuleManager] Failed to auto-start module ${module.module_id}:`, error)
+        }
+      }
+    } finally {
+      for (const { module, initial } of starts) {
+        if (initial && this.initialModuleStarts.get(module.module_id) === initial) {
+          initial.controller.abort()
+          this.initialModuleStarts.delete(module.module_id)
+        }
       }
     }
 
@@ -5855,6 +6210,27 @@ export function filterChannelInheritedEnv(env: NodeJS.ProcessEnv): Record<string
     }
   }
   return filtered
+}
+
+/** Resolves the personal/development execution readiness check used by Core's verify_execution_ready handler. */
+export function resolvePersonalExecutionReadyCheck(
+  crabotRoot: string,
+  dataDir: string,
+  deps: {
+    selectedHostInstallation?: (root: string, dir: string) => unknown
+    isDevelopmentTree?: (root: string) => boolean
+  } = {},
+): (() => Promise<void>) | undefined {
+  const isSelected = deps.selectedHostInstallation
+    ?? ((root: string, dir: string) => require('../../scripts/lib/system-host-execution.cjs').selectedHostInstallation(root, dir))
+  const isDev = deps.isDevelopmentTree
+    ?? ((root: string) => require('../../scripts/lib/development-environment.mjs').isDevelopmentTree(root))
+  if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) return undefined
+  return async () => {
+    if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) {
+      throw new Error('当前个人安装无法核验。')
+    }
+  }
 }
 
 // 默认导出

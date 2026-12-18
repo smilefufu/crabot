@@ -43,6 +43,8 @@ export const MCPServerList: React.FC = () => {
   const toast = useToast()
   const [servers, setServers] = useState<MCPServerRegistryEntry[]>([])
   const [loading, setLoading] = useState(true)
+  const [pausedServers, setPausedServers] = useState<string[] | null>(null)
+  const [reconnectingId, setReconnectingId] = useState<string | null>(null)
   const [desktop, setDesktop] = useState<ComputerUseSetupStatus | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -59,8 +61,9 @@ export const MCPServerList: React.FC = () => {
   const load = async () => {
     try {
       setLoading(true)
-      const next = await mcpService.list()
+      const [next, callStatus] = await Promise.all([mcpService.list(), mcpService.callStatus().catch(() => null)])
       setServers(next)
+      setPausedServers(callStatus?.paused_server_ids ?? null)
       if (next.some(server => server.name === 'computer-use')) setDesktop(await computerUseService.status().catch(() => null))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '加载失败')
@@ -199,14 +202,39 @@ export const MCPServerList: React.FC = () => {
     }
   }
 
+  const reconnect = async (server: MCPServerRegistryEntry) => {
+    if (reconnectingId || !window.confirm(`重新连接 ${server.name} 会中断此服务正在处理的调用，原任务结果可能需要手动核对。继续吗？`)) return
+    setReconnectingId(server.id)
+    try {
+      const result = await mcpService.restart(server.id)
+      if (result.restarted && result.status === 'connected') {
+        toast.success('已重新连接，可以发起新的工具调用')
+        await load()
+      } else {
+        toast.error(result.error ?? '重新连接失败，请检查此服务后重试')
+      }
+    } catch {
+      toast.error('暂未能确认重新连接成功，请刷新状态后再试')
+    } finally {
+      setReconnectingId(null)
+    }
+  }
+
   if (loading) return <MainLayout><Loading /></MainLayout>
 
   return (
     <MainLayout>
       <header className="page-header">
         <h1 className="page-header__title">工具与应用</h1>
-        <Button variant="primary" onClick={openCreate}>添加 MCP Server</Button>
+        <div className="page-header__actions">
+          <Button variant="secondary" disabled={reconnectingId !== null} onClick={() => void load()}>刷新状态</Button>
+          <Button variant="primary" onClick={openCreate}>添加 MCP Server</Button>
+        </div>
       </header>
+
+      {pausedServers === null && servers.length > 0 && (
+        <p className="mcp-row__desc" role="status">暂未取得工具调用状态，可刷新核验。</p>
+      )}
 
       {showForm && (
         <div className="mcp-form-wrapper">
@@ -352,8 +380,17 @@ export const MCPServerList: React.FC = () => {
                   {s.description && (
                     <div className="mcp-row__desc">{s.description}</div>
                   )}
+                  {s.enabled && pausedServers?.includes(s.id) && (
+                    <p className="mcp-row__desc" role="status">原调用是否结束尚未确认，已暂停此服务的新调用。</p>
+                  )}
                 </div>
                 <div className="mcp-row__actions">
+                  {s.enabled && pausedServers?.includes(s.id) && (
+                    <Button variant="secondary" size="sm" aria-busy={reconnectingId === s.id}
+                      disabled={reconnectingId !== null} onClick={() => void reconnect(s)}>
+                      {reconnectingId === s.id ? '正在重新连接…' : '重新连接'}
+                    </Button>
+                  )}
                   {s.can_disable && (
                     <Button variant="secondary" size="sm" onClick={() => handleToggle(s)}>
                       {s.enabled ? '禁用' : '启用'}

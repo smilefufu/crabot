@@ -21,6 +21,7 @@ test('Mac GUI and owning bundled CLI resolve the same external data without copy
   assert.equal(readFileSync(join(f.dataDir, 'retained'), 'utf8'), 'business')
   assert.throws(() => binding.applyMacAppEnvironment(f.core, { home: f.home, env: { DATA_DIR: f.home } }), /冲突/)
 })
+
 test('source CLI ignores the Mac locator, including a broken locator', mac, t => {
   const f = fixture(t); binding.writeMacAppBinding(f)
   writeFileSync(binding.bindingFile(f.home), 'broken')

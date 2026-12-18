@@ -17,6 +17,7 @@ vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { McpConnector } from '../src/agent/mcp-connector.js'
 import type { MCPServerConfig } from '../src/types.js'
+const ownedStdio = async () => ({ start: async () => {}, send: async () => {}, close: async () => {} })
 
 function createMockClient(tools: Array<{ name: string; description?: string; inputSchema?: object }>) {
   const callToolSpy = vi.fn().mockResolvedValue({
@@ -51,7 +52,7 @@ describe('McpConnector tool_defaults', () => {
       { name: 'fetch', description: 'Fetch a URL' },
     ])
 
-    const connector = new McpConnector()
+    const connector = new McpConnector(ownedStdio)
     const config: MCPServerConfig = {
       name: 'scrapling',
       command: 'scrapling',
@@ -80,7 +81,7 @@ describe('McpConnector tool_defaults', () => {
       { name: 'fetch', description: 'Fetch a URL' },
     ])
 
-    const connector = new McpConnector()
+    const connector = new McpConnector(ownedStdio)
     const config: MCPServerConfig = {
       name: 'scrapling',
       command: 'scrapling',
@@ -107,7 +108,7 @@ describe('McpConnector tool_defaults', () => {
       { name: 'get', description: 'HTTP GET' },
     ])
 
-    const connector = new McpConnector()
+    const connector = new McpConnector(ownedStdio)
     const config: MCPServerConfig = {
       name: 'scrapling',
       command: 'scrapling',
@@ -134,7 +135,7 @@ describe('McpConnector tool_defaults', () => {
       { name: 'fetch', description: 'Fetch a URL' },
     ])
 
-    const connector = new McpConnector()
+    const connector = new McpConnector(ownedStdio)
     const config: MCPServerConfig = {
       name: 'scrapling',
       command: 'scrapling',

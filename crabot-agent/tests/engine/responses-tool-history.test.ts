@@ -160,6 +160,20 @@ describe('Responses tool history', () => {
     expect(fetch).toHaveBeenCalledTimes(1)
   })
 
+  it.each(['openai', 'openai-responses'] as const)('blocks a %s retry if execution protection failed after HTTP 502', async format => {
+    const fetch = vi.fn().mockResolvedValueOnce(new Response('busy', { status: 502 })).mockResolvedValueOnce(success())
+    vi.stubGlobal('fetch', fetch)
+    let ready = true
+    await expect(callNonStreaming(createAdapter({ ...config, format }), {
+      ...history(),
+      onRetry: () => { ready = false },
+      assertExecutionProtectionReady: async () => { if (!ready) throw new Error('backend unavailable') },
+    })).rejects.toMatchObject({ name: 'ExecutionProtectionError', code: 'SERVICE_UNAVAILABLE' })
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+      config.endpoint + (format === 'openai' ? '/chat/completions' : '/responses'),
+    ])
+  })
+
   it('does not switch protocols on an SSE error or mistake a non-JSON body for JSON', async () => {
     const body = JSON.stringify({ error: { type: 'invalid_request_error', status: 400, message: rejection } })
     const fetch = vi.fn()

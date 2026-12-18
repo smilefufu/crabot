@@ -103,7 +103,14 @@ if (command === '_system-service') {
 } else if (bootstrapCommands.has(command)) {
   const scriptPath = resolve(__dirname, `scripts/${command}.mjs`)
   if (existsSync(scriptPath)) {
-    await importPath(scriptPath)
+    try {
+      await importPath(scriptPath)
+    } catch (error) {
+      if (command === 'start' && cliInstallation?.scope === 'user' && error?.code === 'CRABOT_CORE_INTEGRITY') {
+        error.message += '\n请保留数据目录，确认 Crabot 已停止后，用同版本的完整安装包修复原安装。\n运行 crabot start -d 重试，再用 crabot status 查看沙盒状态。若仍未就绪，请到管理后台「执行保护」查看原因。'
+      }
+      throw error
+    }
   } else {
     console.error(`Bootstrap command "${command}" not yet available in cli.mjs.`)
     process.exit(1)

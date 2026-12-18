@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { ChatManager } from './chat-manager.js'
 import { MediaStore } from './media-store.js'
+import { EXECUTION_PROTECTION_UNAVAILABLE, RpcError } from 'crabot-shared'
 
 const managers: ChatManager[] = []
 const directories: string[] = []
@@ -13,10 +14,11 @@ afterEach(async () => {
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true })
 })
 
-async function manager(directory: string, call: (port: number, method: string, params: any) => Promise<unknown>) {
+async function manager(directory: string, call: (port: number, method: string, params: any) => Promise<unknown>,
+  verify?: () => Promise<void>) {
   const media = new MediaStore(directory); await media.init()
   const result = new ChatManager(directory, { callSensitive: call } as never, async () => 42,
-    'outbox-test-secret', async () => ({ sub: 'admin' }), media)
+    'outbox-test-secret', async () => ({ sub: 'admin' }), media, verify)
   managers.push(result); await result.loadData()
   return result
 }
@@ -64,4 +66,28 @@ it('a fifth unknown transport outcome stays pending, retries in-process, and rec
   expect(JSON.parse(await readFile(path.join(directory, 'chat-request-index.json'), 'utf8'))[0].status).toBe('pending')
   accept()
   await vi.waitFor(async () => { await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' }) })
+})
+
+
+it.each(['Core', 'Agent'])('retains a definite %s refusal and does not recover it as a pending input', async deniedBy => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'crabot-blocked-outbox-'))
+  directories.push(directory)
+  const unavailable = new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, 'fixture blocked')
+  const reject = vi.fn(async () => { throw unavailable })
+  const verify = vi.fn(async () => {})
+  if (deniedBy === 'Core') verify.mockResolvedValueOnce(undefined).mockRejectedValueOnce(unavailable)
+  const first = await manager(directory, reject, verify)
+  const input = { request_id: 'blocked', text: 'one explicit request', files: [] }
+  const admitted = await first.handleInboundMessage(input, 'fixture-token')
+  const file = path.join(directory, 'chat-inbound-dispatch-journal/blocked.json')
+  await vi.waitFor(async () => expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject({
+    status: 'execution_protection_blocked', attempt: deniedBy === 'Core' ? 0 : 1,
+  }))
+  expect(reject).toHaveBeenCalledTimes(deniedBy === 'Core' ? 0 : 1)
+  first.close()
+  const dispatch = vi.fn(async () => ({}))
+  const restored = await manager(directory, dispatch)
+  await restored.reconcileInboundDispatches()
+  expect((await restored.handleInboundMessage(input, 'fixture-token')).message.message_id).toBe(admitted.message.message_id)
+  expect(dispatch).not.toHaveBeenCalled()
 })

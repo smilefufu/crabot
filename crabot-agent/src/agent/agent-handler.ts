@@ -371,7 +371,9 @@ export class AgentHandler {
     this.bgRegistry = options?.bgRegistry ?? new BgEntityRegistry()
     this.bgShellWatchdog = new BgShellWatchdog({
       registry: this.bgRegistry,
-      killShell: (record) => killShellTree(record),
+      killShell: (record) => {
+        if (record.managed_domain === undefined) killShellTree(record)
+      },
       onGovernanceTerminated: (info) => {
         void this.routeShellExit(info).catch((error) => console.error('[AgentHandler] governance shell notification failed:', error))
       },
@@ -415,7 +417,7 @@ export class AgentHandler {
         // 分支在重启后按原 query receipt 失败收口，不能重新接管其后台任务继续执行。
         for (const shell of aliveShells) {
           if (shell.owner.incarnation_id) {
-            killShellTree(shell)
+            if (shell.managed_domain === undefined) killShellTree(shell)
           } else {
             this.bgShellWatchdog.watch(shell)
           }
@@ -784,7 +786,8 @@ export class AgentHandler {
       if (entity.type === 'shell' && entity.owner.worker_id === workerId && entity.owner.incarnation_id === incarnationId) {
         // 发停止信号；真实 exit/reaper 更新状态，不能把请求停止当作已经退出。
         this.bgShellWatchdog.unwatch(entity.entity_id)
-        killShellTree(entity)
+        if (entity.managed_domain !== undefined) await this.bgRegistry.stopManagedShell(entity)
+        else killShellTree(entity)
       }
     }
   }
@@ -1370,6 +1373,10 @@ export class AgentHandler {
       if (rec.status !== 'running') return { ok: false, message: `Already ${rec.status}` }
       if (rec.type !== 'shell') return { ok: false, message: 'Mismatched type' }
       this.bgShellWatchdog.unwatch(entity_id)
+      if (rec.managed_domain !== undefined) {
+        const stopped = await this.bgRegistry.stopManagedShell(rec)
+        return stopped ? { ok: true } : { ok: false, message: '原受管 Bash 工作域尚未确认停止，请在管理后台检查执行保护状态。' }
+      }
       killShellTree(rec)
       await this.bgRegistry.update(entity_id, {
         status: 'killed',

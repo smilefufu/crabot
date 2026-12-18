@@ -13,10 +13,17 @@ const RUNNERS = {
 // Windows shell 调用见 source.mjs 的注释。这里 args 含路径（scriptPath/dataDir），
 // 可能带空格，必须用双引号包裹。
 const quoteWin = (s) => (/\s/.test(s) ? `"${s}"` : s)
+const diagnosticTail = text => {
+  const bytes = Buffer.from(text)
+  let start = Math.max(0, bytes.length - 1024 * 1024)
+  while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++
+  return bytes.subarray(start).toString('utf8')
+}
 
 export async function runScript(scriptPath, dataDir, options = {}) {
-  const { root, env: sourceEnv = process.env, outputFd, ...context } = options ?? {}
+  const { root, env: sourceEnv = process.env, outputFd, onOutput, ...context } = options ?? {}
   if (outputFd !== undefined && (!Number.isInteger(outputFd) || outputFd < 0)) throw new Error('Invalid migration output descriptor')
+  if (onOutput !== undefined && (typeof onOutput !== 'function' || outputFd !== undefined)) throw new Error('Invalid migration output observer')
   const ext = extname(scriptPath)
   const runner = RUNNERS[ext]
   if (!runner) {
@@ -65,17 +72,20 @@ export async function runScript(scriptPath, dataDir, options = {}) {
       : spawn(cmd, args, { cwd, env, stdio })
     let stdout = ''
     let stderr = ''
+    if (onOutput) { proc.stdout?.setEncoding('utf8');proc.stderr?.setEncoding('utf8') }
     proc.stdout?.on('data', (chunk) => {
       const s = chunk.toString()
-      stdout += s
-      process.stdout.write(s)
+      stdout = onOutput ? diagnosticTail(stdout + s) : stdout + s
+      if (onOutput) onOutput('stdout', s)
+      else process.stdout.write(s)
     })
     proc.stderr?.on('data', (chunk) => {
       const s = chunk.toString()
-      stderr += s
-      process.stderr.write(s)
+      stderr = onOutput ? diagnosticTail(stderr + s) : stderr + s
+      if (onOutput) onOutput('stderr', s)
+      else process.stderr.write(s)
     })
-    proc.on('error', reject)
-    proc.on('exit', (code) => resolve({ exitCode: code ?? 1, stdout, stderr }))
+    proc.on('error', error => { onOutput?.('stderr', (error.code ?? 'UNKNOWN') + ': ' + error.message + '\n');reject(error) })
+    proc.on(onOutput ? 'close' : 'exit', (code) => resolve({ exitCode: code ?? 1, stdout, stderr }))
   })
 }

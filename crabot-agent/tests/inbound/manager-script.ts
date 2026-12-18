@@ -21,6 +21,13 @@ export interface ManagerScript {
   readonly streams: LLMStreamParams[]
 }
 
+export function memoryTurns() {
+  return [
+    [{ type: 'tool_use', id: 'load-memory', name: 'load_tool_family', input: { family: 'memory' } }],
+    [searchMemoryBlock()],
+  ]
+}
+
 /**
  * 按脚本吐 content block 的 manager LLM。
  *

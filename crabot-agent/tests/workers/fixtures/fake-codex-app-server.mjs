@@ -153,7 +153,9 @@ rl.on('line', (line) => {
       send({ id: message.id, result: { thread: {} } })
       return
     }
-    send({ id: message.id, result: { thread: { id: forkThreadId } } })
+    const sandbox = process.env.FAKE_FORK_SANDBOX
+    send({ id: message.id, result: { thread: { id: forkThreadId },
+      ...(sandbox && sandbox !== 'missing' ? { sandbox: { type: sandbox }, cwd: process.env.FAKE_FORK_CWD ?? process.cwd() } : {}) } })
     return
   }
   if (message.method === 'turn/start') {

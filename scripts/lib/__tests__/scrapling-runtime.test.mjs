@@ -7,18 +7,20 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import runtime from '../scrapling-runtime.cjs'
+import host from '../system-host-execution.cjs'
 import { prepareRuntime, runBounded } from '../scrapling-prepare.mjs'
 const repo = new URL('../../../', import.meta.url)
 async function fixture() {
   const root = await fs.mkdtemp(join(tmpdir(), 'scrapling-runtime-'))
   await fs.cp(new URL('scripts/scrapling/', repo), join(root, 'scripts/scrapling'), { recursive: true })
   await fs.mkdir(join(root, 'scripts/lib'), { recursive: true })
-  for (const name of ['scrapling-runtime.cjs', 'scrapling-prepare.mjs']) await fs.copyFile(new URL(`scripts/lib/${name}`, repo), join(root, 'scripts/lib', name))
+  for (const name of ['scrapling-runtime.cjs', 'scrapling-prepare.mjs', 'scrapling-python-cache.mjs']) await fs.copyFile(new URL(`scripts/lib/${name}`, repo), join(root, 'scripts/lib', name))
   return root
 }
 async function builder(root, directory) {
   const files = {}
-  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py']) {
+  await fs.mkdir(join(directory, 'packages'))
+  for (const name of ['python-launcher', 'node-launcher', 'chromium-launcher', 'server.py', 'packages/crabot_managed_display.py', 'packages/crabot_managed_desktop_stdio.py']) {
     const body = Buffer.from(name)
     await fs.writeFile(join(directory, name), body)
     files[name] = { size: body.length, sha256: createHash('sha256').update(body).digest('hex') }
@@ -26,7 +28,7 @@ async function builder(root, directory) {
   await fs.writeFile(join(directory, 'inventory.json'), JSON.stringify({ files, command: 'python-launcher', node: 'node-launcher', browser: 'chromium-launcher' }))
 }
 const entry = { name: 'scrapling', is_builtin: true, enabled: true, command: 'scrapling', args: ['mcp'] }
-test('sealed runtime relocates; custom commands and nonbuiltin names preserve their exact config', async () => {
+test('sealed runtime relocates; custom commands and nonbuiltin names preserve their exact config', async t => {
   const root = await fixture()
   const moved = root + '-moved'
   try {
@@ -38,10 +40,20 @@ test('sealed runtime relocates; custom commands and nonbuiltin names preserve th
     assert.deepEqual(parsed.args.slice(0, 2), ['-I', '-B'])
     assert.equal(parsed.id, config.id)
     assert.equal(parsed.env.CUSTOM, 'kept')
+    const selection = t.mock.method(host, 'requiresManagedWork', () => true)
+    const system = runtime.resolveScraplingConfig(moved, join(moved, 'instance'), entry, config)
+    assert.equal(system.env.CRABOT_SCRAPLING_SYSTEM, '1')
+    assert.equal(system.command, parsed.command)
+    selection.mock.restore()
     assert.equal(parsed.env.BROWSER_CDP_URL, undefined)
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, is_builtin: false }, config), config)
     assert.equal(runtime.resolveScraplingConfig(moved, '', { ...entry, args: ['mcp', '--http'] }, config), config)
     const warm = await prepareRuntime(moved, { builder: () => { throw Error('must not download') } })
+    const display = join(warm.directory, 'packages/crabot_managed_display.py')
+    const source = await fs.readFile(display)
+    await fs.writeFile(display, Buffer.alloc(source.length))
+    assert.throws(() => runtime.loadRuntime(moved), /checksum.*crabot_managed_display/)
+    await fs.writeFile(display, source)
     await fs.writeFile(join(warm.directory, 'node-launcher'), 'damaged')
     assert.throws(() => runtime.loadRuntime(moved, { full: true }), /damaged|checksum/)
   } finally { await fs.rm(root, { recursive: true, force: true }); await fs.rm(moved, { recursive: true, force: true }) }

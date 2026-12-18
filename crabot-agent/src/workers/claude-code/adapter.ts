@@ -1,5 +1,6 @@
-import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type WorkspaceHistoryReader } from '../relocated-native-history.js'
-import type { WorkspaceRelocationIncarnation } from 'crabot-shared'
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
+import { workspaceHistoryFor, nativeHistorySource, readNativeHistoryText, nativeHistoryDirectory, type NativeHistorySource, type OriginalNativeHistoryReader, type WorkspaceHistoryReader } from '../relocated-native-history.js'
+import { RuntimeRpcError, type WorkspaceRelocationIncarnation } from 'crabot-shared'
 import { captureMetadataNativeProcesses } from '../cold-native-processes.js'
 import { captureHeadlessNativeProcesses } from '../headless-native-processes.js'
 import { nativeRuntimeRoot, nativeEventChannel, nativeEventSource, runtimeWorkspace, verifyNativeBinding, verifyPrivateNativeRuntime, verifyNativeRuntimeMetadata } from '../provision/native-runtime.js'
@@ -36,7 +37,7 @@ import { randomUUID } from 'crypto'
 import { homedir } from 'os'
 import { execFile, spawn, type ChildProcess } from 'child_process'
 import { promisify } from 'util'
-import { TmuxDriver, type PaneSnapshot } from '../tmux/driver.js'
+import { TmuxDriver, privateWorkerStart, type PaneSnapshot } from '../tmux/driver.js'
 import { commitInput, waitForPaneChange, type InputCommitDiagnostic, type InputMode } from '../tmux/input-commit.js'
 import { parseRawControlKeys } from '../tmux/raw-control.js'
 import { DEFAULT_PASTE_READY_TIMEOUT_MS, waitForPasteReady } from '../tmux/paste-ready.js'
@@ -49,6 +50,8 @@ import type { TerminalInteraction } from '../tmux/terminal-interaction.js'
 import { AsyncMutex } from '../async-mutex.js'
 import { writeMetaAtomic, maxSeqOnDisk, latestModifiedMs } from '../meta-store.js'
 import { buildChildEnv } from '../../core/runtime-env.js'
+import { assertHostExecutionAllowed, installedPersonalExecutionPlatform } from '../../engine/execution-protection.js'
+import { assertOriginalExternalStop } from '../execution-policy.js'
 import { resolveNativeShellPath } from '../../utils/resolve-bash-path.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import { workspaceGitBridgeEnv } from '../workspace-git-capability.js'
@@ -156,11 +159,51 @@ const MCP_CONFIG_IGNORE_ENTRIES = [
   // writeSensitiveFileAtomic(`.mcp.json`) 的同目录 crash residue：`..mcp.json.tmp-<uuid>`。
   `/..mcp.json.tmp-*`,
 ] as const
-/** 只允许 provision 生成的 task-scoped MCP，禁止与宿主 user/local scope 求并集。 */
-const STRICT_MCP_CONFIG_ARGS = `--mcp-config ${MCP_CONFIG_FILE} --strict-mcp-config`
-function privateConfigArgs(workspace: Workspace): string {
-  if (!workspace.runtime_root) return STRICT_MCP_CONFIG_ARGS
-  return `--mcp-config ${shQuote(join(workspace.runtime_root, MCP_CONFIG_FILE))} --strict-mcp-config --settings ${shQuote(join(workspace.runtime_root, '.claude/settings.json'))} --plugin-dir ${shQuote(join(workspace.runtime_root, 'claude-plugin'))}`
+function checkPersonalClaudeSandbox(workspace?: Workspace): boolean {
+  const platform = installedPersonalExecutionPlatform()
+  if (!platform) return false
+  if (platform === 'win32') {
+    throw new RuntimeRpcError('NOT_READY', '当前 Windows 安装无法用 Claude Code 的 Bash 沙盒运行任务。该沙盒需要 WSL2，请使用内置 Worker。')
+  }
+  if (workspace && (!workspace.workspace_id || !workspace.runtime_root)) {
+    throw new WorkerImplUnavailableError('个人 Claude Code 缺少已核验的私有运行目录。')
+  }
+  return true
+}
+
+function claudeWorkerSettings(workspace: Workspace, personal: boolean) {
+  const channel = nativeEventChannel(workspace, '.claude')
+  return {
+    hooks: {
+      Stop: [{ hooks: [{ type: 'command', command: channel.hookCommand('stop') }] }],
+      Notification: [{ hooks: [{ type: 'command', command: channel.hookCommand('notification') }] }],
+    },
+    permissions: { defaultMode: 'auto' },
+    ...(personal ? { sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, autoAllowBashIfSandboxed: false } } : {}),
+  }
+}
+
+/** All native entry points use the same original workspace, task MCPs and permission policy. */
+export function claudeWorkerConfigArgs(workspace: Workspace): string[] {
+  const personal = checkPersonalClaudeSandbox(workspace)
+  const runtime = workspace.runtime_root
+  const args = ['--mcp-config', runtime ? join(runtime, MCP_CONFIG_FILE) : MCP_CONFIG_FILE, '--strict-mcp-config']
+  if (runtime) {
+    // A personal Worker cannot inherit a command exclusion or a weaker sandbox from a project or user file.
+    const settings = personal ? JSON.stringify(claudeWorkerSettings(workspace, true)) : join(runtime, '.claude/settings.json')
+    args.push('--settings', settings, '--plugin-dir', join(runtime, 'claude-plugin'))
+    if (personal) args.push('--setting-sources', '')
+  }
+  return args
+}
+
+function interactiveClaudeCommand(binary: string, workspace: Workspace, direct: boolean, session: string, resume = false) {
+  const config = claudeWorkerConfigArgs(workspace)
+  const instructions = workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace))
+  const permission = ['--permission-mode', 'auto']
+  const suffix = resume ? [...permission, '--resume', direct ? session : shQuote(session)] : ['--session-id', session, ...permission]
+  if (direct) return { argv: [binary, ...config, '--append-system-prompt', instructions, ...suffix] }
+  return { command: [binary, ...config.map(shQuote), '--append-system-prompt', shQuote(instructions), ...suffix].join(' ') }
 }
 
 /** 防止含凭据的 project MCP 配置被 worker 的普通 `git add -A` 带进仓库。 */
@@ -357,6 +400,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     private readonly deps: {
       readonly dataDir: string
       readonly readWorkspaceHistory?: WorkspaceHistoryReader
+      readonly readOriginalNativeHistory?: OriginalNativeHistoryReader
       readonly claudeBin?: string
       readonly tmux?: TmuxDriver
       /** cc trace 文件根目录,默认 ~/.claude/projects;detect() 的 activated 检查也复用它
@@ -404,11 +448,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
    * 裸命令会 PATH 命中全局安装，违反「不得静默使用全局 binary」）。
    * resolver 未注入仅存在于单元测试 fixture。
    */
-  private async resolveBinForCommand(): Promise<string | undefined> {
+  private async resolveBinForCommand(raw = false): Promise<string | undefined> {
     if (!this.resolveUserLevelBinary) return this.claudeBin
     const resolved = await this.resolveUserLevelBinary()
     this.lastGlobalDetected = resolved.global_detected
-    return resolved.binary ? shQuote(resolved.binary) : undefined
+    return resolved.binary && (raw ? resolved.binary : shQuote(resolved.binary))
   }
 
   /** P6-B §6：静态 translator 声明，不按 detect 版本筛选。 */
@@ -417,6 +461,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   }
 
   async detect(): Promise<DetectResult> {
+    try { assertHostExecutionAllowed() } catch {
+      return { installed: false, activated: false, detail: '该外部执行器的宿主运行条件未通过保护检查' }
+    }
     // 只认用户级安装；全局安装忽略（报 global_detected 提示，不静默使用）。
     const binary = await this.resolveBinForCommand()
     if (!binary) {
@@ -424,6 +471,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     }
     let versionOutput: string
     try {
+      assertHostExecutionAllowed()
       const { stdout } = await execFileAsync(resolveNativeShellPath(), ['-c', `${binary} --version`], { env: buildChildEnv(), windowsHide: true })
       versionOutput = stdout.trim()
     } catch (err) {
@@ -464,7 +512,10 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async preflightProvision(ws: Workspace, _caps: CapabilityBundle): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(ws)
     await verifyPrivateNativeRuntime(ws)
+    assertHostExecutionAllowed()
     if (!ws.runtime_root) await assertWorkspaceFilesUntracked(ws.root, [MCP_CONFIG_FILE], 'ClaudeCodeAdapter.provision')
   }
 
@@ -473,22 +524,18 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const provisionRoot = nativeRuntimeRoot(ws), claudeDir = join(provisionRoot, '.claude')
     // 先做无副作用 tracked-target 检查，再确保普通 git add 不会收录凭据。
     await this.preflightProvision(ws, caps)
+    assertHostExecutionAllowed()
     if (!ws.runtime_root) await ensureMcpConfigIgnored(ws.root)
     // hook 写入目录必须先 mkdir——printf >> 对缺目录静默失败(Task 2 评审裁决)。
     await fs.mkdir(claudeDir, { recursive: true })
 
-    const channel = nativeEventChannel(ws, '.claude')
-    const settings = {
-      hooks: {
-        Stop: [{ hooks: [{ type: 'command', command: channel.hookCommand('stop') }] }],
-        Notification: [{ hooks: [{ type: 'command', command: channel.hookCommand('notification') }] }],
-      },
-      permissions: { defaultMode: 'auto' },
-    }
-    await fs.writeFile(join(claudeDir, 'settings.json'), JSON.stringify(settings, null, 2) + '\n', 'utf-8')
+    const personal = checkPersonalClaudeSandbox(ws)
+    const settings = JSON.stringify(claudeWorkerSettings(ws, personal), null, 2) + '\n'
+    if (personal) await writeSensitiveFileAtomic(join(claudeDir, 'settings.json'), settings)
+    else await fs.writeFile(join(claudeDir, 'settings.json'), settings, 'utf-8')
 
     const mcpServers = caps.mcp_servers as unknown as ProvisionSources['mcpServers']
-    await this.preAcceptStartupDialogs(ws.root, mcpServers.map((s) => s.name))
+    if (!personal) await this.preAcceptStartupDialogs(ws.root, mcpServers.map((s) => s.name))
 
     if (ws.runtime_root) {
       const plugin = join(provisionRoot, 'claude-plugin')
@@ -654,6 +701,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     let keysSent = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendKeys(runtime.sessionName, [...keys])
       keysSent = true
       let snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -730,6 +778,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     let submitted = false
     try {
       const before = await this.capture(runtime)
+      assertHostExecutionAllowed()
       await this.tmux.sendText(runtime.sessionName, text)
       submitted = true
       const snapshot = await waitForPaneChange(() => this.capture(runtime), before.text)
@@ -814,6 +863,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
               input_text_length: value.length,
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.pasteText(runtime.sessionName, value)
               pasted = true
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'paste_returned', {
@@ -839,6 +889,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
               key: 'Enter',
             })
             try {
+              assertHostExecutionAllowed()
               await this.tmux.sendKeys(runtime.sessionName, ['Enter'])
               await appendTmuxControlDiagnostic(controlDiagnosticPath(runtime), 'submit_returned', {
                 worker_id: runtime.worker_id,
@@ -938,6 +989,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async spawn(spec: SpawnSpec): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(spec.workspace)
     await verifyPrivateNativeRuntime(spec.workspace)
     const seq = 1
     const sessionId = randomUUID()
@@ -952,9 +1005,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const sessionName = `crabot-w-${spec.worker_id}-${seq}`
     // P6-B：managed active binary 优先（与 detect 同顺序）——「install→verify→派活跑的是
     // 不同 binary」的版本错配/command not found 由此杜绝。
-    const spawnBin = await this.resolveBinForCommand()
+    const direct = privateWorkerStart({ ...spec.connection_env, ...spec.execution_env })
+    const spawnBin = await this.resolveBinForCommand(direct)
     if (!spawnBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.spawn: no user-level claude installation`)
-    const command = `${spawnBin} ${privateConfigArgs(spec.workspace)} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(spec.workspace)))} --session-id ${sessionId} --permission-mode auto`
     const eventChannel = nativeEventChannel(spec.workspace, '.claude')
     const eventWatchOffset = await eventChannel.endOffset()
     const stopBaseline = await this.initialStopBaseline(eventChannel)
@@ -964,7 +1017,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const controlEndpoint = await this.tmux.newSession({
       name: sessionName,
       cwd: spec.workspace.root,
-      command,
+      ...interactiveClaudeCommand(spawnBin, spec.workspace, direct, sessionId),
       env: { ...spec.connection_env, ...await workspaceGitBridgeEnv(dir, seq, spec.workspace_git), ...spec.execution_env,
         ...(spec.workspace.runtime_root ? { [EVENTS_FILE_ENV]: eventsFilePath(spec.workspace) } : {}) },
       control_log_path: controlDiagnosticPath({ dir, seq }),
@@ -986,7 +1039,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       controlState: { kind: 'running' },
       stopBaseline,
       killed: false,
-      connectionEnv: spec.connection_env,
+      connectionEnv: currentWorkerLaunch() ? undefined : spec.connection_env,
     }
 
     await writeMetaAtomic(dir, seq, { seq, state: 'running', session_id: sessionId, workspace_root: spec.workspace.root, ...runtimeMeta(runtime) })
@@ -1033,6 +1086,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(opts?.workspace)
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
 
@@ -1087,9 +1142,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       // resume 显式重复 --permission-mode auto，不能只依赖 workspace settings。session_ref 是 cc
       // 侧的会话 uuid，沿用不变。拼接时用 shQuote 转义 session_ref,防止 shell 注入(双层防御:
       // 入口已校验 UUID 格式,拼接时再加引号转义,提高防御深度)。
-      const resumeBin = await this.resolveBinForCommand()
+      const direct = privateWorkerStart({ ...opts?.connection_env, ...opts?.execution_env })
+      const resumeBin = await this.resolveBinForCommand(direct)
       if (!resumeBin) throw new WorkerImplUnavailableError(`ClaudeCodeAdapter.resume: no user-level claude installation`)
-      const command = `${resumeBin} ${privateConfigArgs(workspace)} --append-system-prompt ${shQuote(workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace)))} --permission-mode auto --resume ${shQuote(prev.session_ref)}`
 
       // 锁纪律与 spawn 一致:tmux newSession 成功之后才落 meta(running)+注册 runtime。
       const eventChannel = nativeEventChannel(workspace, '.claude')
@@ -1098,7 +1153,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       const controlEndpoint = await this.tmux.newSession({
         name: sessionName,
         cwd: prevRuntime.workspaceRoot,
-        command,
+        ...interactiveClaudeCommand(resumeBin, workspace, direct, prev.session_ref, true),
         env: { ...opts?.connection_env, ...await workspaceGitBridgeEnv(dir, seq, opts?.workspace_git), ...opts?.execution_env,
           ...(prevRuntime.runtimeRoot ? { [EVENTS_FILE_ENV]: eventsFilePath(workspace) } : {}) },
         control_log_path: controlDiagnosticPath({ dir, seq }),
@@ -1120,7 +1175,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         // 复用上一化身的 workspace ⇒ 事件文件里已有它留下的 stop 事件,基线必须现读现算。
         stopBaseline,
         killed: false,
-        connectionEnv: opts?.connection_env,
+        connectionEnv: currentWorkerLaunch() ? undefined : opts?.connection_env,
       }
 
       await writeMetaAtomic(dir, seq, { seq, state: 'running', session_id: prev.session_ref, workspace_root: prevRuntime.workspaceRoot, ...runtimeMeta(runtime) })
@@ -1162,6 +1217,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle> {
     this.assertActive()
+    assertHostExecutionAllowed()
+    checkPersonalClaudeSandbox(opts.workspace)
     // API 边界校验:session_ref 必须是有效 UUID 格式,防止 shell 注入
     validateSessionRef(prev.session_ref)
     const remainingMs = Date.parse(opts.establishment_deadline_at) - Date.now()
@@ -1215,6 +1272,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     })
 
     let child: ChildProcess
+    const opening = currentWorkerLaunch()
     try {
       const instructionPrompt = `${workspaceWorkerTaskInstructions(nativeRuntimeRoot(workspace))}\n\n${QUERY_FORK_INSTRUCTION}`
       const args = [
@@ -1225,9 +1283,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         '--output-format', 'stream-json',
         '--verbose',
         '--include-partial-messages',
-        '--mcp-config', prevRuntime.runtimeRoot ? join(prevRuntime.runtimeRoot, MCP_CONFIG_FILE) : MCP_CONFIG_FILE,
-        ...(prevRuntime.runtimeRoot ? ['--settings', join(prevRuntime.runtimeRoot, '.claude/settings.json'), '--plugin-dir', join(prevRuntime.runtimeRoot, 'claude-plugin')] : []),
-        '--strict-mcp-config',
+        ...claudeWorkerConfigArgs(workspace),
         '--append-system-prompt', instructionPrompt,
       ]
       const forkBin = await this.resolveBinForCommand()
@@ -1239,9 +1295,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
         )
       }
       const shellCommand = `${forkBin} ${args.map(shQuote).join(' ')}`
-      const inheritedConnectionEnv = opts.connection_env ?? prevRuntime.connectionEnv ?? {}
+      const inheritedConnectionEnv = opening ? opts.connection_env : opts.connection_env ?? prevRuntime.connectionEnv ?? {}
       const execOpts = { cwd: prevRuntime.workspaceRoot, env: { ...buildScrubbedChildEnv(), [EVENTS_FILE_ENV]: forkEventsFile, ...inheritedConnectionEnv, ...await workspaceGitBridgeEnv(dir, runtime.seq, opts.workspace_git), ...opts.execution_env } }
 
+      assertHostExecutionAllowed()
+      if (opening) await opening.dispatch()
       child = spawn(resolveNativeShellPath(), ['-c', shellCommand], {
         ...execOpts,
         detached: true,
@@ -1269,6 +1327,8 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       rejectEstablished = reject
     })
 
+    // Attach listeners before yielding to the ledger write: a short-lived CLI can exit immediately.
+    const binding = opening?.bindProcess(child)
     const appendOutput = (text: string) => {
       if (!text) return
       outputWrites = outputWrites.then(() => runtime.outputLog!.append(text))
@@ -1276,6 +1336,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     const establish = (sessionId: string): Promise<void> => {
       if (establishing) return establishing
       establishing = (async () => {
+        if (binding) await binding
         validateSessionRef(sessionId)
         if (sessionId === prev.session_ref) {
           throw new Error('Claude Code fork reused the parent session id')
@@ -1371,12 +1432,17 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     }
     child.once('error', (error) => { void finish(null, error) })
     child.once('exit', (code) => { void finish(code) })
+    if (binding) void binding.catch(error => {
+      void terminateProcessTree(child)
+      rejectEstablished(new ForkEstablishmentError('fork_create', safeProcessError(error), 'unknown'))
+    })
 
     return establishedPromise
   }
 
   async sendInput(h: IncarnationHandle, text: string, opts?: SendInputOptions): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
 
@@ -1411,6 +1477,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async respondToUi(h: IncarnationHandle, response: WorkerUiResponse): Promise<void> {
     this.assertActive()
+    assertHostExecutionAllowed()
     const runtime = await this.ensureRuntime(h)
     if (!runtime) throw new WorkerExitedError(h.worker_id, h.seq)
     await this.syncState(runtime, h)
@@ -1440,9 +1507,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       return chunk ? { kind: 'headless_text', text: chunk } : { kind: 'unavailable', unavailable_reason: 'headless_without_text' }
     }
     const history = await workspaceHistoryFor(h, this.deps.readWorkspaceHistory)
-    if (history) {
+    if (history || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
       const final = await readFinalTerminalSnapshot(dir, h.seq)
-      await history.verify()
+      await history?.verify()
       return final ? { kind: 'final_terminal', ...final } : { kind: 'unavailable', unavailable_reason: 'no_final_terminal_snapshot' }
     }
     const runtime = await this.ensureRuntime(h)
@@ -1612,6 +1679,11 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     return { events, nextCursor: { offset: consumed } }
   }
 
+  private async nativeHistoryForRead(h: IncarnationHandle) {
+    const original = await TmuxDriver.originalRestriction(this.tmux, this.implId, h) ? this.deps.readOriginalNativeHistory ?? null : undefined
+    return nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq), original)
+  }
+
   private async readTraceWindow(
     h: IncarnationHandle,
     cursor?: TraceCursor,
@@ -1620,7 +1692,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
     // 里(meta.json 不落它)，进程重启后无法重建路径。现在从 meta 里的 workspace_root 字段
     // (本轮新增持久化)重建它,readTrace 因此也能在
     // 无常驻 runtime 时工作,不再是"只能对本进程内常驻的化身调用"。
-    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
+    const historical = await this.nativeHistoryForRead(h)
     let filePath: string
     if (historical) {
       filePath = join(this.claudeProjectsDir, projectSlug(historical.history.before_root), `${h.session_ref}.jsonl`)
@@ -1673,7 +1745,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
   }
 
   private async readSubagentRecords(h: IncarnationHandle): Promise<ReadonlyArray<ClaudeSubagentRecord>> {
-    const historical = await nativeHistorySource(h, this.deps.readWorkspaceHistory, () => this.readMetaFile(join(this.deps.dataDir, h.worker_id), h.seq))
+    const historical = await this.nativeHistoryForRead(h)
     let childrenDir: string
     if (historical) {
       childrenDir = join(this.claudeProjectsDir, projectSlug(historical.history.before_root), h.session_ref, 'subagents')
@@ -1784,11 +1856,15 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
   async kill(h: IncarnationHandle): Promise<void> {
     this.assertActive()
-    // Meta reconstruction makes kill work after an agent restart; missing meta and already-exited
-    // incarnations are both idempotent no-ops.
-    const runtime = await this.ensureRuntime(h)
-    if (!runtime) return
+    const key = instanceKey(h)
+    const restricted = !!await TmuxDriver.originalRestriction(this.tmux, this.implId, h)
+    const runtime = restricted ? this.runtimes.get(key) : await this.ensureRuntime(h)
     await this.getMutex(h.worker_id).run(async () => {
+      if (restricted || await TmuxDriver.originalRestriction(this.tmux, this.implId, h)) {
+        assertOriginalExternalStop(this.implId, h, runtime, this.runtimes.get(key) === runtime
+          && Boolean(runtime?.headlessChild))
+      }
+      if (!runtime) return
       if (runtime.controlState.kind === 'exited') return // 幂等:不覆盖原 ended_reason
       runtime.killed = true
       if (runtime.headlessChild) {
@@ -2256,6 +2332,7 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
       }
       const permissionModeBaseline = await this.captureClaudePermissionModeOffsets(runtime)
       try {
+        assertHostExecutionAllowed()
         await this.tmux.sendKeys(runtime.sessionName, ['1', 'Enter'])
       } catch {
         await this.failAutomaticInteraction(runtime, h, interaction, confirmed, forceNotify)

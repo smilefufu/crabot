@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { userInfo } from 'node:os'
+import { createHash } from 'node:crypto'
 import { SystemRegistry, systemError } from './system-registry.mjs'
 import cliLocation from './cli-location.cjs'
 import { coordinatorIsRunning } from './system-coordinator.mjs'
@@ -41,13 +42,19 @@ export function assertSystemControlAvailable(entry, { directory = '/etc/crabot/s
 export function readSystemBootId() {
   return process.platform === 'linux' ? fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() : null
 }
-export function systemMaintenanceAllowsServiceStart(record, { entry, coreId, bootId, cgroup }) {
+export function systemMaintenanceAllowsStart(record, { entry, coreId, bootId }) {
   if (record?.schema_version !== 1 || record.phase !== 'running' || record.current_uid !== entry.uid
-    || !bootId || record.boot_id !== bootId || !cgroup.split('\n').some(line => line.endsWith('/crabot.service'))) return false
+    || !bootId || record.boot_id !== bootId) return false
   if (['upgrade', 'conversion'].includes(record.operation)) return record.allow_start?.uid === entry.uid && record.allow_start.core_id === coreId
   return ['start', 'restart'].includes(record.operation)
 }
-export async function assertSystemServiceStartAllowed(entry, { root } = {}) {
+export function systemMaintenanceAllowsServiceStart(record, { entry, coreId, bootId, cgroup, managedController }) {
+  const managed = managedController?.verified === true && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(managedController.startup_id)
+    && managedController.instance_id === createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
+  if (!managed && !cgroup.split('\n').some(line => line.endsWith('/crabot.service'))) return false
+  return systemMaintenanceAllowsStart(record, { entry, coreId, bootId })
+}
+export async function assertSystemServiceStartAllowed(entry, { root, managedController } = {}) {
   const file = '/etc/crabot/system/maintenance.json'
   let allowed = false
   if (fs.existsSync(file)) {
@@ -56,7 +63,7 @@ export async function assertSystemServiceStartAllowed(entry, { root } = {}) {
       const record = JSON.parse(fs.readFileSync(file, 'utf8'))
       const installation = root ? cliLocation.assertSelectedCli(root) : null
       allowed = systemMaintenanceAllowsServiceStart(record, { entry, coreId: installation?.id,
-        bootId: readSystemBootId(), cgroup: fs.readFileSync('/proc/self/cgroup', 'utf8') })
+        bootId: readSystemBootId(), cgroup: fs.readFileSync('/proc/self/cgroup', 'utf8'), managedController })
         && await coordinatorIsRunning(record)
     }
   }

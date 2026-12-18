@@ -3,6 +3,7 @@ import { useLocation } from 'react-router-dom'
 import { useAuth } from '../../contexts/AuthContext'
 import { Button } from '../Common/Button'
 import { ChangePasswordDialog } from '../ChangePasswordDialog'
+import { ExecutionProtectionNotice } from './ExecutionProtectionNotice'
 import { isDesktop } from '../../services/desktop-host'
 
 const PAGE_NAMES: { path: string; name: string }[] = [
@@ -35,7 +36,8 @@ export const Header: React.FC = () => {
     <>
       <header className="app-header">
         <span className="app-header-page">{pageName}</span>
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div className="app-header__actions">
+          <ExecutionProtectionNotice />
           <Button variant="secondary" onClick={() => setShowDialog(true)}>{isDesktop ? '浏览器访问密码' : '修改密码'}</Button>
           <Button variant="secondary" onClick={logout}>{isDesktop ? '退出 CRABOT' : '退出'}</Button>
         </div>

@@ -360,7 +360,7 @@ export interface ChannelMessage {
   features: {
     is_mention_crab: boolean
     voice?: import('crabot-shared').VoiceMessageFeatures
-    mentions?: Array<{ user_id: string; display_name?: string }>
+    mentions?: Array<import('crabot-shared/dist/channel-protocol.js').MentionRef | { user_id: string; display_name?: string }>
     quote_message_id?: string
     reply_to_message_id?: string
     thread_id?: string
@@ -1072,7 +1072,7 @@ export interface ScheduleScriptExecutionDetails {
   ended_at?: string
   exit_code?: number
   signal?: string
-  failure_kind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'recovery' | 'resource_limit'
+  failure_kind?: 'spawn_error' | 'nonzero_exit' | 'signal' | 'timeout' | 'output_limit' | 'aborted' | 'recovery' | 'resource_limit' | 'outcome_unknown'
   stdout_bytes: number
   stderr_bytes: number
   output_tail?: string

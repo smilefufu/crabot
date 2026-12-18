@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline'
 import type { ToolCallResult, ToolDefinition } from '../engine/types.js'
 import { byteLength, truncateUtf8 } from '../engine/byte-cap.js'
 import { buildChildEnv } from '../core/runtime-env.js'
+import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 export interface TmpPageToolsDeps {
   readonly dataDir: string
@@ -191,11 +192,14 @@ function probeLocalPort(port: number): Promise<boolean> {
 }
 
 async function ensureTmpPageServer(deps: TmpPageToolsDeps): Promise<void> {
+  assertHostExecutionAllowed()
   if (deps.ensureServer) return deps.ensureServer()
   const serverScriptPath = deps.serverScriptPath ?? defaultServerScriptPath()
   if (!existsSync(serverScriptPath)) throw new Error('tmp-page server script unavailable')
   const port = tmpPagePort(deps)
-  if (await probeLocalPort(port)) return
+  const running = await probeLocalPort(port)
+  assertHostExecutionAllowed()
+  if (running) return
 
   const key = `${serverScriptPath}:${deps.dataDir}:${port}`
   const pending = serverStartPromises.get(key)
@@ -241,6 +245,7 @@ async function startTmpPageServer(deps: TmpPageToolsDeps, serverScriptPath: stri
 
     let child
     try {
+      assertHostExecutionAllowed()
       child = spawn(process.execPath, [serverScriptPath], {
         detached: true,
         windowsHide: true,

@@ -31,13 +31,15 @@ function baseOptions(overrides: Partial<EngineOptions> = {}): EngineOptions {
 }
 
 function toolUseResponse(
+  turn: number,
   usage: { inputTokens: number; outputTokens: number },
 ): ReadonlyArray<StreamChunk> {
+  const id = 'tu-' + turn
   return [
-    { type: 'message_start', messageId: 'msg-1' },
-    { type: 'tool_use_start', id: 'tu-1', name: 'Read' },
-    { type: 'tool_use_delta', id: 'tu-1', inputJson: JSON.stringify({ path: '/tmp/a' }) },
-    { type: 'tool_use_end', id: 'tu-1' },
+    { type: 'message_start', messageId: 'msg-' + turn },
+    { type: 'tool_use_start', id, name: 'Read' },
+    { type: 'tool_use_delta', id, inputJson: JSON.stringify({ path: '/tmp/a' }) },
+    { type: 'tool_use_end', id },
     { type: 'message_end', stopReason: 'tool_use', usage },
   ]
 }
@@ -56,13 +58,8 @@ function textResponse(text: string): ReadonlyArray<StreamChunk> {
  */
 function historyResponses(): ReadonlyArray<ReadonlyArray<StreamChunk>> {
   const small = { inputTokens: 10, outputTokens: 10 }
-  return [
-    toolUseResponse(small),
-    toolUseResponse(small),
-    toolUseResponse(small),
-    toolUseResponse(small),
-    toolUseResponse({ inputTokens: 9_000, outputTokens: 10 }),
-  ]
+  return [small, small, small, small, { inputTokens: 9_000, outputTokens: 10 }]
+    .map((usage, index) => toolUseResponse(index + 1, usage))
 }
 
 /** 前 5 次正常，第 6 次（摘要调用）按 onSummaryCall 决定行为 */
@@ -262,7 +259,7 @@ describe('上下文压缩重试期配置热切换', () => {
         const isSummary = params.tools.length === 0
         recorded.push({ adapter: 'old', model: params.model, isSummary, maxTokens: params.maxTokens, thinking: params.thinking })
         if (!isSummary && oldInferenceCalls++ === 0) {
-          yield* toolUseResponse({ inputTokens: 9_000, outputTokens: 20 })
+          yield* toolUseResponse(1, { inputTokens: 9_000, outputTokens: 20 })
           return
         }
         if (isSummary) {
@@ -422,7 +419,7 @@ describe('上下文压缩重试期配置热切换', () => {
         recorded.push({ adapter: 'old', model: params.model, isSummary })
         if (!isSummary && turn++ === 0) {
           generation = 2
-          yield* toolUseResponse({ inputTokens: 9_000, outputTokens: 20 })
+          yield* toolUseResponse(1, { inputTokens: 9_000, outputTokens: 20 })
           return
         }
         yield* textResponse(isSummary ? '摘要' : '旧快照完成')

@@ -1,4 +1,6 @@
 import * as path from 'path'
+import { createHash } from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 import { readFile } from 'fs/promises'
 import { LspClient } from './lsp-client.js'
 
@@ -23,14 +25,11 @@ export interface LspServerConfig {
 export class LspServerManager {
   /** Registry of server configs: serverName -> config */
   private readonly configs: Map<string, LspServerConfig> = new Map()
-  /** Running server instances: serverName -> LspClient */
-  private readonly servers: Map<string, LspClient> = new Map()
+  /** A caller shares the first handshake as well as the resulting client. */
+  private readonly servers = new Map<string, Promise<LspClient>>()
+  private stopping: Promise<void> | null = null
   /** Extension -> serverName mapping */
   private readonly extensionMap: Map<string, string> = new Map()
-  /** Tracking which files are open on which server: fileUri -> serverName */
-  private readonly openFiles: Map<string, string> = new Map()
-  /** Version counter per file URI for didChange notifications */
-  private readonly fileVersions: Map<string, number> = new Map()
 
   constructor(private readonly cwd: string) {}
 
@@ -54,30 +53,25 @@ export class LspServerManager {
     const ext = path.extname(filePath).toLowerCase()
     const serverName = this.extensionMap.get(ext)
 
-    if (!serverName) {
+    if (!serverName || this.stopping) {
       return null
     }
 
-    const existingServer = this.servers.get(serverName)
-    if (existingServer) {
-      return existingServer
+    let ready = this.servers.get(serverName)
+    if (!ready) {
+      const config = this.configs.get(serverName)
+      if (!config) return null
+      const client = new LspClient({ command: config.command, args: [...config.args], cwd: this.cwd })
+      ready = client.start().then(() => client)
+      this.servers.set(serverName, ready)
     }
-
-    const config = this.configs.get(serverName)
-    if (!config) {
-      return null
+    try {
+      const client = await ready
+      return this.servers.get(serverName) === ready ? client : null
+    } catch (error) {
+      if (this.servers.get(serverName) === ready) this.servers.delete(serverName)
+      throw error
     }
-
-    const client = new LspClient({
-      command: config.command,
-      args: [...config.args],
-      cwd: this.cwd,
-    })
-
-    await client.start()
-    this.servers.set(serverName, client)
-
-    return client
   }
 
   /**
@@ -92,7 +86,7 @@ export class LspServerManager {
 
     const fileUri = pathToFileUri(filePath)
 
-    if (this.openFiles.has(fileUri)) {
+    if (server.openDocuments.has(fileUri)) {
       return
     }
 
@@ -110,8 +104,7 @@ export class LspServerManager {
       },
     })
 
-    this.openFiles.set(fileUri, serverName)
-    this.fileVersions.set(fileUri, 1)
+    server.openDocuments.set(fileUri, { version: 1, digest: contentDigest(content) })
   }
 
   /**
@@ -127,14 +120,15 @@ export class LspServerManager {
     const fileUri = pathToFileUri(filePath)
 
     // If file hasn't been opened, open it first
-    if (!this.openFiles.has(fileUri)) {
+    const current = server.openDocuments.get(fileUri)
+    if (!current) {
       await this.openFile(filePath, content)
       return
     }
 
-    const currentVersion = this.fileVersions.get(fileUri) ?? 1
-    const nextVersion = currentVersion + 1
-    this.fileVersions.set(fileUri, nextVersion)
+    const digest = contentDigest(content)
+    if (digest === current.digest) return
+    const nextVersion = current.version + 1
 
     server.sendNotification('textDocument/didChange', {
       textDocument: {
@@ -143,6 +137,7 @@ export class LspServerManager {
       },
       contentChanges: [{ text: content }],
     })
+    server.openDocuments.set(fileUri, { version: nextVersion, digest })
   }
 
   /**
@@ -181,8 +176,7 @@ export class LspServerManager {
       },
     })
 
-    this.openFiles.delete(fileUri)
-    this.fileVersions.delete(fileUri)
+    server.openDocuments.delete(fileUri)
   }
 
   /**
@@ -198,10 +192,10 @@ export class LspServerManager {
 
     const fileUri = pathToFileUri(filePath)
 
-    // Auto-open file if not yet tracked
-    if (!this.openFiles.has(fileUri)) {
+    // The MCP has no editor change feed. A symbol lookup must see edits made outside this connection.
+    if (method === 'textDocument/documentSymbol' || !server.openDocuments.has(fileUri)) {
       const content = await readFile(filePath, 'utf-8')
-      await this.openFile(filePath, content)
+      await this.changeFile(filePath, content)
     }
 
     return server.sendRequest<R>(method, params)
@@ -210,18 +204,16 @@ export class LspServerManager {
   /**
    * Stop all running servers and clear all internal state.
    */
-  async stopAll(): Promise<void> {
-    const stopPromises = Array.from(this.servers.values()).map((server) =>
-      server.stop(),
-    )
-
-    await Promise.allSettled(stopPromises)
-
+  stopAll(): Promise<void> {
+    if (this.stopping) return this.stopping
+    const clients = [...this.servers.values()]
     this.servers.clear()
     this.extensionMap.clear()
-    this.openFiles.clear()
-    this.fileVersions.clear()
     this.configs.clear()
+    this.stopping = Promise.allSettled(clients.map(async ready => (await ready).stop())).then(() => {
+      this.stopping = null
+    })
+    return this.stopping
   }
 }
 
@@ -229,11 +221,18 @@ export class LspServerManager {
  * Returns default server configs for common languages.
  */
 export function getDefaultServerConfigs(): LspServerConfig[] {
+  // The Linux work image omits npx from PATH. Windows ships a .cmd shim that cannot be spawned directly.
+  let npx: string | undefined
+  if (process.platform === 'linux' && process.env.CRABOT_SANDBOX === '1') {
+    npx = path.join(path.dirname(process.execPath), 'npx')
+  } else if (process.platform === 'win32' && process.execPath === path.resolve(__dirname, '../../../.product-runtime/node/node.exe')) {
+    npx = path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npx-cli.js')
+  }
   return [
     {
       name: 'typescript-language-server',
-      command: 'npx',
-      args: ['typescript-language-server', '--stdio'],
+      command: npx ? process.execPath : 'npx',
+      args: [...(npx ? [npx, '--offline', '--yes=false'] : []), 'typescript-language-server', '--stdio'],
       extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
       languageIds: {
         '.ts': 'typescript',
@@ -248,6 +247,9 @@ export function getDefaultServerConfigs(): LspServerConfig[] {
 }
 
 function pathToFileUri(filePath: string): string {
-  const resolved = path.resolve(filePath)
-  return `file://${resolved}`
+  return pathToFileURL(filePath).href
+}
+
+function contentDigest(content: string): string {
+  return createHash('sha256').update(content).digest('hex')
 }

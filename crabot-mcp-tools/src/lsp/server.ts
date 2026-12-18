@@ -22,6 +22,7 @@ import { z } from 'zod/v4'
 import { execFile } from 'child_process'
 import * as fs from 'fs'
 import * as path from 'path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import {
   LspServerManager,
   getDefaultServerConfigs,
@@ -97,12 +98,12 @@ function toOneBased(line: number, character: number): { line: number; column: nu
 
 /** Convert file:// URI to local file path */
 function fileUriToPath(uri: string): string {
-  return uri.replace(/^file:\/\//, '')
+  return uri.startsWith('file://') ? fileURLToPath(uri) : uri
 }
 
 /** Convert local file path to file:// URI */
 function pathToFileUri(filePath: string): string {
-  return `file://${path.resolve(filePath)}`
+  return pathToFileURL(filePath).href
 }
 
 // ============================================================================
@@ -474,7 +475,7 @@ export function createLspServer(cwd: string): LspMcpServer {
         })
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err)
-        return errorResult(`Document symbols failed: ${message}`)
+        return { ...errorResult(`Document symbols failed: ${message}`), isError: true }
       }
     },
   )

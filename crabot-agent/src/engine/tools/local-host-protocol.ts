@@ -18,7 +18,7 @@ export interface LocalHostRequest {
   readonly call_id: string
   readonly operation: LocalHostOperation
   readonly input: Record<string, unknown>
-  readonly context: { readonly cwd: string; readonly timezone: string }
+  readonly context: { readonly cwd: string; readonly timezone: string; readonly display_cwd?: string }
 }
 
 export interface LocalHostResponse {

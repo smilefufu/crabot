@@ -30,7 +30,8 @@ function fakeRegistry(list: BgShellRegistryRecord[], reaped: { status: 'complete
   return {
     list: vi.fn(async () => list),
     reapShellIfDead: vi.fn(async () => reaped),
-  } as unknown as BgEntityRegistry
+    get: vi.fn(async (id: string) => list.find(record => record.entity_id === id) ?? null),
+  }
 }
 
 beforeEach(() => {
@@ -80,7 +81,7 @@ describe('ShellLivenessSweep', () => {
 
     await sweep.poll()
     // 第二次巡检时该记录已被收口，不再出现在 running 列表
-    ;(registry.list as ReturnType<typeof vi.fn>).mockResolvedValueOnce([])
+    registry.list.mockResolvedValueOnce([])
     await sweep.poll()
 
     expect(onDeadShell).toHaveBeenCalledTimes(1)

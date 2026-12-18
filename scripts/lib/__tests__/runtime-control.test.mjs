@@ -6,6 +6,10 @@ import os from 'node:os'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { createServer } from 'node:http'
+import { openLegacyMmRpc } from '../legacy-mm-rpc.mjs'
+import { probeSystemReadiness } from '../system-control.mjs'
 import { promisify } from 'node:util'
 import control from '../runtime-control.cjs'
 import { probeMmModules, probeMmHealthy, probeHealthStatus } from '../mm-probe.mjs'
@@ -111,4 +115,59 @@ test('runtime byte streams keep the caller deadline beyond a handshake and carry
   const large = await control.callRuntimeControl(data, { target: 19000, source: 'fixture', method: 'echo', params: { bytes } }, { timeoutMs: 2000 })
   assert.deepEqual(Buffer.from(large.bytes), Buffer.from(bytes))
   assert.deepEqual(await control.callRuntimeControl(data, { target: 19000, source: 'fixture', method: 'delayed', params: { completed: true } }, { timeoutMs: 10000 }), { completed: true })
+})
+
+
+test('a required local generation checks the original peer and sends one shutdown after the definition read', async t => {
+  const data = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-pinned-generation-')))
+  const self = identity.inspectProcess(process.pid), generation = randomUUID(), calls = []
+  await fs.writeFile(path.join(data, 'instance-runtime.json'), JSON.stringify({ schema_version: 2, control_transport: 'pipe',
+    instance_id: 'a'.repeat(64), generation, data_dir: data, install_root: await fs.realpath(root),
+    controller: self, mm: self, mm_port: 19000 }), { mode: 0o600 })
+  const server = await control.startRuntimeControl({ dataDir: data, root, target: 19000, dispatch(call) {
+    calls.push([call.method, call.params])
+    return call.method === 'get_module_definition' ? { definition: { module_id: 'crabot-agent' } } : {}
+  } })
+  t.after(async () => { await server.close(); await fs.rm(data, { recursive: true, force: true }) })
+
+  await assert.rejects(openLegacyMmRpc(self, 19000, { dataDir: data, expectedGeneration: randomUUID() }))
+  await assert.rejects(openLegacyMmRpc({ ...self, started: 'fixture-old' }, 19000, { dataDir: data, expectedGeneration: generation }))
+  const unopened = await openLegacyMmRpc(self, 19000, { dataDir: data, expectedGeneration: generation })
+  try { await assert.rejects(unopened.shutdown()) } finally { unopened.close() }
+  assert.deepEqual(calls, [])
+  const rpc = await openLegacyMmRpc(self, 19000, { dataDir: data, expectedGeneration: generation })
+  try {
+    assert.equal((await rpc.getDefinition('crabot-agent')).module_id, 'crabot-agent')
+    await rpc.shutdown()
+    await assert.rejects(rpc.shutdown())
+  } finally { rpc.close() }
+  assert.deepEqual(calls, [['get_module_definition', { module_id: 'crabot-agent' }], ['shutdown', { expected_generation: generation }]])
+
+  const missingRecord = await openLegacyMmRpc(self, 19000, { dataDir: data, expectedGeneration: generation })
+  await missingRecord.getDefinition('crabot-agent')
+  await fs.rename(path.join(data, 'instance-runtime.json'), path.join(data, 'retained-record.json'))
+  try { await assert.rejects(missingRecord.shutdown()) } finally { missingRecord.close() }
+  assert.deepEqual(calls.map(([method]) => method), ['get_module_definition', 'shutdown', 'get_module_definition'])
+
+})
+
+test('missing preview IPC cannot select an HTTP listener during stop or restored health checks', async t => {
+  const data = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-missing-pipe-'))
+  await fs.writeFile(path.join(data, 'mm.pid'), String(process.pid))
+  let connections = 0
+  const server = createServer((_, response) => response.end('{"success":true,"data":{"modules":[]}}'))
+  server.on('connection', () => connections++)
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await fs.rm(data, { recursive: true, force: true })
+  })
+  const port = server.address().port, self = identity.inspectProcess(process.pid)
+  await assert.rejects(async () => {
+    const rpc = await openLegacyMmRpc(self, port, { dataDir: data, expectedGeneration: randomUUID() })
+    rpc.close()
+  })
+  assert.deepEqual(await probeSystemReadiness(port, data, { expectedServer: self }), { ready: false, health: 'unhealthy' })
+  assert.equal(connections, 0)
 })

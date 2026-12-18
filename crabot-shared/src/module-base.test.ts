@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import http from 'node:http'
 import test from 'node:test'
 import {
+  ModuleBase,
   RpcClient,
   RpcCallError,
   RpcError,
@@ -11,9 +12,13 @@ import {
   type SensitiveRpcMethod,
   type TraceStoreInterface,
 } from './module-base.js'
+import { isExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
 import { MEMORY_DATA_RPC_METHODS } from './memory-access.js'
 
 const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
+  'agent_builtin_shell',
+  'agent_mcp',
+  'get_mcp_call_admission_status',
   'verify_workspace_interrupted_recovery_execution', 'capture_workspace_interrupted_recovery_execution', 'stop_workspace_interrupted_recovery_workers', 'prepare_workspace_interrupted_recovery_worker_stops', 'complete_workspace_interrupted_recovery_worker_stops',
   'verify_workspace_interrupted_recovery_runtime', 'verify_workspace_interrupted_recovery_root', 'prepare_workspace_interrupted_recovery_web', 'resume_workspace_interrupted_recovery_web', 'verify_workspace_interrupted_recovery_web',
   'resolve_request_permission_source', 'resolve_request_permission_sources',
@@ -30,6 +35,7 @@ const SENSITIVE_METHODS: SensitiveRpcMethod[] = [
   'get_agent_config',
   'resolve_worker_connection',
   'verify_core_agent_runtime',
+  'verify_execution_ready',
   'complete_core_agent_cutover',
   'complete_daily_reflection',
   'consume_daily_reflection_trigger',
@@ -158,7 +164,8 @@ test('callSensitive rejects methods outside the sensitive closure before network
   )
 })
 
-test('callSensitive puts bearer only in Authorization and never creates a trace span', async () => {
+test('get_agent_config puts bearer only in Authorization on sensitive transport', async () => {
+  const method = 'get_agent_config'
   const bearer = 'wire-bearer-marker-7f3bc89a'
   const responseSecret = 'response-secret-marker-b96fd470'
   let capturedBody = ''
@@ -178,7 +185,7 @@ test('callSensitive puts bearer only in Authorization and never creates a trace 
     assert.ok(address && typeof address === 'object')
     const result = await new RpcClient().callSensitive(
       address.port,
-      'get_agent_config',
+      method,
       { instance_id: 'crabot-agent' },
       'forged-audit-source',
       { authorizationBearer: bearer },
@@ -407,4 +414,20 @@ test('RpcClient.updateModuleDefinition forwards module_id, updates and source to
     updates: { cwd: '/tmp/slack-0.1.4', env: { CRABOT_CHANNEL_PLUGIN_PATH: '/tmp/slack-0.1.4/dist/main.js' } },
   })
   assert.equal(result.module_definition.cwd, '/tmp/slack-0.1.4')
+})
+
+test('isExecutionTaskWorkspaceBinding accepts w-request-<64 hex> only in default_task', () => {
+  const requestWorker = `w-request-${'a'.repeat(64)}`
+  assert.equal(isExecutionTaskWorkspaceBinding({
+    layout: 'default_task', worker_id: requestWorker, device: '1', inode: '2',
+  }), true)
+  for (const invalid of [
+    { layout: 'legacy_task', worker_id: requestWorker, device: '1', inode: '2' },
+    { layout: 'default_task', worker_id: `w-request-${'A'.repeat(64)}`, device: '1', inode: '2' },
+    { layout: 'default_task', worker_id: `w-request-${'a'.repeat(63)}`, device: '1', inode: '2' },
+    { layout: 'default_task', worker_id: `w-request-${'a'.repeat(64)}.extra`, device: '1', inode: '2' },
+    { layout: 'default_task', worker_id: '../escape', device: '1', inode: '2' },
+  ]) {
+    assert.equal(isExecutionTaskWorkspaceBinding(invalid), false)
+  }
 })

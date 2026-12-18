@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AsyncMutex } from '../async-mutex.js'
@@ -103,6 +103,7 @@ export interface PreparedSpawnThreadContext {
   readonly assembledPrompt: string
   readonly cursor: WorkerThreadCursor
   readonly writeContextFile?: () => Promise<void>
+  readonly contextFileSha256?: () => string
 }
 
 export interface PreparedContinuationThreadContext {
@@ -380,6 +381,7 @@ async function assembleMessageBlock(params: {
   readonly block: string
   readonly contextFilePath?: string
   readonly writeContextFile?: () => Promise<void>
+  readonly contextFileSha256?: () => string
 }> {
   const lines = params.messages.map(formatMessageLine)
   const formatted = lines.join('\n')
@@ -413,15 +415,16 @@ async function assembleMessageBlock(params: {
       `</${params.tag}>`,
     ].join('\n')
 
+    const fullContents = () => `# Thread Context (${params.threadId})\n\n${formatted}\n`
     return {
       block,
       contextFilePath: params.candidateFilePath,
+      ...(params.writeMode === 'overwrite' ? { contextFileSha256: () => createHash('sha256').update(fullContents()).digest('hex') } : {}),
       writeContextFile: async () => {
         if (params.writeMode === 'append_if_exists' && await pathExists(params.candidateFilePath)) {
           await fs.appendFile(params.candidateFilePath, `\n${formatted}\n`, 'utf8')
         } else {
-          const header = `# Thread Context (${params.threadId})\n\n`
-          await writeAtomicText(params.candidateFilePath, `${header}${formatted}\n`)
+          await writeAtomicText(params.candidateFilePath, fullContents())
         }
       },
     }
@@ -447,6 +450,7 @@ async function fetchAndAssembleFullBlock(params: {
   readonly block: string
   readonly cursor: WorkerThreadCursor
   readonly writeContextFile?: () => Promise<void>
+  readonly contextFileSha256?: () => string
 }> {
   const raw = await params.fetchThreadHistory({
     channel_id: params.channelId,
@@ -492,6 +496,7 @@ async function fetchAndAssembleFullBlock(params: {
       updated_at: params.now,
     },
     writeContextFile: assembled.writeContextFile,
+    contextFileSha256: assembled.contextFileSha256,
   }
 }
 
@@ -531,6 +536,7 @@ export async function prepareSpawnThreadContext(params: {
     assembledPrompt: `${params.prompt}\n\n${result.block}`,
     cursor: result.cursor,
     writeContextFile: result.writeContextFile,
+    contextFileSha256: result.contextFileSha256,
   }
 }
 

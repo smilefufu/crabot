@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto'
 import physicalFs from './physical-fs.cjs'
 import path from 'node:path'
-const { createReadStream, promises: fs } = physicalFs
+const { promises: fs } = physicalFs
 
 const excluded = new Set(['core-files.json', 'core-release.json', 'desktop-host.json'])
 const digest = bytes => createHash('sha256').update(bytes).digest('hex')
@@ -12,10 +12,17 @@ const inside = (root, file) => {
   const relative = path.relative(root, file)
   return relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)
 }
-async function hashFile(file) {
+const blockSize = 256 * 1024
+async function hashFile(file, block = Buffer.allocUnsafe(blockSize)) {
   const hash = createHash('sha256')
-  for await (const chunk of createReadStream(file)) hash.update(chunk)
-  return hash.digest('hex')
+  const input = await fs.open(file, 'r')
+  try {
+    for (;;) {
+      const { bytesRead } = await input.read(block, 0, block.length, null)
+      if (!bytesRead) return hash.digest('hex')
+      hash.update(block.subarray(0, bytesRead))
+    }
+  } finally { await input.close() }
 }
 
 async function inventory(root, expected) {
@@ -33,12 +40,14 @@ async function inventory(root, expected) {
   await walk(root)
   if (expected && (Object.keys(expected).length !== entries.length || entries.some(entry => !Object.hasOwn(expected, entry.relative)))) fail()
   const records = new Array(entries.length)
-  async function readEntries(visit) {
+  async function readEntries(visit, withBlock = false) {
     let cursor = 0, stopped = false
     async function reader() {
+      // A block belongs to one reader. Even large runtimes need at most eight blocks.
+      const block = withBlock ? Buffer.allocUnsafe(blockSize) : undefined
       while (!stopped && cursor < entries.length) {
         const index = cursor++
-        await visit(entries[index], index)
+        await visit(entries[index], index, block)
       }
     }
     // Stop assigning work on failure and await every in-flight operation before cleanup.
@@ -62,15 +71,17 @@ async function inventory(root, expected) {
       }
     } else if (stat.isSymbolicLink()) {
       const target = await fs.readlink(file)
-      if (path.isAbsolute(target) || !inside(root, await fs.realpath(file))) fail()
+      if (path.isAbsolute(target)) fail()
+      const resolved = await fs.realpath(file)
+      if (!inside(root, resolved)) fail()
       records[index] = { type: 'link', target }
       if (expected && JSON.stringify(expected[relative]) !== JSON.stringify(records[index])) fail()
     } else fail()
   })
-  await readEntries(async ({ file, relative }, index) => {
-    if (records[index].type === 'file') records[index].sha256 = await hashFile(file)
+  await readEntries(async ({ file, relative }, index, block) => {
+    if (records[index].type === 'file') records[index].sha256 = await hashFile(file, block)
     if (expected && JSON.stringify(expected[relative]) !== JSON.stringify(records[index])) fail()
-  })
+  }, true)
   const files = Object.create(null)
   for (let index = 0; index < entries.length; index++) files[entries[index].relative] = records[index]
   return { schema_version: 1, files }
@@ -79,13 +90,25 @@ async function inventory(root, expected) {
 export async function writeCoreRelease(directory, release) {
   const root = await fs.realpath(directory), index = await inventory(root)
   const text = JSON.stringify(index) + '\n'
-  await fs.writeFile(path.join(root, 'core-files.json'), text, { flag: 'wx' })
-  await fs.writeFile(path.join(root, 'core-release.json'), JSON.stringify({ ...release, inventory_sha256: digest(text) }, null, 2) + '\n', { flag: 'wx' })
+  // Only the two newly created metadata files are made public, matching the
+  // sealed program payload even when the build process has a private umask.
+  const writeMetadata = async (name, bytes) => {
+    const file = await fs.open(path.join(root, name), 'wx', 0o644)
+    try { await file.writeFile(bytes);if (process.platform !== 'win32') await file.chmod(0o644) }
+    finally { await file.close() }
+  }
+  await writeMetadata('core-files.json', text)
+  await writeMetadata('core-release.json', JSON.stringify({ ...release, inventory_sha256: digest(text) }, null, 2) + '\n')
   return { files: Object.keys(index.files).length, bytes: Object.values(index.files).reduce((total, file) => total + (file.size ?? 0), 0) }
 }
 
 // Ordinary installed startup checks metadata and its fixed CLI entry only.
-export async function readInstalledCoreRelease(directory, { version, platform = process.platform, arch = process.arch } = {}) {
+export async function readInstalledCoreRelease(directory, options) {
+  return (await readInstalledCoreInventory(directory, options)).metadata
+}
+
+// The selected inventory is returned from the same read that checked its digest.
+export async function readInstalledCoreInventory(directory, { version, platform = process.platform, arch = process.arch } = {}) {
   try {
     const root = await fs.realpath(directory)
     const read = async (name, maximum) => {
@@ -107,7 +130,7 @@ export async function readInstalledCoreRelease(directory, { version, platform = 
     if (index.schema_version !== 1 || entry?.type !== 'file' || !Number.isSafeInteger(entry.size)
       || entry.size > 16 * 1024 * 1024 || !/^[a-f0-9]{64}$/.test(entry.sha256)
       || !file.isFile() || file.size !== entry.size || await hashFile(cli) !== entry.sha256) fail()
-    return metadata
+    return { metadata, files: index.files }
   } catch { fail() }
 }
 
