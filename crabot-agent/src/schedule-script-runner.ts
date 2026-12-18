@@ -111,9 +111,30 @@ async function readProcessCommandLine(pid: number): Promise<string> {
     : await execText('ps', ['-ww', '-o', 'args=', '-p', String(pid)])
 }
 
+const WINDOWS_FILETIME_TO_DOTNET_TICKS = 504_911_232_000_000_000n
+
+interface NativeProcessIdentity {
+  inspectProcess: (pid: number) => { started?: string } | null
+  inspectProcessArguments: (pid: number) => string[]
+}
+
+function readWindowsNativeProcessStartIdentity(pid: number): string {
+  const native = require(path.join(__dirname, '../../scripts/lib/process-identity.cjs')) as NativeProcessIdentity
+  const info = native.inspectProcess(pid)
+  if (!info?.started || !/^\d+$/.test(info.started)) throw new Error('process identity unavailable')
+  const startIdentity = (BigInt(info.started) + WINDOWS_FILETIME_TO_DOTNET_TICKS).toString()
+  const args = native.inspectProcessArguments(pid)
+  const launcherArg = args.find((arg) => arg.startsWith(`${SCHEDULE_LAUNCHER_ARG}=`))
+  const nonce = parseScheduleScriptLauncherNonce(launcherArg ?? '')
+  return `${startIdentity}|nonce=${nonce}`
+}
+
 /** Fail-closed process identity used only for Schedule marker admission and recovery. */
 export async function readProcessStartIdentity(pid: number): Promise<string> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error('process identity unavailable')
+  if (process.platform === 'win32' && process.arch === 'arm64') {
+    return readWindowsNativeProcessStartIdentity(pid)
+  }
   const [startOutput, commandLine] = await Promise.all([
     process.platform === 'win32'
       ? execText('powershell.exe', [
