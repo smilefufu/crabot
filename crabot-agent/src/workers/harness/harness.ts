@@ -16,6 +16,7 @@ import { boundedRequestPermissions } from './request-permissions.js'
 import { allowed, denied, checkFileAccess, type ManagedWorkspaceScope } from '../../permissions/tool-authorization.js'
 import { createHash } from 'node:crypto'
 import { executionObservation, persistObservation, observationFile, readObservation } from '../../permissions/execution-observation.js'
+import { reclaimWorkerManagedWorktreesOnStop } from './managed-worktrees.js'
 /**
  * WorkerHarness —— 生命周期编排(protocol-agent-v3 §5.2/§5.5,plans/2026-07-29-mw-p3-ledger-harness.md Task 7)。
  *
@@ -5620,7 +5621,7 @@ export class WorkerHarness {
       try {
         const entities = await background.listWorkerBackground?.(worker.worker_id)
         if (entities?.some(entity => entity.status === 'running')) return 'running'
-        if (!entities || entities.some(entity => entity.status === 'stalled')) unknown = true
+        if (!entities || entities.some(entity => entity.status === 'stalled' && !isEndedInterruptedAgent(entity))) unknown = true
       } catch { unknown = true }
       if (worker.task.status === 'queued' || worker.incarnations.length === 0) { unknown = true; continue }
       if (!needsNativeObservation) continue
@@ -7402,6 +7403,11 @@ export class WorkerHarness {
         reason: 'task_cancelled',
         certainty: 'unknown',
       })
+    }
+    try {
+      await reclaimWorkerManagedWorktreesOnStop(this.deps.ledger, worker.worker_id)
+    } catch (error) {
+      console.warn(`[WorkerHarness] managed worktree cleanup skipped for ${worker.worker_id}:`, error)
     }
   }
 

@@ -161,6 +161,14 @@ import {
   type TaskStatus,
 } from './workers/harness/ledger-types.js'
 import {
+  isGitWorktreeAddCommand,
+  capturePreCommandWorktrees,
+  reconcilePostCommandWorktrees,
+  sweepStaleManagedWorktrees,
+  markDirtyWorktreesNotified,
+  formatStaleDirtyWorktreesInquiry,
+} from './workers/harness/managed-worktrees.js'
+import {
   filterAndPageWorkers,
   buildWorkerDetail,
   type ListWorkersAdminParams,
@@ -1490,6 +1498,9 @@ export class UnifiedAgent extends ModuleBase {
         get enableFeishuDocTool(): boolean { return self.feishuChannelAvailable },
         onDispatched: (entry, sendResult) => {
           self.recordOutboundMessageId(entry.channel_id, entry.session_id, sendResult.platform_message_id)
+          if (entry.channel_id === 'admin-web' && entry.session_id === 'system-tasks' && typeof entry.content === 'string') {
+            self.mirrorSystemTasksDeliveryToAdminChat(sendResult.platform_message_id, sendResult.sent_at, entry.content)
+          }
         },
         getCrabDisplayName: (channelId) => self.crabDisplayNames.get(channelId),
         getCrabSelfHandle: (channelId) => self.crabSelfHandles.get(channelId),
@@ -2165,6 +2176,24 @@ export class UnifiedAgent extends ModuleBase {
       )?.worker
       return matched?.task.goal ?? matched?.task.title
     })
+    const observeWorktreeCommand = async (
+      workerId: string,
+      command: string,
+      cwd: string,
+    ): Promise<(() => Promise<void>) | undefined> => {
+      if (!isGitWorktreeAddCommand(command)) return undefined
+      const found = await this.managerStack?.ledger.findWorker(workerId)
+      if (!found) return undefined
+      const snapshot = await capturePreCommandWorktrees(command, cwd)
+      if (!snapshot) return undefined
+      return async () => {
+        const ledger = this.managerStack?.ledger
+        if (!ledger) return
+        await reconcilePostCommandWorktrees(snapshot, { workerId, managerKey: found.managerKey }, ledger)
+      }
+    }
+    handler.setWorktreeCommandObserver(observeWorktreeCommand)
+    this.builtinSubagentRunner.setWorktreeCommandObserver(observeWorktreeCommand)
     this.builtinSubagentRunner.setShellPromotedWatcher((record, workerGoal) =>
       handler.watchBgShell(record, workerGoal),
     )
@@ -3108,7 +3137,7 @@ export class UnifiedAgent extends ModuleBase {
         await this.deliverDirectAdminChatReply(adminChatRequestId, text)
       } else {
         const channelPort = await this.getChannelPort(channelId)
-        await this.rpcClient.call(
+        const sendRes = await this.rpcClient.call<{ session_id: string; content: { type: string; text: string } }, { platform_message_id?: string; sent_at?: string }>(
           channelPort,
           'send_message',
           {
@@ -3117,6 +3146,10 @@ export class UnifiedAgent extends ModuleBase {
           },
           this.config.moduleId,
         )
+        if (channelId === 'admin-web' && sessionId === 'system-tasks') {
+          this.recordOutboundMessageId(channelId, sessionId, sendRes?.platform_message_id)
+          this.mirrorSystemTasksDeliveryToAdminChat(sendRes?.platform_message_id, sendRes?.sent_at, text)
+        }
       }
       return true
     } catch (error) {
@@ -4126,10 +4159,56 @@ export class UnifiedAgent extends ModuleBase {
     })
   }
 
+  private mirrorSystemTasksDeliveryToAdminChat(messageId: string | undefined, sentAt: string | undefined, text: string): void {
+    if (!messageId || !text.trim()) return
+    void this.managerStack?.registry
+      .recordAdminSystemTasksDelivery({ messageId, sentAt, text })
+      .catch((error) => {
+        console.warn(`[${this.config.moduleId}] failed to mirror system-tasks delivery ${messageId} to admin-chat:`, error)
+      })
+  }
+
+  private async runManagedWorktreeMaintenance(): Promise<void> {
+    const ledger = this.managerStack?.ledger
+    const registry = this.managerStack?.registry
+    if (!ledger) return
+    const { dirtyToNotify } = await sweepStaleManagedWorktrees(ledger)
+    if (dirtyToNotify.length === 0) return
+
+    const text = formatStaleDirtyWorktreesInquiry(dirtyToNotify)
+    const { channelId, sessionId } = splitManagerKey(SYSTEM_TASKS_MANAGER_KEY)
+    const channelPort = await this.getChannelPort(channelId)
+    const sendRes = await this.rpcClient.call<
+      { session_id: string; content: { type: string; text: string } },
+      { platform_message_id?: string; sent_at?: string }
+    >(
+      channelPort,
+      'send_message',
+      {
+        session_id: sessionId,
+        content: { type: 'text', text },
+      },
+      this.config.moduleId,
+    )
+    const messageId = sendRes?.platform_message_id || `worktree-maint-${Date.now()}`
+    const sentAt = sendRes?.sent_at ?? new Date().toISOString()
+    this.recordOutboundMessageId(channelId, sessionId, sendRes?.platform_message_id)
+    await registry?.recordAdminSystemTasksDelivery({ messageId, sentAt, text })
+    await markDirtyWorktreesNotified(ledger, dirtyToNotify, sentAt)
+  }
+
   private async runMaintenanceSystemTask(managerKey: ManagerKey, taskId: TaskId): Promise<void> {
     await this.transitionMaintenanceSystemTask(managerKey, taskId, 'running')
     try {
       await this.memoryWriter.runMaintenance('all')
+      try {
+        await this.runManagedWorktreeMaintenance()
+      } catch (error) {
+        console.warn(
+          `[${this.config.moduleId}] managed worktree maintenance skipped:`,
+          error instanceof Error ? error.message : String(error),
+        )
+      }
       await this.transitionMaintenanceSystemTask(managerKey, taskId, 'closed', {
         note: '记忆维护完成',
       })

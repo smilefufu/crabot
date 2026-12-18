@@ -21,15 +21,15 @@ export function getCurrentVersion(crabotHome) {
 export function detectPlatform(os = platform(), cpu = arch()) {
   const osMap = { darwin: 'darwin', linux: 'linux', win32: 'windows' }
   const value = `${osMap[os]}-${cpu}`
-  if (!['darwin-x64', 'darwin-arm64', 'linux-x64', 'windows-x64'].includes(value)) {
+  if (!['darwin-x64', 'darwin-arm64', 'linux-x64', 'windows-x64', 'windows-arm64'].includes(value)) {
     throw new Error(`unsupported platform: ${os}-${cpu}; no native release is published`)
   }
   return value
 }
 
 export function getReleaseUrls(version, target = detectPlatform()) {
-  if (!['darwin-x64', 'darwin-arm64', 'linux-x64', 'windows-x64'].includes(target)) throw new Error(`unsupported platform: ${target}`)
-  const extension = target === 'windows-x64' ? 'zip' : 'tar.gz'
+  if (!['darwin-x64', 'darwin-arm64', 'linux-x64', 'windows-x64', 'windows-arm64'].includes(target)) throw new Error(`unsupported platform: ${target}`)
+  const extension = target.startsWith('windows-') ? 'zip' : 'tar.gz'
   const url = `https://github.com/smilefufu/crabot/releases/download/${encodeURIComponent(version)}/crabot-${encodeURIComponent(version)}-${target}.${extension}`
   return { url, sha256Url: `${url}.sha256`, version }
 }

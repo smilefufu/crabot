@@ -115,7 +115,7 @@ if sys.platform == "win32":
     site.addsitedir(str(runtime / "packages"))
 from scrapling.core.ai import ScraplingMCPServer
 versions = json.loads((inputs / "runtime.json").read_text())
-crypto_version = "48.0.1" if sys.platform == "darwin" and platform.machine() == "x86_64" else "50.0.2"
+crypto_version = "48.0.1" if sys.platform == "darwin" and platform.machine() == "x86_64" else "51.0.1"
 if importlib.metadata.version("cryptography") != crypto_version:
     raise RuntimeError("Unexpected cryptography version for this platform")
 for package in ("scrapling", "mcp", "playwright", "patchright"):

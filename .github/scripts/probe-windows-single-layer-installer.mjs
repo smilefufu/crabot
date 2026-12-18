@@ -8,7 +8,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { packageWindowsInstaller } from '../../scripts/desktop/package-windows-installer.mjs'
-assert.equal(process.platform, 'win32'); assert.equal(process.arch, 'x64')
+assert.equal(process.platform, 'win32'); assert.ok(['x64', 'arm64'].includes(process.arch))
 assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted')
 const root = await fs.mkdtemp(path.join(tmpdir(), 'Crabot decoder proof ')), execute = promisify(execFile)
 const source = path.join(root, 'source'), output = path.join(root, 'output'), directory = path.join(source, 'offline')
@@ -35,7 +35,7 @@ try {
   }
   await fs.writeFile(path.join(coreRoot, 'core-files.json'), JSON.stringify({ schema_version: 1, files: coreFiles }) + '\n')
   for (const name of ['core-release.json', 'desktop-host.json']) await fs.writeFile(path.join(coreRoot, name), '{}\n')
-  const record = { schema_version: 1, platform: 'win32', arch: 'x64', selection, gui: {
+  const record = { schema_version: 1, platform: 'win32', arch: process.arch, selection, gui: {
     'Crabot.exe': { type: 'file', sha256: await sha256(path.join(guiRoot, 'Crabot.exe')) },
   } }
   await packageWindowsInstaller({ root: process.cwd(), source, output, payload: { directory, coreRoot, guiRoot, record }, distribute: true })

@@ -1,5 +1,16 @@
 # Crabot 项目进度
 
+### 受管 worktree 自动清理与 system-tasks 上下文同步（2026-12-18，PR #307 已合并）
+
+- PR [#307](https://github.com/smilefufu/crabot/pull/307)（squash merge `412efff6`，`@claude` Approve 后自动合并）：依据 `crabot-docs` `e079584`（Spec `2026-12-18-managed-worktree-cleanup-and-system-chat-sync-design.md`、`protocol-agent-v3` `v3.23.31`、`protocol-crab-messaging` `v0.3.15`），实现 builtin Worker 及其直属子代理 `git worktree add` 命令边界双写归属（`<commonDir>/worktrees/<entry>/crabot-owner.json` 与 `LedgerWorker.managed_worktrees`）、停止/第 4 候选淘汰与超 48h 闲置巡检的三条件安全清理及非安全目录去重询问（`admin-web::system-tasks`）。
+- 同步打通 `admin-web::system-tasks` 人类可见外发（每日反思摘要、`send_message`、失败直报、`memory_maintenance` 巡检询问）向 `admin-web::admin-chat` 上下文的镜像同步（`ManagerLoop` 互斥锁内按 `system-delivery:<messageId>` 幂等写入 `user` 轮次且不唤醒 LLM）；`crabot-agent` `tsc`（0 错误）与 12 组 `vitest`（693/693）及 CI 自动审校通过。
+
+### Windows 11 ARM64 支持主仓合入（2026-12-18，PR #306 已合并，待 CI 与真机验收）
+
+- PR [#306](https://github.com/smilefufu/crabot/pull/306)（squash merge `49facc55`，`@claude` Approve 后自动合并）：依据 `crabot-docs` `8d654dd`（Spec `2026-12-18-windows-arm64-support-design.md`、协议 `protocol-desktop.md` `v1.17.0` §1/§7.1）及 PR review 修订 `11cbfdb`（D7a 延后 `release.yml`），补齐 `win32-arm64` / `windows-arm64` 原生编译、运行时清单（`node`/`uv`/`rg`/按 target 分键 `portable_git`/`cua-driver-rs 0.34.1`）、单架构 NSIS Win11 ARM64 门禁（`IsNativeARM64` + Build `22000`）、发布契约与更新白名单、`install.ps1`、`httptools` `0.7.1 -> 0.9.0`（`uv.lock`）、`cryptography` `50.0.2 -> 51.0.1`（`darwin x86_64` 保持 `48.0.1`），以及 `desktop-manual-installers.yml` / `desktop.yml` 的 `windows-11-arm` 入口（本轮不含 `crabot-channel-slack` 改动与公开增量发版）。
+- `windows-11-arm` 首跑 [run 50197264481](https://github.com/smilefufu/crabot/actions/runs/50197264481) 已验证 `crabot-native` MSVC ARM64 编译与 `native-probe.cjs` 通过（`Native process identity helper built: win32-arm64`），但因源码树 `scripts/lib/native-build.cjs` `trustedPaths()` 调用 Windows PowerShell 5.1 过慢（`Source cold boot` 30s `ETIMEDOUT`，`instance-runtime.test.mjs` 10s fixture 超时）中断，尚未产出候选 `.exe`。
+- **待办**：修复 `native-build.cjs` 在 `windows-11-arm` 的 ACL 检查超时并重跑 `desktop-manual-installers.yml`（核验 Spec §5 四项实测）；同步 `origin/main` 既有 `fef756a6` 安装器 helper 哈希与 `e9445576` `computer-use-runtime.test.mjs` 临时拷贝清单；待 CI 与外部真机验收通过后再单独 PR 接回 `.github/workflows/release.yml`（含 `$DirName` 与 `release.yml:45` `python-version: '3.11'` 核对）。
+
 ### Windows Job 证明排除 console host 子进程（2026-12-17，已部署）
 
 - 事故：12-17 桌面启动报 `CRABOT_PREFLIGHT_FAILED`。直接诱因是 D: 仅剩 0.48GB 时 admin-web 运行 2.5 天后 Zone OOM，MM 以 `0xC0000409` 异常退出。根因是 12-10 Job 证明条件 `listChildProcessIds(root_pid) === []` 在 Windows 恒不成立（控制台子进程必带 `conhost.exe`），所有记录都拿不到证明，非交互预检无法自动收口。

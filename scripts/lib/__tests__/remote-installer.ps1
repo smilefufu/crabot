@@ -32,7 +32,9 @@ public static class CrabotInstallerSharingLock {
     function Ensure-Uv { throw 'UNEXPECTED_HOST_UV' }
     function Ensure-Bash { throw 'UNEXPECTED_HOST_BASH' }
     function Ensure-Pnpm { throw 'UNEXPECTED_HOST_PNPM' }
-    $payload = Join-Path $temporary 'crabot-fixture-windows-x64'
+    $nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $targetArch = if ($nativeArch -eq 'ARM64') { 'arm64' } else { 'x64' }
+    $payload = Join-Path $temporary "crabot-fixture-windows-$targetArch"
     New-Item -ItemType Directory -Path (Join-Path $payload '.product-runtime/node'), (Join-Path $payload 'scripts') | Out-Null
     Copy-Item -LiteralPath $Node -Destination (Join-Path $payload '.product-runtime/node/node.exe')
     Set-Content -LiteralPath (Join-Path $payload 'core-release.json') -Value '{}' -Encoding ASCII

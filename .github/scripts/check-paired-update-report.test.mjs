@@ -49,4 +49,7 @@ test('the same actual outcome requirements cover Linux x64 without accepting mis
   assert.throws(() => verifyPairedUpdateReport({ ...report, target_main_ready: false }, report.acceptance_id))
   assert.throws(() => verifyPairedUpdateReport({ ...report, arch: 'arm64' }, report.acceptance_id))
   assert.throws(() => verifyPairedUpdateReport({ ...report, acceptance_id: '12345-1-linux-arm64', arch: 'arm64' }, '12345-1-linux-arm64'))
+  const winArm = { ...complete(), acceptance_id: '12345-1-win32-arm64', platform: 'win32', arch: 'arm64' }
+  assert.doesNotThrow(() => verifyPairedUpdateReport(winArm, winArm.acceptance_id))
+  assert.throws(() => verifyPairedUpdateReport({ ...winArm, arch: 'x64' }, winArm.acceptance_id))
 })

@@ -76,3 +76,11 @@ test('prepares a real Windows ZIP under a drive-like path even when PATH tar can
     assert.deepEqual(await fs.readdir(join(product, '.computer-use-runtime')), [name])
   } finally { await fs.rm(temporary, { recursive: true, force: true }) }
 })
+
+test('pinned runtime manifest defines win32-arm64 binary asset', () => {
+  const asset = runtime.pin.assets['win32-arm64']
+  assert.ok(asset)
+  assert.equal(asset.name, 'cua-driver-rs-0.34.1-windows-arm64-binary.zip')
+  assert.equal(asset.prefix, '')
+  assert.match(asset.sha256, /^[a-f0-9]{64}$/)
+})

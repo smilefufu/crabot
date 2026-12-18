@@ -41,7 +41,7 @@ export async function createPairedUpdateHost(options: {
     options.verifyBinding?.()
     const platform = process.platform, arch = process.arch
     if (platform !== 'darwin' && platform !== 'win32' && platform !== 'linux' || arch !== 'arm64' && arch !== 'x64'
-      || platform !== 'darwin' && arch !== 'x64' || options.entries.platform !== platform) fail()
+      || platform === 'linux' && arch !== 'x64' || options.entries.platform !== platform) fail()
     const source = installation.locateDesktopCore(options.coreRoot)
     if (!source || source.dataDir !== options.dataRoot || source.selection.version !== options.appVersion) fail()
     const current = (): PreparedInstallation => {

@@ -7,6 +7,7 @@
     "darwin-x64": { "name": "cua-driver-rs-0.34.1-darwin-x86_64.tar.gz", "sha256": "c485781a64b6f75ea46f63d03c5b4f646e0f1dcea2c7547805f235259193a156", "prefix": "cua-driver-rs-0.34.1-darwin-x86_64" },
     "linux-x64": { "name": "cua-driver-rs-0.34.1-linux-x86_64-binary.tar.gz", "sha256": "a41fe2bdcbeea4501dc594c074f16b0975728e0cc7b08b90acea8564d48fafee", "prefix": "" },
     "linux-arm64": { "name": "cua-driver-rs-0.34.1-linux-arm64-binary.tar.gz", "sha256": "1c839d35401bbdea20f3e1cf50ace926ef17be6f32cea7e821b02b263c4933dc", "prefix": "" },
-    "win32-x64": { "name": "cua-driver-rs-0.34.1-windows-x86_64-binary.zip", "sha256": "021bc2e5330c80a6c5e2c347c305fafbd4defe195d6282e0d20436f2f13c19bb", "prefix": "" }
+    "win32-x64": { "name": "cua-driver-rs-0.34.1-windows-x86_64-binary.zip", "sha256": "021bc2e5330c80a6c5e2c347c305fafbd4defe195d6282e0d20436f2f13c19bb", "prefix": "" },
+    "win32-arm64": { "name": "cua-driver-rs-0.34.1-windows-arm64-binary.zip", "sha256": "21820a2ae20cb4bb998a340ff87c11007b9eb5cec8d1b8338c7b0d6dc88b01a6", "prefix": "" }
   }
 }

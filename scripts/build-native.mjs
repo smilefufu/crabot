@@ -44,17 +44,19 @@ const cliBinary = join(output, process.platform === 'win32' ? 'crabot.exe' : 'cr
 const cleanupSource = join(root, 'crabot-native/src/removal-copy-cleanup.cc')
 const cleanupBinary = join(output, 'crabot-copy-cleanup' + (process.platform === 'win32' ? '.exe' : ''))
 if (process.platform === 'win32') {
+  if (!['x64', 'arm64'].includes(process.arch)) throw new Error('Unsupported Windows native architecture: ' + process.arch)
+  const arm64 = process.arch === 'arm64'
   const library = await downloadProductAsset({
-    url: `https://nodejs.org/dist/v${version}/win-x64/node.lib`,
-    sha256: '0d8d8bcc11daea60f5dd4da414e72ccb785718345ec8fbec52cfc7d1a2326293',
+    url: `https://nodejs.org/dist/v${version}/win-${process.arch}/node.lib`,
+    sha256: arm64 ? '9b75bbc3be72c84f1d41cd6abb6e5ecc333836015e40a6267ce755554874a13a' : '0d8d8bcc11daea60f5dd4da414e72ccb785718345ec8fbec52cfc7d1a2326293',
   }, cache)
   // Discover only the Microsoft compiler already installed on the build machine.
   const vswhere = join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio', 'Installer', 'vswhere.exe')
-  const { stdout } = await promisify(execFile)(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], { timeout: 15_000 })
+  const { stdout } = await promisify(execFile)(vswhere, ['-latest', '-products', '*', '-requires', arm64 ? 'Microsoft.VisualStudio.Component.VC.Tools.ARM64' : 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], { timeout: 15_000 })
   const installation = stdout.trim()
   if (!installation || installation.includes('\n')) throw new Error('Microsoft C++ build tools not found')
   const script = join(output, '.compile.cmd')
-  await fs.writeFile(script, '@echo off\r\ncall "%CRABOT_NATIVE_VS%\\Common7\\Tools\\VsDevCmd.bat" -arch=x64 >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /LD /MT /EHsc /O2 /std:c++17 /I"%CRABOT_NATIVE_INCLUDE%" "%CRABOT_NATIVE_SOURCE%" "%CRABOT_NATIVE_HOST_HOOK%" /link "%CRABOT_NATIVE_LIBRARY%" Rstrtmgr.lib Advapi32.lib Shell32.lib User32.lib Iphlpapi.lib Ws2_32.lib Winhttp.lib delayimp.lib /DELAYLOAD:node.exe /OUT:"%CRABOT_NATIVE_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 "%CRABOT_CLI_SOURCE%" /link /OUT:"%CRABOT_CLI_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 "%CRABOT_CLEANUP_SOURCE%" /link Advapi32.lib /OUT:"%CRABOT_CLEANUP_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 /utf-8 "%CRABOT_INSTALL_DIRECTORY_SOURCE%" /link Advapi32.lib Rstrtmgr.lib User32.lib /OUT:"%CRABOT_INSTALL_DIRECTORY_BINARY%"\r\n')
+  await fs.writeFile(script, `@echo off\r\ncall "%CRABOT_NATIVE_VS%\\Common7\\Tools\\VsDevCmd.bat" -arch=${process.arch} >nul\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /LD /MT /EHsc /O2 /std:c++17 /I"%CRABOT_NATIVE_INCLUDE%" "%CRABOT_NATIVE_SOURCE%" "%CRABOT_NATIVE_HOST_HOOK%" /link "%CRABOT_NATIVE_LIBRARY%" Rstrtmgr.lib Advapi32.lib Shell32.lib User32.lib Iphlpapi.lib Ws2_32.lib Winhttp.lib delayimp.lib /DELAYLOAD:node.exe /OUT:"%CRABOT_NATIVE_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 "%CRABOT_CLI_SOURCE%" /link /OUT:"%CRABOT_CLI_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 "%CRABOT_CLEANUP_SOURCE%" /link Advapi32.lib /OUT:"%CRABOT_CLEANUP_BINARY%"\r\nif errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 /utf-8 "%CRABOT_INSTALL_DIRECTORY_SOURCE%" /link Advapi32.lib Rstrtmgr.lib User32.lib /OUT:"%CRABOT_INSTALL_DIRECTORY_BINARY%"\r\n`)
   await fs.appendFile(script, 'if errorlevel 1 exit /b %errorlevel%\r\ncl.exe /nologo /MT /EHsc /O2 /std:c++17 "%CRABOT_HIDDEN_CONSOLE_SOURCE%" /link /OUT:"%CRABOT_HIDDEN_CONSOLE_BINARY%"\r\n')
   await runBounded('cmd.exe', ['/d', '/s', '/c', script], { cwd: output, env: { ...process.env,
     CRABOT_NATIVE_VS: installation, CRABOT_NATIVE_INCLUDE: include,

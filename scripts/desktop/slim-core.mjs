@@ -66,7 +66,7 @@ export async function pruneBuildFiles(root, platform = process.platform) {
   }
   await remove(path.join(root, 'crabot-native/build/Release'), name => /\.(obj|lib|exp)$/.test(name))
   if (platform === 'win32') {
-    for (const directory of ['ucrt64/share/doc', 'usr/share/info', 'usr/share/vim']) {
+    for (const directory of ['ucrt64/share/doc', 'clangarm64/share/doc', 'usr/share/info', 'usr/share/vim']) {
       // Vim runtime stays intact; only its help directories are documentation.
       const base = path.join(root, '.product-runtime/git', directory)
       if (directory.endsWith('/vim')) {

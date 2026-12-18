@@ -95,28 +95,43 @@ function Get-ToolArchive($mirror, $official, $file, $budgetSeconds = 900) {
     }
 }
 
+function Get-TargetWindowsArch {
+    $nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    if ($nativeArch -eq 'AMD64') { return 'x64' }
+    if ($nativeArch -eq 'ARM64') { return 'arm64' }
+    throw "Unsupported Windows architecture: $nativeArch; only native x64 and arm64 releases are published"
+}
+
 # --- Node.js in a writable user directory ---
 function Ensure-Node {
+    $targetArch = Get-TargetWindowsArch
     $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
     if ($nodeCmd) {
         try {
             $ver = (node -v).TrimStart('v')
             $ok = $LASTEXITCODE -eq 0 -and [version]$ver -ge [version]$RequiredNodeVersion
             $cpu = node -p 'process.arch'
-            if ($ok -and $LASTEXITCODE -eq 0 -and $cpu -eq 'x64') { Write-Info "Node.js $ver found"; return }
+            if ($ok -and $LASTEXITCODE -eq 0 -and $cpu -eq $targetArch) { Write-Info "Node.js $ver found"; return }
         } catch { Write-Warn "Current Node is unusable: $_" }
     }
     $nodeDir = Join-Path $env:LOCALAPPDATA 'crabot\node'
     $cached = Join-Path $nodeDir 'node.exe'
     if (Test-Path -LiteralPath $cached) {
         $ver = (& $cached -v).TrimStart('v')
-        if ($LASTEXITCODE -eq 0 -and [version]$ver -ge [version]$RequiredNodeVersion) { $script:PrivateNode = $true; Add-ToolPath $nodeDir; return }
+        $cachedOk = $LASTEXITCODE -eq 0 -and [version]$ver -ge [version]$RequiredNodeVersion
+        $cachedCpu = if ($cachedOk) { & $cached -p 'process.arch' } else { $null }
+        if ($cachedOk -and $LASTEXITCODE -eq 0 -and $cachedCpu -eq $targetArch) { $script:PrivateNode = $true; Add-ToolPath $nodeDir; return }
     }
     $stage = Join-Path $env:TEMP ("crabot-node-{0}" -f [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $stage | Out-Null
     try {
-        $filename = 'node-v22.23.3-win-x64.zip'
-        $expected = '2b0ff57b049cda1bbcea2240eec20467018713c1efe1f7360c2681859b90ed71'
+        if ($targetArch -eq 'arm64') {
+            $filename = 'node-v22.23.3-win-arm64.zip'
+            $expected = '33dad22e4cef5ee8f9fbb1b0d037fdacd0e56d12a4580f0d63f68b894deab535'
+        } else {
+            $filename = 'node-v22.23.3-win-x64.zip'
+            $expected = '2b0ff57b049cda1bbcea2240eec20467018713c1efe1f7360c2681859b90ed71'
+        }
         $base = 'https://cdn.npmmirror.com/binaries/node/v22.23.3'
         $metadata = Get-MirrorMetadata "$base/SHASUMS256.txt"
         $mirror = if ($metadata -match "$expected\s+$([regex]::Escape($filename))") { "$base/$filename" } else { $null }
@@ -153,9 +168,15 @@ function Ensure-Uv {
             if ($LASTEXITCODE -eq 0) { uv --version; Assert-NativeSuccess 'uv version probe'; return }
         }
     }
+    $targetArch = Get-TargetWindowsArch
     $version = '0.13.0'
-    $filename = 'uv-x86_64-pc-windows-msvc.zip'
-    $expected = '088962f9e7b7bd9ea740c04c650b2a21c8928c345bd99ac24350dc924dba656c'
+    if ($targetArch -eq 'arm64') {
+        $filename = 'uv-aarch64-pc-windows-msvc.zip'
+        $expected = 'cb54028b59aa87f11cf6dec293ce000420043a49a8aea522e822a671321f8932'
+    } else {
+        $filename = 'uv-x86_64-pc-windows-msvc.zip'
+        $expected = '088962f9e7b7bd9ea740c04c650b2a21c8928c345bd99ac24350dc924dba656c'
+    }
     $base = 'https://mirrors.ustc.edu.cn/github-release/astral-sh/uv/LatestRelease'
     $metadata = Get-MirrorMetadata "$base/uv-installer.sh"
     $mirror = if ($metadata -match 'APP_VERSION="0\.13\.0"') { "$base/$filename" } else { $null }
@@ -184,7 +205,7 @@ function Test-GitBash($candidate) {
     $env:CRABOT_BASH_CANDIDATE = $candidate
     try {
         @'
-const {spawnSync}=require("node:child_process"); const r=spawnSync(process.env.CRABOT_BASH_CANDIDATE,["--noprofile","--norc","-c","uname -s"],{encoding:"utf8",timeout:10000}); process.exit(!r.error && r.status===0 && /^(MINGW|MSYS)/.test(r.stdout.trim()) ? 0 : 1)
+const {spawnSync}=require("node:child_process"); const r=spawnSync(process.env.CRABOT_BASH_CANDIDATE,["--noprofile","--norc","-c","uname -s"],{encoding:"utf8",timeout:10000}); process.exit(!r.error && r.status===0 && /^(MINGW|MSYS|CLANGARM64)/.test(r.stdout.trim()) ? 0 : 1)
 '@ | node
         return $LASTEXITCODE -eq 0
     } finally { Remove-Item Env:CRABOT_BASH_CANDIDATE -ErrorAction SilentlyContinue }
@@ -193,6 +214,7 @@ const {spawnSync}=require("node:child_process"); const r=spawnSync(process.env.C
 # --- Git Bash (reject the WSL launcher on PATH) ---
 $PortableGitVersion = '2.54.0'
 $PortableGitSha256 = 'bea006a6cc69673f27b1647e84ab3a68e912fbc175ab6320c5987e012897f311'
+$PortableGitArm64Sha256 = 'f8e92cd3359fcbb96998cfd606a536ccc6dbfb23c04e12b29042f9ba45b6b0c7'
 function Ensure-Bash {
     $candidates = @($env:CRABOT_BASH_PATH)
     $bashCmd = Get-Command bash -ErrorAction SilentlyContinue
@@ -212,13 +234,16 @@ function Ensure-Bash {
             return
         }
     }
-    $filename = "PortableGit-$PortableGitVersion-64-bit.7z.exe"
+    $targetArch = Get-TargetWindowsArch
+    $gitSuffix = if ($targetArch -eq 'arm64') { 'arm64' } else { '64-bit' }
+    $expectedGitSha = if ($targetArch -eq 'arm64') { $PortableGitArm64Sha256 } else { $PortableGitSha256 }
+    $filename = "PortableGit-$PortableGitVersion-$gitSuffix.7z.exe"
     $exe = Join-Path $env:TEMP ("{0}-{1}.exe" -f $filename, [guid]::NewGuid().ToString('N'))
     $dest = Join-Path $InstallDir 'PortableGit'
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     try {
         Invoke-WebRequest "https://github.com/git-for-windows/git/releases/download/v$PortableGitVersion.windows.1/$filename" -OutFile $exe -UseBasicParsing
-        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $PortableGitSha256) { throw 'PortableGit checksum mismatch' }
+        if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $expectedGitSha) { throw 'PortableGit checksum mismatch' }
         $proc = Start-Process -FilePath $exe -ArgumentList @("-o`"$dest`"", '-y') -NoNewWindow -PassThru
         if (-not $proc.WaitForExit(120000)) { $proc.Kill(); throw 'PortableGit extraction timed out' }
         if ($proc.ExitCode -ne 0) { throw "PortableGit extraction failed: $($proc.ExitCode)" }
@@ -336,9 +361,10 @@ set "PATH=%LOCALAPPDATA%\crabot\node;%PATH%"
 
 # Resolve and verify the archive before deciding whether host tools are needed.
 function Get-ReleasePackage([string]$releaseVersion) {
+    $targetArch = Get-TargetWindowsArch
     if ($releaseVersion -eq 'latest') { $releaseVersion = Get-LatestRelease }
     if ($releaseVersion -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid release version' }
-    $filename = "crabot-$releaseVersion-windows-x64.zip"
+    $filename = "crabot-$releaseVersion-windows-$targetArch.zip"
     $url = "https://github.com/smilefufu/crabot/releases/download/$releaseVersion/$filename"
     $temporary = Join-Path $env:TEMP ('crabot-install-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $temporary | Out-Null
@@ -353,7 +379,7 @@ function Get-ReleasePackage([string]$releaseVersion) {
         }
         Write-Info 'Extracting...'
         Expand-Archive -LiteralPath $archive -DestinationPath $temporary
-        $root = Join-Path $temporary "crabot-$releaseVersion-windows-x64"
+        $root = Join-Path $temporary "crabot-$releaseVersion-windows-$targetArch"
         if (-not (Test-Path -LiteralPath $root -PathType Container)) { throw 'Invalid release archive root' }
         return [pscustomobject]@{ Root = $root; Temporary = $temporary; Version = $releaseVersion }
     } catch {
@@ -384,8 +410,7 @@ $ProgressPreference = 'SilentlyContinue'
 # --- Main ---
 Write-Host "`n== Crabot Installer ==`n" -ForegroundColor Cyan
 
-$nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-if ($nativeArch -ne 'AMD64') { throw "Unsupported Windows architecture: $nativeArch; only native x64 releases are published" }
+$null = Get-TargetWindowsArch
 $InstallDir = [IO.Path]::GetFullPath($InstallDir)
 if ($Version -notmatch '^[A-Za-z0-9._-]+$') { throw 'Invalid release version' }
 $bundledSource = $null
