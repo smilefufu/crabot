@@ -26,13 +26,13 @@ function Add-ToolPath($directory) {
 
 
 # Installer-owned helpers also work with legacy packages; verify every file before executing.
-$InstallerHelperRevision = 'd1ab1bfbd58cff5514ab485dd45c969c0f4bd99d'
+$InstallerHelperRevision = 'fef756a693e72c5c937c33fee9895f5fa0c096a7'
 $InstallerHelperHashes = @{
     'scripts/installer-deps.mjs' = 'd4fd4bed9aa55ab09c65f7f63ffb8bfe275fbfac953caca131e5504df67d72b7'
-    'scripts/lib/install-network.mjs' = '1bda2f54d94a9e8dcf8b754067de9de4ef8f9d6ae37485e49d10643a8cf8f76d'
-    'scripts/lib/memory-deps.mjs' = '8111670a37b3c61e752fff79158b11a03a52dd3324b54b83f5240feed644c8f9'
-    'scripts/lib/run-bounded.mjs' = 'e793f0e40c059e47efcb13bc0ee3297e913395d3119196039810e08aaa4721f2'
-    'scripts/lib/toolchain.mjs' = '7ce0955b964790804305e7d227228bea222cdabfe1bce84213e86a80f99cc886'
+    'scripts/lib/install-network.mjs' = 'f4741e3932cb62f7930ddf893d0c08b9fccacf56639171f76f789dffdc0b703f'
+    'scripts/lib/memory-deps.mjs' = '9c77faf4f537af50fcfd31ad4c7302326976f6d012bbca2f9dcfd5ec2b5037e0'
+    'scripts/lib/run-bounded.mjs' = 'b718ddb6bf96088a6fdf04235c6f9b7f570df9677130b54007de0ad8377b1104'
+    'scripts/lib/toolchain.mjs' = 'e7d6725bda414b705acbe2dba259d0b890c27ea329524c40b533aeba7fb8ac88'
 }
 $script:InstallerHelper = $null
 $script:InstallerHelperTemp = $null
