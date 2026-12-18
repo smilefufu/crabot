@@ -341,6 +341,11 @@ export class AgentHandler {
     entityId: string,
     onSettled: (settlement: ShellExitSettlement) => Promise<void>,
   ) => Promise<void>
+  private worktreeCommandObserver?: (
+    workerId: string,
+    command: string,
+    cwd: string,
+  ) => Promise<(() => Promise<void>) | undefined>
   /**
    * Recovered worker-owned shells must wait for harness reconciliation: before
    * `scanOrphans()` a restarted builtin adapter has no resident incarnation and
@@ -702,6 +707,12 @@ export class AgentHandler {
     this.bgShellWatchdog.setWorkerGoalResolver(resolver)
   }
 
+  setWorktreeCommandObserver(
+    observer?: (workerId: string, command: string, cwd: string) => Promise<(() => Promise<void>) | undefined>,
+  ): void {
+    this.worktreeCommandObserver = observer
+  }
+
   watchBgShell(record: BgShellRegistryRecord, workerGoal?: string): void {
     this.bgShellWatchdog.watch(record, workerGoal ? { workerGoal } : undefined)
   }
@@ -729,6 +740,9 @@ export class AgentHandler {
         owner,
         taskId: workerId,
         onShellPromoted: (record) => this.bgShellWatchdog.watch(record, workerGoal ? { workerGoal } : undefined),
+        onWorktreeCommand: (command, cwd) => this.worktreeCommandObserver
+          ? this.worktreeCommandObserver(workerId, command, cwd)
+          : Promise.resolve(undefined),
         onShellExit,
       },
       bgToolDeps: {

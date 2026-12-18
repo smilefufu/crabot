@@ -48,7 +48,7 @@ import {
   type LLMAdapter,
   type ContentBlock,
 } from '../engine/index.js'
-import type { HumanMessageQueueLike, LLMRequestEvent } from '../engine/types.js'
+import type { EngineUserMessage, HumanMessageQueueLike, LLMRequestEvent } from '../engine/types.js'
 import { AsyncMutex } from '../workers/async-mutex'
 import type { LedgerWorker, TaskPriority } from '../workers/harness/ledger-types.js'
 import { formatChannelMessageLine, type QuotedMessageEntry } from '../prompt-manager.js'
@@ -781,6 +781,43 @@ export class ManagerLoop {
       execution: this.checkpointExecution(),
     }
     this.deps.store.saveCheckpoint(this.resumeCheckpoint)
+  }
+
+  /**
+   * Persist a system-thread outbound message into this loop's session history inside the loop mutex
+   * without waking the LLM or splitting in-flight tool_use/tool_result pairs (protocol §4.4.4).
+   */
+  async recordExternalSystemDelivery(input: {
+    readonly messageId: string
+    readonly sentAt?: string
+    readonly text: string
+  }): Promise<boolean> {
+    const trimmed = input.text.trim()
+    if (!input.messageId || !trimmed) return false
+    return this.mutex.run(async () => {
+      await this.deps.store.ensureSession(this.deps.key)
+      const state = await this.deps.store.load(this.deps.key)
+      const frameId = `system-delivery:${input.messageId}`
+      if (state.recent.some((msg) => msg.id === frameId)) return false
+      const parsedSentAt = input.sentAt ? Date.parse(input.sentAt) : Number.NaN
+      const timestamp = Number.isFinite(parsedSentAt) ? parsedSentAt : this.deps.now().getTime()
+      const headerParts = [
+        '系统任务已向当前 Admin Web 聊天窗口发送消息',
+        `message_id=${input.messageId}`,
+        ...(input.sentAt ? [`sent_at=${input.sentAt}`] : []),
+      ]
+      const frame: EngineUserMessage = {
+        id: frameId,
+        role: 'user',
+        content: `[${headerParts.join(' | ')}]\n${trimmed}`,
+        timestamp,
+      }
+      await this.deps.store.save({
+        ...state,
+        recent: [...state.recent, frame],
+      })
+      return true
+    })
   }
 
   /** 唯一入口:被唤醒 → 跑一个 episode → 回睡。同一 loop 串行,不同 loop 互不影响。 */

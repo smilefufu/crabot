@@ -576,6 +576,36 @@ function assertWorkerLegacyShape(worker: LedgerWorker): void {
   const hasLegacyIncarnation = worker.incarnations.some((incarnation) => incarnation.impl === 'legacy')
   if (worker.legacy_source || hasLegacyIncarnation) assertLegacyWorker(worker)
   assertRecoveryNotices(worker)
+  assertManagedWorktrees(worker)
+}
+
+function assertManagedWorktrees(worker: LedgerWorker): void {
+  const records = worker.managed_worktrees
+  if (records === undefined) return
+  if (!Array.isArray(records)) {
+    throw new Error(`[LedgerStore] managed_worktrees must be an array for ${worker.worker_id}`)
+  }
+  for (const record of records) {
+    if (
+      !record ||
+      typeof record.path !== 'string' || record.path.length === 0 ||
+      typeof record.common_dir !== 'string' || record.common_dir.length === 0 ||
+      typeof record.created_at !== 'string' || !Number.isFinite(Date.parse(record.created_at))
+    ) {
+      throw new Error(`[LedgerStore] managed_worktrees entry has invalid metadata for ${worker.worker_id}`)
+    }
+    if (record.cleaned_at !== undefined &&
+      (typeof record.cleaned_at !== 'string' || !Number.isFinite(Date.parse(record.cleaned_at)))) {
+      throw new Error(`[LedgerStore] managed_worktrees entry has invalid cleaned_at for ${worker.worker_id}`)
+    }
+    if (record.last_notified_at !== undefined &&
+      (typeof record.last_notified_at !== 'string' || !Number.isFinite(Date.parse(record.last_notified_at)))) {
+      throw new Error(`[LedgerStore] managed_worktrees entry has invalid last_notified_at for ${worker.worker_id}`)
+    }
+    if (record.last_notified_fingerprint !== undefined && typeof record.last_notified_fingerprint !== 'string') {
+      throw new Error(`[LedgerStore] managed_worktrees entry has invalid last_notified_fingerprint for ${worker.worker_id}`)
+    }
+  }
 }
 
 function assertRecoveryNotices(worker: LedgerWorker): void {

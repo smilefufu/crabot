@@ -77,6 +77,11 @@ export class BuiltinSubagentRunner {
   private shellExitNotifier?: (entityId: string) => Promise<void>
   private shellPromotedWatcher?: (record: BgShellRegistryRecord, workerGoal?: string) => void
   private shellKilledWatcher?: (entityId: string) => void
+  private worktreeCommandObserver?: (
+    workerId: string,
+    command: string,
+    cwd: string,
+  ) => Promise<(() => Promise<void>) | undefined>
   private registry?: BgEntityRegistry
   private readonly redactText: (text: string) => string
 
@@ -100,6 +105,12 @@ export class BuiltinSubagentRunner {
 
   setShellKilledWatcher(unwatch: (entityId: string) => void): void {
     this.shellKilledWatcher = unwatch
+  }
+
+  setWorktreeCommandObserver(
+    observer?: (workerId: string, command: string, cwd: string) => Promise<(() => Promise<void>) | undefined>,
+  ): void {
+    this.worktreeCommandObserver = observer
   }
 
   setRegistry(registry: BgEntityRegistry): void {
@@ -177,6 +188,9 @@ export class BuiltinSubagentRunner {
         const rebound = [
           createBashTool(execution.getCwd, undefined, { registry, owner, taskId: worker.worker_id,
             onShellPromoted: record => this.shellPromotedWatcher?.(record, input.task),
+            onWorktreeCommand: (command, cwd) => this.worktreeCommandObserver
+              ? this.worktreeCommandObserver(worker.worker_id, command, cwd)
+              : Promise.resolve(undefined),
             onShellExit: info => {
               this.shellKilledWatcher?.(info.entity_id)
               session.notifyShell()
