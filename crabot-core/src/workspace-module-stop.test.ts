@@ -77,8 +77,26 @@ async function fixture(withChild = false, privateJournal = false) {
     try { await manager.stop() } finally {
       const native = require('../../scripts/lib/process-identity.cjs'), { probeKnownProcessExit } = require('../../scripts/lib/known-process-exit.cjs')
       const processes = scope.flatMap((item: any) => item.processes)
-      for (const process of processes) native.terminateKnownProcess(process)
-      await vi.waitFor(() => expect(probeKnownProcessExit(processes).state).toBe('stopped'), { timeout: 5000 })
+      const signalled = new Set<any>(), signalErrors = new Map<any, unknown>()
+      let unexpectedError: unknown
+      try {
+        // Retry CRABOT_PROCESS_SIGNAL during teardown (e.g. Windows rundown after manager.stop()),
+        // matching known-process-stop.cjs, while still requiring verified kernel exit of every process.
+        await vi.waitFor(() => {
+          for (const item of processes) {
+            if (probeKnownProcessExit([item]).state === 'stopped') { signalErrors.delete(item); continue }
+            if (signalled.has(item)) continue
+            try { native.terminateKnownProcess(item); signalled.add(item); signalErrors.delete(item) }
+            catch (error: any) {
+              if (error?.code !== 'CRABOT_PROCESS_SIGNAL') { unexpectedError = unexpectedError ?? error; continue }
+              signalErrors.set(item, error)
+            }
+          }
+          if (unexpectedError) return
+          expect(probeKnownProcessExit(processes).state).toBe('stopped')
+        }, { timeout: 5000 })
+      } catch (error) { throw signalErrors.values().next().value ?? error }
+      if (unexpectedError) throw unexpectedError
       locks.releaseCliLock(lock)
       await fs.rm(root, { recursive: true, force: true })
     }
