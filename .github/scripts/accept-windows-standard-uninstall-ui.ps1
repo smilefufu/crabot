@@ -94,6 +94,16 @@ public class CrabotRemovalUI {
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr window);
  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+ [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr window);
+ [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window,int cmd);
+ [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
+ [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach,uint attachTo,bool fAttach);
+ [DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+ [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+ [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr window);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr window);
+ [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window,int id);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window,out RECT rect);
  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window,ref POINT point);
@@ -113,13 +123,61 @@ public class CrabotRemovalUI {
  public static int[] Rect(IntPtr window){RECT rect;GetWindowRect(window,out rect);return new int[]{rect.Left,rect.Top,rect.Right,rect.Bottom};}
  // Real input, as a person at the machine gives it: it reaches whatever has the focus.
  public static void Raise(IntPtr window){SetWindowPos(window,new IntPtr(-1),0,0,0,0,0x0001|0x0002|0x0040);}
+ public static bool Focus(IntPtr window){
+  if (IsIconic(window)) { ShowWindow(window,9); }
+  Raise(window);
+  IntPtr fg=GetForegroundWindow();
+  uint dummy=0;
+  uint curTid=GetCurrentThreadId();
+  uint fgTid=fg!=IntPtr.Zero ? GetWindowThreadProcessId(fg,out dummy) : 0;
+  uint targetTid=GetWindowThreadProcessId(window,out dummy);
+  bool attachedFg=false, attachedTarget=false;
+  try {
+   if (fgTid!=0 && fgTid!=curTid) { attachedFg=AttachThreadInput(curTid,fgTid,true); }
+   if (targetTid!=0 && targetTid!=curTid && targetTid!=fgTid) { attachedTarget=AttachThreadInput(curTid,targetTid,true); }
+   BringWindowToTop(window);
+   return SetForegroundWindow(window);
+  } finally {
+   if (attachedTarget) { AttachThreadInput(curTid,targetTid,false); }
+   if (attachedFg) { AttachThreadInput(curTid,fgTid,false); }
+  }
+ }
+ public static uint WindowAt(IntPtr window,int x,int y){
+  POINT point=new POINT();point.X=x;point.Y=y;
+  if (!ClientToScreen(window,ref point)) { return 0; }
+  IntPtr hit=WindowFromPoint(point);
+  return hit!=IntPtr.Zero ? Pid(hit) : 0;
+ }
  public static void ClickAt(IntPtr window,int x,int y){POINT point=new POINT();point.X=x;point.Y=y;ClientToScreen(window,ref point);SetCursorPos(point.X,point.Y);mouse_event(2,0,0,0,UIntPtr.Zero);mouse_event(4,0,0,0,UIntPtr.Zero);}
  public static void TypeKey(byte key){keybd_event(key,0,0,UIntPtr.Zero);keybd_event(key,0,2,UIntPtr.Zero);}
+ public static void PostSysKeyMenu(IntPtr window){PostMessage(window,0x0112,new IntPtr(0xF100),IntPtr.Zero);}
+ public static void PostAlt(IntPtr window){
+  PostMessage(window,0x0104,new IntPtr(0x12),new IntPtr(0x20380001));
+  System.Threading.Thread.Sleep(80);
+  PostMessage(window,0x0101,new IntPtr(0x12),new IntPtr(unchecked((int)0xC0380001u)));
+ }
+ public static void PostClick(IntPtr window,int x,int y){
+  IntPtr lp=new IntPtr((y<<16)|(x & 0xFFFF));
+  PostMessage(window,0x0201,new IntPtr(1),lp);
+  System.Threading.Thread.Sleep(50);
+  PostMessage(window,0x0202,IntPtr.Zero,lp);
+ }
+ public static void PostKey(IntPtr window,byte key,uint scan,bool extended){
+  uint down=1u|(scan<<16)|(extended ? 0x01000000u : 0u);
+  uint up=down|0xC0000000u;
+  PostMessage(window,0x0100,new IntPtr(key),new IntPtr(unchecked((int)down)));
+  System.Threading.Thread.Sleep(40);
+  PostMessage(window,0x0101,new IntPtr(key),new IntPtr(unchecked((int)up)));
+ }
  // Electron's own dialog-helper sends TDM_CLICK_BUTTON (WM_USER+102) with IDs 100+index.
  public static void ClickTaskButton(IntPtr window,int index){SendMessage(window,0x0466,(IntPtr)(100+index),IntPtr.Zero);}
  // TDM_CLICK_VERIFICATION (WM_USER+113): wParam TRUE checks the verification box.
  public static void CheckTaskVerification(IntPtr window){SendMessage(window,0x0471,(IntPtr)1,IntPtr.Zero);}
- public static void Click(IntPtr window){PostMessage(window,0x00F5,IntPtr.Zero,IntPtr.Zero);}
+ public static void Click(IntPtr window){
+  IntPtr parent=GetParent(window);int id=GetDlgCtrlID(window);
+  if (parent!=IntPtr.Zero && id>0) { PostMessage(parent,0x0111,new IntPtr(id & 0xFFFF),window); }
+  else { PostMessage(window,0x00F5,IntPtr.Zero,IntPtr.Zero); }
+ }
 }
 '@
 $owned = [Collections.Generic.HashSet[uint32]]::new()
@@ -225,10 +283,25 @@ function Get-MainWindow {
  }
  return $best
 }
+function Expand-Element($Element) {
+ $pattern = $null
+ try { if ($Element.TryGetCurrentPattern([Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$pattern)) { $pattern.Expand(); return $true } } catch {}
+ return Invoke-Element $Element
+}
+function Try-ExpandTopMenu([IntPtr]$Main) {
+ $top = Find-MenuItem 'CRABOT*' $Main
+ if ($top -and (Expand-Element $top)) { Start-Sleep -Milliseconds 600; return $true }
+ return $false
+}
 function Show-MainWindow([IntPtr]$Main) {
- [CrabotRemovalUI]::Raise($Main)
+ [void][CrabotRemovalUI]::Focus($Main)
+ $rect = [CrabotRemovalUI]::Rect($Main)
+ $w = [Math]::Max(80, $rect[2] - $rect[0])
+ $cx = [Math]::Min(400, [int]($w / 2))
  # The caption takes a click without doing anything else, and gives the focus.
- [CrabotRemovalUI]::ClickAt($Main, 400, -12)
+ if ($rect[1] -ge 0 -and ($rect[0] + $cx) -ge 0) {
+  [CrabotRemovalUI]::ClickAt($Main, $cx, -12)
+ }
  Start-Sleep -Milliseconds 500
 }
 function Open-FirstMenu([IntPtr]$Main, [bool]$Reveal) {
@@ -236,15 +309,40 @@ function Open-FirstMenu([IntPtr]$Main, [bool]$Reveal) {
  if ($Reveal) { [CrabotRemovalUI]::TypeKey([byte]0x12); Start-Sleep -Milliseconds 700 }
  # Released over a visible bar, Alt already opens the first menu itself.
  if (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)) { return }
+ if ((Try-ExpandTopMenu $Main) -and (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero))) { return }
  # Else its first title is where the bar sits once the bar is visible.
  [CrabotRemovalUI]::ClickAt($Main, 24, 10)
  Start-Sleep -Milliseconds 700
+}
+# Fallback when the hosted runner denies foreground/hardware input: deliver
+# menu-reveal and click/key messages directly to the owned main window.
+function Open-MenuByMessage([IntPtr]$Main) {
+ [CrabotRemovalUI]::PostSysKeyMenu($Main); Start-Sleep -Milliseconds 600
+ if (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)) { return $true }
+ if ((Try-ExpandTopMenu $Main) -and (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero))) { return $true }
+ [CrabotRemovalUI]::PostAlt($Main); Start-Sleep -Milliseconds 600
+ if (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)) { return $true }
+ if ((Try-ExpandTopMenu $Main) -and (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero))) { return $true }
+ [CrabotRemovalUI]::PostClick($Main, 24, 10); Start-Sleep -Milliseconds 600
+ if (Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)) { return $true }
+ $target = $Main
+ foreach ($w in [CrabotRemovalUI]::Windows()) {
+  if ([CrabotRemovalUI]::IsWindowVisible($w) -and [CrabotRemovalUI]::Pid($w) -eq $MenuPid -and $w -ne $Main) {
+   $cls = [CrabotRemovalUI]::ClassName($w)
+   if ($cls -eq '#32768' -or $cls -like 'Chrome_WidgetWin_*') { $target = $w; break }
+  }
+ }
+ foreach ($i in 1, 2, 3) { [CrabotRemovalUI]::PostKey($target, [byte]0x26, [uint32]0x48, $true); Start-Sleep -Milliseconds 250 }
+ [CrabotRemovalUI]::PostKey($target, [byte]0x0D, [uint32]0x1C, $false); Start-Sleep -Milliseconds 400
+ return $false
 }
 # A menu the application does not expose is still a menu: with nothing selected,
 # Up takes the last item, so the removal is three keys away. Separators are skipped.
 function Select-UninstallByKey([IntPtr]$Main) {
  [CrabotRemovalUI]::TypeKey([byte]0x1B); Start-Sleep -Milliseconds 400
- [CrabotRemovalUI]::ClickAt($Main, 24, 10); Start-Sleep -Milliseconds 800
+ if (!(Try-ExpandTopMenu $Main)) {
+  [CrabotRemovalUI]::ClickAt($Main, 24, 10); Start-Sleep -Milliseconds 800
+ }
  foreach ($key in 0x26, 0x26, 0x26, 0x0D) { [CrabotRemovalUI]::TypeKey([byte]$key); Start-Sleep -Milliseconds 300 }
 }
 function Get-MenuDiagnostic([IntPtr]$Main) {
@@ -253,11 +351,28 @@ function Get-MenuDiagnostic([IntPtr]$Main) {
   foreach ($element in (Find-MenuElements $window)) { try { $name = $element.Current.Name; if ($name) { $name } } catch {} }
  }) | Select-Object -First 40
  $record = @{ class = ''; title = '' }
- if ($Main -ne [IntPtr]::Zero) { $record = Get-WindowRecord $Main }
- return @{ menu_items = @($items); main_class = $record.class; main_title = $record.title }
+ $rect = @()
+ $iconic = $false
+ $captionPid = 0
+ if ($Main -ne [IntPtr]::Zero) {
+  $record = Get-WindowRecord $Main
+  $rect = [CrabotRemovalUI]::Rect($Main)
+  $iconic = [CrabotRemovalUI]::IsIconic($Main)
+  $captionPid = [CrabotRemovalUI]::WindowAt($Main, [Math]::Min(400, [int]([Math]::Max(80, $rect[2] - $rect[0]) / 2)), -12)
+ }
+ $fg = [CrabotRemovalUI]::GetForegroundWindow()
+ return @{
+  menu_items = @($items); main_class = $record.class; main_title = $record.title;
+  rect = @($rect); iconic = [bool]$iconic; caption_pid = $captionPid;
+  fg_match = [bool]($fg -eq $Main -and $Main -ne [IntPtr]::Zero);
+  fg_title = if ($fg -ne [IntPtr]::Zero) { [CrabotRemovalUI]::Text($fg) } else { '' };
+  fg_class = if ($fg -ne [IntPtr]::Zero) { [CrabotRemovalUI]::ClassName($fg) } else { '' };
+  screen = @([CrabotRemovalUI]::GetSystemMetrics(0), [CrabotRemovalUI]::GetSystemMetrics(1));
+ }
 }
 $menuAttempts = 0
 $menuDone = $false
+$menuKeysEmitted = $false
 $menuNext = Get-Date
 $seen = [Collections.Generic.HashSet[string]]::new()
 $deadline = (Get-Date).AddMinutes($Minutes)
@@ -271,6 +386,7 @@ while ((Get-Date) -lt $deadline) {
   if (!(Test-Owned $owner)) { continue }
   $record = Get-WindowRecord $window
   if ($record.title -eq '卸载 CRABOT' -or $record.title -eq '继续卸载') {
+   $menuDone = $true
    if ($CheckDeleteData -and $record.title -eq '卸载 CRABOT') {
     [void][CrabotRemovalUI]::CheckTaskVerification($window); Emit 'delete-data-checked' @{}
    }
@@ -280,6 +396,7 @@ while ((Get-Date) -lt $deadline) {
    continue
   }
   if ($record.title -eq '尚未卸载') {
+   $menuDone = $true
    # Read before answering: the reason is the point of this event, and the dialog
    # leaves when it is answered. Its text has no window of its own, so it is read
    # through accessibility.
@@ -291,6 +408,7 @@ while ((Get-Date) -lt $deadline) {
   if ($record.class -eq '#32770') {
    $button = [CrabotRemovalUI]::GetDlgItem($window, 1)
    if ($button -ne [IntPtr]::Zero -and [CrabotRemovalUI]::IsWindowEnabled($button) -and ([CrabotRemovalUI]::Text($button) -match '完成|Finish')) {
+    $menuDone = $true
     Emit 'finish-clicked' @{ label = [CrabotRemovalUI]::Text($button); texts = $record.texts }
     [void][CrabotRemovalUI]::SetForegroundWindow($window)
     [CrabotRemovalUI]::Click($button)
@@ -316,26 +434,37 @@ while ((Get-Date) -lt $deadline) {
  # The first look only wakes the application's accessibility; the second one
  # shows its hidden menu bar; the last one uses keys, which need nothing from
  # the application. A window that is not there at all is reported once.
- if ($MenuPid -and !$menuDone -and $menuAttempts -lt 3 -and (Get-Date) -ge $menuNext) {
+ if ($MenuPid -and !$menuDone -and $menuAttempts -lt 8 -and (Get-Date) -ge $menuNext) {
   $menuAttempts++
   $main = Get-MainWindow
   $item = Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)
-  if (!$item -and $main -ne [IntPtr]::Zero -and $menuAttempts -ge 2) {
+  if (!$item -and $main -ne [IntPtr]::Zero -and $menuAttempts -ge 2 -and $menuAttempts -le 3) {
    Show-MainWindow $main
    Open-FirstMenu $main ($menuAttempts -eq 2)
    $item = Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)
   }
   if ($item -and (Invoke-Element $item)) { $menuDone = $true; Emit 'menu-clicked' @{ attempt = $menuAttempts } }
+  elseif ($main -eq [IntPtr]::Zero -and $menuAttempts -ge 3) { $menuDone = $true; Emit 'menu-failed' @{ reason = 'window-missing' } }
   elseif ($menuAttempts -eq 3) {
-   if ($main -eq [IntPtr]::Zero) { Emit 'menu-failed' @{ reason = 'window-missing' } }
+   Select-UninstallByKey $main
+   $menuKeysEmitted = $true
+   $diag = Get-MenuDiagnostic $main
+   $diag['attempt'] = $menuAttempts
+   Emit 'menu-keys-sent' $diag
+  }
+  elseif ($menuAttempts -ge 4 -and $main -ne [IntPtr]::Zero) {
+   Show-MainWindow $main
+   [void](Open-MenuByMessage $main)
+   $item = Find-MenuItem '卸载 CRABOT*' ([IntPtr]::Zero)
+   if ($item -and (Invoke-Element $item)) { $menuDone = $true; Emit 'menu-clicked' @{ attempt = $menuAttempts; mode = 'message' } }
    else {
-    Select-UninstallByKey $main
-    $menuDone = $true
-    # What the application exposed is kept with the keys that were sent instead.
-    Emit 'menu-keys-sent' @{ menu_items = (Get-MenuDiagnostic $main).menu_items }
+    $diag = Get-MenuDiagnostic $main
+    $diag['attempt'] = $menuAttempts
+    $ev = if (!$menuKeysEmitted) { $menuKeysEmitted = $true; 'menu-keys-sent' } else { 'menu-retry' }
+    Emit $ev $diag
    }
   }
-  $menuNext = (Get-Date).AddSeconds(3)
+  $menuNext = (Get-Date).AddSeconds(4)
  }
  Start-Sleep -Milliseconds 150
 }

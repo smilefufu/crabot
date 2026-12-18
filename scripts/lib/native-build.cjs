@@ -42,7 +42,9 @@ function trustedPaths(root, files) {
     let shell = path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
     let useCore = false
     if (process.arch === 'arm64') {
-      const programFiles = readEnv('PROGRAMFILES')
+      // Stripped-env child launchers omit PROGRAMFILES; fall back to the admin-owned Program Files on SYSTEMROOT's drive.
+      const systemDrive = path.win32.parse(systemRoot).root
+      const programFiles = readEnv('PROGRAMFILES') || (systemDrive ? path.join(systemDrive, 'Program Files') : '')
       if (programFiles) {
         const candidate = path.join(programFiles, 'PowerShell/7/pwsh.exe')
         try {

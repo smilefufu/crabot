@@ -252,6 +252,34 @@ test('Windows ARM64 prefers non-symlink PowerShell 7 under ProgramFiles and fall
   assert.equal(x64.command, legacy)
   assert.equal(x64.options.timeout, 30000)
   assert.equal(x64.options.env.POWERSHELL_UPDATECHECK, undefined)
+  // Stripped-env child launchers omit PROGRAMFILES; arm64 derives Program Files from SYSTEMROOT's drive root.
+  const derivedCandidate = path.join('C:\\', 'Program Files', 'PowerShell/7/pwsh.exe')
+  const derivedLegacy = path.join('C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const runStripped = (arch, stat) => {
+    const module = { exports: {} }
+    let call
+    vm.runInNewContext(source, {
+      module,
+      process: { platform: 'win32', arch, env: { SYSTEMROOT: 'C:\\Windows' } },
+      require: name => {
+        if (name === 'node:child_process') return { execFileSync: (command, _args, options) => { call = { command, options } } }
+        if (name === 'node:fs') {
+          return { ...nodeFs, lstatSync: (target, ...rest) => {
+            if (target !== derivedCandidate) return nodeFs.lstatSync(target, ...rest)
+            if (!stat) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            return stat
+          } }
+        }
+        return require(name)
+      },
+    })
+    module.exports.trustedPaths(product.replace(/[\\/]$/, ''), [])
+    return call
+  }
+  assert.equal(runStripped('arm64', { isSymbolicLink: () => false, isFile: () => true }).command, derivedCandidate)
+  assert.equal(runStripped('arm64', { isSymbolicLink: () => true, isFile: () => true }).command, derivedLegacy)
+  assert.equal(runStripped('arm64', null).command, derivedLegacy)
+  assert.equal(runStripped('x64', { isSymbolicLink: () => false, isFile: () => true }).command, derivedLegacy)
 })
 if (process.platform === 'win32') test('a real directory grants may only add entries; changing existing native inputs is refused', async t => {
   const run = promisify(execFile), parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'Crabot 原生目录权限 ')))
