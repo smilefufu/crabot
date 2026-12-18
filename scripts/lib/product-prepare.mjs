@@ -103,7 +103,7 @@ export async function prepareProductRuntime(root, { cache, version = 'desktop-de
   const config = JSON.parse(await fs.readFile(join(configRoot, 'runtime.json'), 'utf8'))
   const seeds = JSON.parse(await fs.readFile(join(configRoot, 'python-seed.json'), 'utf8'))
   const target = process.platform + '-' + process.arch
-  if (!config.node[target] || !config.uv[target] || !config.rg[target]) throw new Error('Unsupported product runtime: ' + target)
+  if (!config.node[target] || !config.uv[target] || !config.rg[target] || (windows && !config.portable_git?.[target])) throw new Error('Unsupported product runtime: ' + target)
   // Scrapling is a separately locked product environment. Its producer runs at build time.
   const browser = scrapling.loadRuntime(root, { full: true })
   if (browser.manifest.versions.python !== config.versions.python) throw new Error('Product Python version mismatch')
@@ -150,7 +150,7 @@ export async function prepareProductRuntime(root, { cache, version = 'desktop-de
     await license(directory, 'ripgrep', config.versions.rg, rgUrl)
 
     if (windows) {
-      const git = config.portable_git
+      const git = config.portable_git[target]
       const url = 'https://github.com/git-for-windows/git/releases/download/v' + git.version + '/' + git.name
       const archive = await downloadProductAsset({ ...git, url }, cache, { signal })
       await run('7z', ['x', archive, '-o' + join(directory, 'git'), '-y'])

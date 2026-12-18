@@ -6,7 +6,9 @@ const manifest = { schema_version: 1, app_id: 'com.crabot.desktop', platform: 'l
   artifact: { file: 'Crabot-1.2.3-linux-x64.tar.gz', size: 123, sha256: 'b'.repeat(64) } }
 test('release manifest has one strict nested format and deterministic canonical order', () => {
   assert.equal(serializeDesktopReleaseManifest({ artifact: manifest.artifact, ...manifest }), JSON.stringify(manifest) + '\n')
-  for (const value of [{ ...manifest, unknown: true }, { ...manifest, app_id: 'another.app' }, { ...manifest, platform: 'win32', arch: 'arm64' },
+  assert.equal(DesktopReleaseManifestSchema.safeParse({ ...manifest, platform: 'win32', arch: 'arm64',
+    artifact: { ...manifest.artifact, file: 'Crabot-1.2.3-win32-arm64.zip' } }).success, true)
+  for (const value of [{ ...manifest, unknown: true }, { ...manifest, app_id: 'another.app' }, { ...manifest, platform: 'linux', arch: 'arm64' },
     { ...manifest, selection: { ...manifest.selection, unknown: true } }, { ...manifest, artifact: { ...manifest.artifact, url: 'https://example.test' } }]) {
     assert.equal(DesktopReleaseManifestSchema.safeParse(value).success, false)
   }
@@ -24,7 +26,7 @@ test('signature envelope rejects duplicates, unknown fields and noncanonical 64-
   }
 })
 test('metadata names are derived solely from a supported platform and architecture', () => {
-  for (const [platform, arch] of [['darwin', 'arm64'], ['darwin', 'x64'], ['win32', 'x64'], ['linux', 'x64']]) {
+  for (const [platform, arch] of [['darwin', 'arm64'], ['darwin', 'x64'], ['win32', 'x64'], ['win32', 'arm64'], ['linux', 'x64']]) {
     assert.deepEqual(desktopReleaseMetadataNames(platform, arch), { manifest: `crabot-desktop-${platform}-${arch}.manifest.json`, signatures: `crabot-desktop-${platform}-${arch}.signatures.json` })
   }
   assert.throws(() => desktopReleaseMetadataNames('linux', 'arm64'))

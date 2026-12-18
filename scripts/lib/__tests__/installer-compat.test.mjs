@@ -68,7 +68,9 @@ test('release preflight rejects Git Bash and Linux ARM64 before installing prere
 })
 test('asset selection uses Windows ZIP and rejects unpublished architectures', () => {
   assert.equal(release.detectPlatform('win32', 'x64'), 'windows-x64')
+  assert.equal(release.detectPlatform('win32', 'arm64'), 'windows-arm64')
   assert.match(release.getReleaseUrls('v2026.10.12.4', 'windows-x64').url, /windows-x64\.zip$/)
+  assert.match(release.getReleaseUrls('v2026.10.12.4', 'windows-arm64').url, /windows-arm64\.zip$/)
   assert.match(release.getReleaseUrls('v2026.10.12.4', 'darwin-x64').url, /darwin-x64\.tar\.gz$/)
   assert.throws(() => release.detectPlatform('linux', 'arm64'), /unsupported platform/)
 })

@@ -51,13 +51,28 @@ ShowUninstDetails show
 !insertmacro addLangs
 Function .onInit
   !insertmacro check64BitAndSetRegView
+!ifdef APP_ARM64
+  ${IfNot} ${IsNativeARM64}
+    MessageBox MB_OK|MB_ICONSTOP "此安装包仅适用于 Windows 11 ARM64 设备。请在 x64 设备上使用对应的 Windows x64 安装包。"
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+!endif
   StrCpy $CreateDesktopShortcut ${BST_CHECKED}
   ReadRegStr $0 HKLM "SOFTWARE\Microsoft\Windows NT\CurrentVersion" "CurrentBuildNumber"
+!ifdef APP_ARM64
+  IntCmp $0 22000 Supported Unsupported Supported
+  Unsupported:
+    MessageBox MB_OK|MB_ICONSTOP "Crabot (Windows ARM64) 需要 Windows 11 (Build 22000) 或更新版本。"
+    SetErrorLevel 1
+    Quit
+!else
   IntCmp $0 19041 Supported Unsupported Supported
   Unsupported:
     MessageBox MB_OK|MB_ICONSTOP "Crabot 需要 Windows 10 (2004 / Build 19041) 或更新版本。"
     SetErrorLevel 1
     Quit
+!endif
   Supported:
   ; The archive is the only large TEMP file. Decoded programs go to the chosen disk.
   System::Call 'Kernel32::GetDiskFreeSpaceExW(t "$TEMP", *l .r1, p 0, p 0)i.r0'
@@ -173,7 +188,11 @@ Section "安装 Crabot"
   Abort "未找到卸载程序，未做更改。请改选保留数据重新安装。"
   RemovalStateChecked:
   IfFileExists "$INSTDIR\program\desktop-payload.json" +2
+!ifdef APP_ARM64_UNPACKED_SIZE
+  AddSize ${APP_ARM64_UNPACKED_SIZE}
+!else
   AddSize ${APP_64_UNPACKED_SIZE}
+!endif
   InitPluginsDir
   File /oname=$PLUGINSDIR\7za.exe "${CRABOT_DECODER}"
   IfFileExists "$PLUGINSDIR\directory.exe" +2
