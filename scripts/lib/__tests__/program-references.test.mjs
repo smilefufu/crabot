@@ -23,6 +23,8 @@ for (const mode of ['open', 'closed', 'near-prefix']) test('native reference que
   const input = { roots: [root], files: [file] }
   const result = await native.inspectProgramReferences(input)
   assert.equal(typeof result.incomplete, 'boolean')
+  if (result.incomplete) assert.ok(typeof result.incomplete_reason === 'string' && result.incomplete_reason.length > 0 && /^[\x20-\x7e]+$/.test(result.incomplete_reason))
+  else assert.equal(result.incomplete_reason, undefined)
   assert.equal(result.complete, !result.incomplete && result.unknown_pids.length === 0)
   assert.equal(Object.values(result.unknown_stages).reduce((sum, count) => sum + count, 0), result.unknown_pids.length)
   assert.deepEqual(result.unknown_details.map(item => item.pid).sort((a, b) => a - b), result.unknown_pids)

@@ -39,14 +39,21 @@ export async function prepareRetainedProductReinstall({ installRoot, payload, pr
   let dataLock, proof
   const withReferenceDiagnosis = async (stage, action) => {
     const inspect = identity.inspectProgramReferences
-    let observation
+    let observation, fileCount = 0, elapsedMs = 0
     // Preserve the first actual observation on failure; a second query can hide
     // a transient process generation change. Results and product policy are unchanged.
-    identity.inspectProgramReferences = async query => { observation = await inspect(query); return observation }
+    identity.inspectProgramReferences = async query => {
+      fileCount = Array.isArray(query?.files) ? query.files.length : 0
+      const queryStarted = performance.now()
+      try { observation = await inspect(query); return observation }
+      finally { elapsedMs = Math.round(performance.now() - queryStarted) }
+    }
     try { return await action() }
     catch (error) {
       if (observation) console.log('CRABOT_RETAINED_REFERENCE_DIAGNOSIS ' + JSON.stringify({ stage: error.stage ?? stage,
-        inventory_file_count: desktopRemovalProgramEntries(proof).length, complete: observation.complete, incomplete: observation.incomplete,
+        inventory_file_count: desktopRemovalProgramEntries(proof).length, file_count: fileCount, elapsed_ms: elapsedMs,
+        complete: observation.complete, incomplete: observation.incomplete,
+        ...(observation.incomplete_reason ? { incomplete_reason: observation.incomplete_reason } : {}),
         holders: observation.processes.slice(0, 8).map(item => ({ pid: item.pid, parent: item.parent, image: path.basename(item.executable) })),
         holder_count: observation.processes.length, unknown_count: observation.unknown_pids.length, unknown: observation.unknown_details.slice(0, 16).map(item => {
           let current; try { current = identity.inspectProcess(item.pid) } catch {}
