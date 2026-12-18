@@ -54,7 +54,7 @@ export function filenameToManagerKey(filename: string): ManagerKey | undefined {
 
 async function writeJsonAtomic(path: string, data: unknown, privateFile = false, confirmPublication = false): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}${FILE_SUFFIX}`)
-  const directory = confirmPublication ? await fs.open(dirname(path), 'r') : undefined
+  const directory = confirmPublication && process.platform !== 'win32' ? await fs.open(dirname(path), 'r') : undefined
   try {
     // Detect unsupported directory barriers while the original capacity proof is still in place.
     await directory?.sync()

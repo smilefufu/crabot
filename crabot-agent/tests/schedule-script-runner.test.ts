@@ -601,4 +601,25 @@ describe('ScheduleScriptRunner', () => {
     expect(f.deliver.mock.calls[1][0]).toMatchObject({ triggerId: 't-default-always', outcome: 'succeeded' })
   })
 
+  it('persists and settles schema_version 2 markers on win32 without opening the directory handle', async () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
+    const open = vi.spyOn(fs, 'open')
+    const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+      if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+      if (request.operation !== 'run') throw new Error('Unexpected request')
+      return { outcome: { kind: 'exit', exit_code: 0, stdout_bytes: 2, stderr_bytes: 0,
+        stdout_has_non_whitespace: true, output_tail: 'ok', cleanup: 'complete' } }
+    })
+    try {
+      const f = await fixture(undefined, { managedScript: () => managed })
+      await f.runner.admit(managedRun)
+      await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+      expect(open.mock.calls.some(([targetPath]) => String(targetPath) === f.markerDir)).toBe(false)
+      expect(f.deliver).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'succeeded', outputTail: 'ok' }))
+    } finally {
+      open.mockRestore()
+      platform.mockRestore()
+    }
+  })
+
 })

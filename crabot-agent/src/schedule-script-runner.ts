@@ -658,8 +658,10 @@ export class ScheduleScriptRunner {
         try { await file.writeFile(body); await file.sync() } finally { await file.close() }
         await fs.link(temporary, target)
         await fs.unlink(temporary)
-        const directory = await fs.open(this.deps.markerDir, 'r')
-        try { await directory.sync() } finally { await directory.close() }
+        if (process.platform !== 'win32') {
+          const directory = await fs.open(this.deps.markerDir, 'r')
+          try { await directory.sync() } finally { await directory.close() }
+        }
       } else {
         await fs.writeFile(temporary, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
         await fs.rename(temporary, target)

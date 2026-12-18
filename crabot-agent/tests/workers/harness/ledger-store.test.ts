@@ -415,4 +415,25 @@ describe('LedgerStore', () => {
       readFileSpy.mockRestore()
     }
   })
+
+  it('persists occupied external_presences on win32 without opening the ledger directory handle', async () => {
+    const key = 'fixture::win32-external-presence' as ManagerKey
+    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
+    const openSpy = vi.spyOn(fs, 'open')
+    const presence = {
+      incarnation_id: '9ac912ec-b830-4cc0-af57-0d3f783927db',
+      impl: 'codex' as const,
+      phase: 'prepared' as const,
+    }
+    try {
+      await store.upsertWorker(key, 'worker-win32-ext', () => makeWorker('worker-win32-ext', { manager_key: key }))
+      await store.replaceExternalPresence(key, 'worker-win32-ext', undefined, presence)
+      expect(openSpy.mock.calls.some(([target]) => String(target) === dir)).toBe(false)
+      const reloaded = await new LedgerStore(dir).findWorker('worker-win32-ext')
+      expect(reloaded?.worker.external_presences).toEqual([presence])
+    } finally {
+      openSpy.mockRestore()
+      platformSpy.mockRestore()
+    }
+  })
 })
