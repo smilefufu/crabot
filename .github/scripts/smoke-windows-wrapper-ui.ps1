@@ -1,4 +1,4 @@
-param(
+﻿param(
  [Parameter(Mandatory=$true)][string]$Installer,
  [string]$TemporaryDirectory,
  [string]$UpgradeInstaller,
@@ -34,7 +34,8 @@ public class WrapperUI {
  [DllImport("user32.dll",CharSet=CharSet.Unicode,EntryPoint="SendMessageTimeoutW")] public static extern IntPtr ReadText(IntPtr hwnd,uint message,IntPtr length,StringBuilder text,uint flags,uint timeout,out IntPtr result);
  [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd,int id);
  [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
- [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hwnd,uint message,IntPtr wparam,IntPtr lparam);
+ [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hwnd,uint message,IntPtr wparam,IntPtr lparam);
+ [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
  public static string Text(IntPtr hwnd) { var text=new StringBuilder(4096);IntPtr result;ReadText(hwnd,0xD,(IntPtr)text.Capacity,text,2,500,out result);return text.ToString(); }
  public static IntPtr[] Windows() { var result=new List<IntPtr>();EnumWindows((hwnd,unused)=>{result.Add(hwnd);return true;},IntPtr.Zero);return result.ToArray(); }
  public static IntPtr[] Children(IntPtr hwnd) { var result=new List<IntPtr>();EnumChildWindows(hwnd,(child,unused)=>{result.Add(child);return true;},IntPtr.Zero);return result.ToArray(); }
@@ -42,7 +43,7 @@ public class WrapperUI {
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder text,int length);
  public static bool Console(IntPtr hwnd) { var name=new StringBuilder(256);GetClassName(hwnd,name,name.Capacity);return name.ToString()=="ConsoleWindowClass" || name.ToString()=="CASCADIA_HOSTING_WINDOW_CLASS"; }
  public static uint Pid(IntPtr hwnd) { uint pid;GetWindowThreadProcessId(hwnd,out pid);return pid; }
- public static void Click(IntPtr hwnd) { SendMessage(hwnd,0xF5,IntPtr.Zero,IntPtr.Zero); }
+ public static void Click(IntPtr hwnd) { PostMessageW(hwnd,0x00F5,IntPtr.Zero,IntPtr.Zero); }
 }
 '@
 if ($TemporaryDirectory) {
@@ -61,6 +62,7 @@ $clicked = 0
 $finished = $false
 $verified = $false
 $observed = [Collections.Generic.HashSet[string]]::new()
+$clickedDescriptions = [Collections.Generic.HashSet[string]]::new()
 $deadline = (Get-Date).AddMinutes(10)
 try {
  while ((Get-Date) -lt $deadline) {
@@ -87,16 +89,21 @@ try {
     break
    }
    if ([WrapperUI]::Text($window) -eq '安装位置' -or $all -match 'CrabotInstaller.exe|旧安装接管') { throw 'A second installer or data admission appeared during installation' }
+   if (![WrapperUI]::IsWindowVisible($window)) { continue }
    $next = [WrapperUI]::GetDlgItem($window,1)
    if ($next -eq [IntPtr]::Zero -or ![WrapperUI]::IsWindowEnabled($next)) { continue }
    $label = [WrapperUI]::Text($next)
    if ($label -match '下一步|安装|Next|Install') {
-    [WrapperUI]::Click($next); $clicked++
-    Start-Sleep -Milliseconds 300
+    if ($clickedDescriptions.Add($description)) {
+     [void][WrapperUI]::SetForegroundWindow($window)
+     [WrapperUI]::Click($next); $clicked++
+     Start-Sleep -Milliseconds 300
+    }
    } elseif (!$finished -and $label -match '完成|Finish') {
     if (!(Test-Path -LiteralPath (Join-Path $target 'app/installers')) -and !(Test-Path -LiteralPath (Join-Path $target 'program/desktop-payload.json'))) { throw 'Finish appeared before the final programs were extracted' }
     if (Test-Path -LiteralPath (Join-Path $target 'data')) { throw 'Installer initialized business data before first GUI launch' }
     $finished=$true
+    [void][WrapperUI]::SetForegroundWindow($window)
     [WrapperUI]::Click($next)
     Write-Output 'CRABOT_WINDOWS_WRAPPER_UI finish_clicked=true installer_data_writes=false'
    }
@@ -192,6 +199,7 @@ try {
   [void]$owned.Add([uint32]$candidate.Id)
   if ($UpgradeLaunch -eq 'finish') {
    $candidateFinished = $false
+   $upgradeClickedPages = [Collections.Generic.HashSet[string]]::new()
    $finishLimit = (Get-Date).AddMinutes(10)
    while ((Get-Date) -lt $finishLimit) {
     foreach ($row in @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId)) {
@@ -201,12 +209,18 @@ try {
      if (!$owned.Contains([WrapperUI]::Pid($window))) { continue }
      $all = (@([WrapperUI]::Text($window)) + @([WrapperUI]::Children($window) | ForEach-Object { [WrapperUI]::Text($_) })) -join "`n"
      if ($all -match '无法关闭|Can.t modify|安装已中止|无法创建程序目录|Installation Aborted') { throw ('Candidate installer failed: ' + $all) }
+     if (![WrapperUI]::IsWindowVisible($window)) { continue }
      $next = [WrapperUI]::GetDlgItem($window,1)
      if ($next -eq [IntPtr]::Zero -or ![WrapperUI]::IsWindowEnabled($next)) { continue }
      $label = [WrapperUI]::Text($next)
-     if ($label -match '下一步|安装|Next|Install') { [WrapperUI]::Click($next); Start-Sleep -Milliseconds 300 }
-     elseif (!$candidateFinished -and $label -match '完成|Finish') {
+     if ($label -match '下一步|安装|Next|Install') {
+      if ($upgradeClickedPages.Add($all)) {
+       [void][WrapperUI]::SetForegroundWindow($window)
+       [WrapperUI]::Click($next); Start-Sleep -Milliseconds 300
+      }
+     } elseif (!$candidateFinished -and $label -match '完成|Finish') {
       $candidateFinished = $true
+      [void][WrapperUI]::SetForegroundWindow($window)
       [WrapperUI]::Click($next)
       Write-Output 'CRABOT_WINDOWS_UPGRADE finish_clicked=true direct_candidate_launch=false'
      }
