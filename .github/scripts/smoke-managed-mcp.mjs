@@ -24,7 +24,8 @@ if (isUnselectedStagedRelease(root)) {
   const exec = promisify(execFile)
   const stagedNode = join(root, process.platform === 'win32' ? '.product-runtime/node/node.exe' : '.product-runtime/node/bin/node')
   const nodeBin = existsSync(stagedNode) ? stagedNode : process.execPath
-  const tempParent = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'cb-cli-')))
+  const tempBase = await fs.realpath(process.env.RUNNER_TEMP || tmpdir())
+  const tempParent = await fs.realpath(await fs.mkdtemp(join(tempBase, 'c-')))
   const installRoot = join(tempParent, 'c'), installData = join(tempParent, 'd')
   const childEnv = { ...process.env, DATA_DIR: installData }
   for (const key of ['CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET', 'CRABOT_PRODUCT_REQUIRED']) delete childEnv[key]

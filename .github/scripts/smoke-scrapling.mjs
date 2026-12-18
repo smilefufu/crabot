@@ -24,7 +24,8 @@ if (isUnselectedStagedRelease(root)) {
   const exec = promisify(execFile)
   const stagedNode = join(root, process.platform === 'win32' ? '.product-runtime/node/node.exe' : '.product-runtime/node/bin/node')
   const nodeBin = existsSync(stagedNode) ? stagedNode : process.execPath
-  const tempParent = await realpath(await mkdtemp(join(tmpdir(), 'cb-cli-')))
+  const tempBase = await realpath(process.env.RUNNER_TEMP || tmpdir())
+  const tempParent = await realpath(await mkdtemp(join(tempBase, 'c-')))
   const installRoot = join(tempParent, 'c'), installData = join(tempParent, 'd')
   const childEnv = { ...process.env, DATA_DIR: installData }
   for (const key of ['CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET', 'CRABOT_PRODUCT_REQUIRED']) delete childEnv[key]
@@ -56,7 +57,7 @@ const { resolveScraplingConfig, loadRuntime } = require(join(root, 'scripts/lib/
 const { directory, manifest } = loadRuntime(root, { full: true })
 const cryptoCheck = spawnSync(join(directory, manifest.command), ['-I', '-B', fileURLToPath(new URL('./smoke-scrapling-crypto.py', import.meta.url)), directory], { env: process.env, stdio: 'inherit', timeout: 30000 })
 if (cryptoCheck.error || cryptoCheck.status !== 0) throw cryptoCheck.error ?? new Error(`cryptography check exited ${cryptoCheck.status}`)
-const privateDir = await mkdtemp(join(tmpdir(), 'crabot-scrapling-smoke-'))
+const privateDir = await mkdtemp(join(process.env.RUNNER_TEMP || tmpdir(), 'cb-scr-'))
 const site = createServer((req, res) => {
   if (req.url === '/cookie/set') res.setHeader('Set-Cookie', 'scrapling=retained; Path=/')
   res.setHeader('Content-Type', 'text/html')
