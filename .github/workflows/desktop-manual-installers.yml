@@ -314,8 +314,14 @@ jobs:
         run: |
           CRABOT_SYSTEM_PROXY_CI=1 node .github/scripts/probe-windows-system-proxy.mjs
           (cd crabot-shared && node --import tsx --test src/proxy-manager.test.ts)
-          pnpm --dir crabot-channel-slack test
-          if [ "${{ inputs.target }}" != "win32-arm64" ]; then
+          if [ "${{ inputs.target }}" = "win32-arm64" ]; then
+            # Spec D5b: slackapi/slack-cli has no windows_arm64 asset and crabot-channel-slack stays untouched.
+            # Keep all 160 channel/proxy/contract tests running; skip only the 7 CLI-onboarding/PowerShell-5.1 tests
+            # and positively verify ensureCli fails closed on win32-arm64.
+            pnpm --dir crabot-channel-slack exec vitest run -t '^(?!.*(refuses a corrupt archive without extracting or executing it|does not terminate a foreign process even if a stale receipt contains its PID|keeps the CLI and its PowerShell hooks in a hidden console from a GUI-style parent|runs generated config and manifest hooks with CLI arguments and special paths|preserves every native argument including quotes, empty strings and trailing slashes|drains both output pipes and preserves a nonzero child exit code|runs the generated credential handoff until its existing stop file is written))'
+            node --input-type=module -e 'import assert from "node:assert/strict"; import os from "node:os"; import path from "node:path"; import { ensureCli } from "./crabot-channel-slack/dist/cli-tools.js"; const expected = "\u6b64\u7cfb\u7edf\u6682\u4e0d\u652f\u6301 Slack \u672c\u5730\u6388\u6743"; await assert.rejects(() => ensureCli(path.join(os.tmpdir(), "crabot-slack-cli-unused"), new AbortController().signal), err => err instanceof Error && err.message.includes(expected)); console.log("CRABOT_SLACK_CLI_UNSUPPORTED_VERIFIED", process.platform + "-" + process.arch);'
+          else
+            pnpm --dir crabot-channel-slack test
             node .github/scripts/smoke-slack-onboarding.mjs
           fi
       - name: Existing stopped GUI update retains location and data
