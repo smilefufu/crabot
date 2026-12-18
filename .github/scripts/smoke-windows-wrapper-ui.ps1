@@ -41,7 +41,8 @@ public class WrapperUI {
  public static IntPtr[] Children(IntPtr hwnd) { var result=new List<IntPtr>();EnumChildWindows(hwnd,(child,unused)=>{result.Add(child);return true;},IntPtr.Zero);return result.ToArray(); }
  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
  [DllImport("user32.dll",CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr hwnd,StringBuilder text,int length);
- public static bool Console(IntPtr hwnd) { var name=new StringBuilder(256);GetClassName(hwnd,name,name.Capacity);return name.ToString()=="ConsoleWindowClass" || name.ToString()=="CASCADIA_HOSTING_WINDOW_CLASS"; }
+ public static string ClassName(IntPtr hwnd) { var name=new StringBuilder(256);GetClassName(hwnd,name,name.Capacity);return name.ToString(); }
+ public static bool Console(IntPtr hwnd) { var cls=ClassName(hwnd);return cls=="ConsoleWindowClass" || cls=="CASCADIA_HOSTING_WINDOW_CLASS"; }
  public static uint Pid(IntPtr hwnd) { uint pid;GetWindowThreadProcessId(hwnd,out pid);return pid; }
  public static void Click(IntPtr hwnd) { PostMessageW(hwnd,0x00F5,IntPtr.Zero,IntPtr.Zero); }
 }
@@ -64,14 +65,30 @@ $verified = $false
 $observed = [Collections.Generic.HashSet[string]]::new()
 $clickedDescriptions = [Collections.Generic.HashSet[string]]::new()
 $deadline = (Get-Date).AddMinutes(10)
+function Format-ConsoleWindow([IntPtr]$hwnd, $rows) {
+ $wpid = [WrapperUI]::Pid($hwnd)
+ $proc = $rows | Where-Object { [uint32]$_.ProcessId -eq $wpid } | Select-Object -First 1
+ $ppid = if ($proc) { [uint32]$proc.ParentProcessId } else { 0 }
+ $parent = if ($ppid) { $rows | Where-Object { [uint32]$_.ProcessId -eq $ppid } | Select-Object -First 1 } else { $null }
+ $wsl = @($rows | Where-Object { $_.Name -ieq 'wsl.exe' } | ForEach-Object {
+  $wp = [uint32]$_.ParentProcessId
+  $wparent = $rows | Where-Object { [uint32]$_.ProcessId -eq $wp } | Select-Object -First 1
+  @{ pid=$_.ProcessId; ppid=$wp; parent_name=$wparent.Name; in_owned=$owned.Contains([uint32]$_.ProcessId); cmd=if($_.CommandLine){$_.CommandLine.Substring(0,[Math]::Min(120,$_.CommandLine.Length))}else{''} }
+ })
+ return (@{ title=[WrapperUI]::Text($hwnd); class=[WrapperUI]::ClassName($hwnd); pid=$wpid; in_owned=$owned.Contains($wpid); name=$proc.Name; exe=$proc.ExecutablePath; ppid=$ppid; parent_name=$parent.Name; parent_exe=$parent.ExecutablePath; target_exists=(Test-Path -LiteralPath $target); wsl=$wsl } | ConvertTo-Json -Depth 4 -Compress)
+}
 try {
  while ((Get-Date) -lt $deadline) {
-  foreach ($row in @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId)) {
-   if ($owned.Contains([uint32]$row.ParentProcessId)) { [void]$owned.Add([uint32]$row.ProcessId) }
-  }
+  $rows = @(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine)
+  do {
+   $added = $false
+   foreach ($row in $rows) {
+    if ($owned.Contains([uint32]$row.ParentProcessId) -and $owned.Add([uint32]$row.ProcessId)) { $added = $true }
+   }
+  } while ($added)
   foreach ($window in [WrapperUI]::Windows()) {
    if (!$UpgradeInstaller -and [WrapperUI]::Console($window) -and [WrapperUI]::IsWindowVisible($window) -and !$originalConsoles.Contains($window)) {
-    throw ('Crabot installation/startup opened a visible console: ' + [WrapperUI]::Text($window))
+    throw ('Crabot installation/startup opened a visible console: ' + (Format-ConsoleWindow $window $rows))
    }
    if (!$owned.Contains([WrapperUI]::Pid($window))) { continue }
    $children = [WrapperUI]::Children($window)
@@ -97,6 +114,7 @@ try {
     if ($clickedDescriptions.Add($description)) {
      [void][WrapperUI]::SetForegroundWindow($window)
      [WrapperUI]::Click($next); $clicked++
+     Write-Output "CRABOT_WINDOWS_WRAPPER_UI click=$label count=$clicked"
      Start-Sleep -Milliseconds 300
     }
    } elseif (!$finished -and $label -match '完成|Finish') {
