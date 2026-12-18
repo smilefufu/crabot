@@ -445,6 +445,25 @@ export class ManagerRegistry {
     return this.loops.get(key)?.snapshotHumanInbound() ?? []
   }
 
+  /** Mirror `admin-web::system-tasks` outbound deliveries into `admin-web::admin-chat` history. */
+  async recordAdminSystemTasksDelivery(input: {
+    readonly messageId: string
+    readonly sentAt?: string
+    readonly text: string
+  }): Promise<boolean> {
+    if (this.disposed) return false
+    if (!input.messageId || !input.text.trim()) return false
+    const key = 'admin-web::admin-chat' as ManagerKey
+    try {
+      await this.ensureResumed(key)
+    } catch (error) {
+      console.warn('[ManagerRegistry] skip system-tasks mirror while admin-chat resume is blocked:', error)
+      return false
+    }
+    if (this.disposed || this.pendingResumes.has(key)) return false
+    return this.getOrCreate(key).recordExternalSystemDelivery(input)
+  }
+
   /** 惰性拉起:key 无实例则建;同 key 幂等返回同一实例。实例常驻内存,session 状态在盘上。 */
   getOrCreate(key: ManagerKey): ManagerLoop {
     const existing = this.loops.get(key)

@@ -130,6 +130,16 @@ export interface WorkerRecoveryNotice {
   consumed_at?: string
 }
 
+/** 内置执行器 Bash 认领的受管 Git worktree 记录（protocol-agent-v3 §3） */
+export interface ManagedWorktreeRecord {
+  path: string
+  common_dir: string
+  created_at: string
+  cleaned_at?: string
+  last_notified_fingerprint?: string
+  last_notified_at?: string
+}
+
 export interface LedgerWorker {
   worker_id: string
   /** Stable project/default binding; absent only on historical workers. */
@@ -159,6 +169,8 @@ export interface LedgerWorker {
   }
   report_to: { channel_id: ModuleId; session_id: SessionId; thread_id?: string }
   incarnations: Incarnation[]
+  /** Worktrees attributed to this worker via builtin Bash `git worktree add`. */
+  managed_worktrees?: ManagedWorktreeRecord[]
   /** Missing on historical ledgers means no recovery work is inferred. */
   recovery_notices?: WorkerRecoveryNotice[]
   legacy_source?: LegacySourceRef

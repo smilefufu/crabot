@@ -46,6 +46,8 @@ export interface BashBgContext {
   readonly traceContext?: BgEntityTraceContext
   readonly maxActivePerOwner?: number
   readonly onShellPromoted?: (record: BgShellRegistryRecord) => void
+  /** Optional command-level worktree observer invoked around execution (parent & child share BashBgContext). */
+  readonly onWorktreeCommand?: (command: string, cwd: string) => Promise<(() => Promise<void>) | undefined>
   /** Push notification sink — bg shell（转后台后）退出时调，由 worker 唤醒挂起的 loop + 排队通知。 */
   readonly onShellExit?: (info: {
     entity_id: string
@@ -219,6 +221,20 @@ async function runForegroundWithGrace(
   signal: AbortSignal | undefined,
   gracePeriodMs: number,
 ): Promise<ToolCallResult> {
+  const reconcileWorktrees = bgCtx.onWorktreeCommand
+    ? await bgCtx.onWorktreeCommand(command, cwd).catch(() => undefined)
+    : undefined
+  const onShellExit: BashBgContext['onShellExit'] | undefined = (reconcileWorktrees || bgCtx.onShellExit)
+    ? (info) => {
+        if (reconcileWorktrees) {
+          void reconcileWorktrees().catch((error) => {
+            console.warn('[Bash] background worktree reconcile failed:', error)
+          })
+        }
+        bgCtx.onShellExit?.(info)
+      }
+    : undefined
+
   const result = await runShellWithGrace({
     command,
     cwd,
@@ -230,8 +246,14 @@ async function runForegroundWithGrace(
     ...(bgCtx.onShellPromoted ? { onShellPromoted: bgCtx.onShellPromoted } : {}),
     ...(bgCtx.traceContext ? { traceContext: bgCtx.traceContext } : {}),
     ...(signal ? { abortSignal: signal } : {}),
-    ...(bgCtx.onShellExit ? { onShellExit: bgCtx.onShellExit } : {}),
+    ...(onShellExit ? { onShellExit } : {}),
   })
+
+  if (reconcileWorktrees && (result.kind === 'inline' || result.kind === 'background')) {
+    await reconcileWorktrees().catch((error) => {
+      console.warn('[Bash] worktree reconcile failed:', error)
+    })
+  }
 
   switch (result.kind) {
     case 'aborted':
