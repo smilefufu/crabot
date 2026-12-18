@@ -1,20 +1,60 @@
 #!/usr/bin/env node
 // Real offline dependency installation and Agent stdio connections; never starts MM.
 import assert from 'node:assert/strict'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import { join, dirname, resolve, delimiter } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createRequire } from 'node:module'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { promisify } from 'node:util'
 
-const root = resolve(process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '../..'))
+const root = await fs.realpath(resolve(process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '../..')))
+function isUnselectedStagedRelease(coreRoot) {
+  if (!existsSync(join(coreRoot, 'core-release.json')) && !existsSync(join(coreRoot, 'core-files.json'))) return false
+  if (process.platform === 'linux' && (existsSync('/etc/crabot/system/instances.json') || existsSync('/etc/crabot/cluster.version'))) return false
+  const req = createRequire(join(coreRoot, 'package.json'))
+  if (req('./scripts/lib/cli-location.cjs').locateCliInstallation(coreRoot)) return false
+  if (process.platform === 'darwin' && req('./scripts/lib/mac-app-binding.cjs').macAppPathForCore(coreRoot)) return false
+  if (process.platform === 'linux' && req('./scripts/lib/ubuntu-app-binding.cjs').ubuntuAppForCore(coreRoot)) return false
+  return true
+}
+if (isUnselectedStagedRelease(root)) {
+  const exec = promisify(execFile)
+  const stagedNode = join(root, process.platform === 'win32' ? '.product-runtime/node/node.exe' : '.product-runtime/node/bin/node')
+  const nodeBin = existsSync(stagedNode) ? stagedNode : process.execPath
+  const tempParent = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'cb-cli-')))
+  const installRoot = join(tempParent, 'c'), installData = join(tempParent, 'd')
+  const childEnv = { ...process.env, DATA_DIR: installData }
+  for (const key of ['CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET', 'CRABOT_PRODUCT_REQUIRED']) delete childEnv[key]
+  try {
+    const installScript = `import{pathToFileURL}from'node:url';import{join}from'node:path';
+      const[sourceRoot,installRoot,dataDir]=process.argv.slice(1);
+      const{installStandaloneCli}=await import(pathToFileURL(join(sourceRoot,'scripts/lib/standalone-cli-install.mjs')).href);
+      process.stdout.write((await installStandaloneCli({sourceRoot,installRoot,dataDir})).coreRoot);`
+    const { stdout: installedCore } = await exec(nodeBin, ['--input-type=module', '-e', installScript, root, installRoot, installData],
+      { env: childEnv, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 })
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), installedCore.trim(), ...process.argv.slice(3)],
+      { env: childEnv, stdio: 'inherit' })
+    const [code, signal] = await once(child, 'exit')
+    if (code !== 0) throw new Error(`Staged managed-mcp smoke failed (code=${code}, signal=${signal})`)
+    const verifyScript = `import{pathToFileURL}from'node:url';import{join}from'node:path';
+      const{verifyCoreRelease}=await import(pathToFileURL(join(process.argv[1],'scripts/lib/core-release.mjs')).href);
+      await verifyCoreRelease(process.argv[1]);`
+    await exec(nodeBin, ['--input-type=module', '-e', verifyScript, root],
+      { env: childEnv, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 })
+  } finally {
+    await fs.rm(tempParent, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+  process.exit(0)
+}
 const require = createRequire(join(root, 'crabot-admin/package.json'))
 const AdmZip = require('adm-zip')
 const { MCPServerManager } = require(join(root, 'crabot-admin/dist/mcp-skill-manager.js'))
 const { resolveManagedMcpConfig } = require(join(root, 'crabot-admin/dist/managed-mcp-runtime.js'))
 const { McpConnector } = await import(pathToFileURL(join(root, 'crabot-agent/dist/agent/mcp-connector.js')).href)
+const { createPersonalMcpTransport } = await import(pathToFileURL(join(root, 'crabot-agent/dist/agent/personal-mcp-transport.js')).href)
 const { ensureProductAgentVenv } = require(join(root, 'scripts/lib/product-python-env.cjs'))
 const { verifyCoreRelease } = await import(pathToFileURL(join(root, 'scripts/lib/core-release.mjs')).href)
 const { loadProductRuntime } = require(join(root, 'scripts/lib/product-runtime.cjs'))
@@ -22,7 +62,7 @@ const runtime = loadProductRuntime(root, { required: true, full: true })
 const exec = promisify(execFile)
 const data = await fs.realpath(await fs.mkdtemp(join(tmpdir(), 'Crabot MCP 中文 ')))
 const registry = new MCPServerManager(data, true)
-const connector = new McpConnector()
+const connector = new McpConnector(createPersonalMcpTransport())
 const inheritedSecret = process.env.CRABOT_CORE_AGENT_RUNTIME_BEARER
 process.env.CRABOT_CORE_AGENT_RUNTIME_BEARER = 'synthetic-must-not-reach-mcp'
 const run = async (command, args, env) => (await exec(command, args, {

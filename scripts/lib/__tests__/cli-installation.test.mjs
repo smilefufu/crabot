@@ -51,6 +51,8 @@ async function fixture(t) {
       executables: Object.fromEntries(['node', 'python', 'uv', 'bash', 'git', 'rg'].map(name => [name, relativeNode])),
       path_entries: [directory], python_home: directory, memory_packages: directory, seed_wheels: [],
       files: { [relativeNode]: { size: (await fs.stat(node)).size, sha256: bundledNodeHash } } }))
+    await fs.mkdir(path.join(root, 'crabot-agent'), { recursive: true })
+    await fs.writeFile(path.join(root, 'crabot-agent/workspace-data-compat.json'), JSON.stringify({ schema_version: 1, workspace_data_versions: [1] }) + '\n')
     for (const [file, content] of Object.entries(extraFiles)) {
       await fs.mkdir(path.dirname(path.join(root, file)), { recursive: true })
       await fs.writeFile(path.join(root, file), content)
@@ -222,6 +224,7 @@ test('personal CLI explains how to repair a missing runtime before Admin is avai
   const sourceRoot = await f.source('1.2.3', {
     'cli.mjs': readFileSync(new URL('../../../cli.mjs', import.meta.url)),
     'scripts/lib/cli-location.cjs': readFileSync(new URL('../cli-location.cjs', import.meta.url)),
+    'scripts/lib/ubuntu-app-binding.cjs': readFileSync(new URL('../ubuntu-app-binding.cjs', import.meta.url)),
     'scripts/_preflight.mjs': '',
     'scripts/start.mjs': `import { verifyCoreRelease } from ${JSON.stringify(new URL('../core-release.mjs', import.meta.url).href)}
       await verifyCoreRelease(process.env.CRABOT_HOME)`,
