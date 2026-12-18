@@ -45,7 +45,13 @@ public class WrapperUI {
  public static string ClassName(IntPtr hwnd) { var name=new StringBuilder(256);GetClassName(hwnd,name,name.Capacity);return name.ToString(); }
  public static bool Console(IntPtr hwnd) { var cls=ClassName(hwnd);return cls=="ConsoleWindowClass" || cls=="CASCADIA_HOSTING_WINDOW_CLASS"; }
  public static uint Pid(IntPtr hwnd) { uint pid;GetWindowThreadProcessId(hwnd,out pid);return pid; }
- public static void Click(IntPtr hwnd) { PostMessageW(hwnd,0x00F5,IntPtr.Zero,IntPtr.Zero); }
+ [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hwnd);
+ public static bool Click(IntPtr hwnd) {
+  IntPtr parent=GetParent(hwnd);int id=GetDlgCtrlID(hwnd);
+  if (parent!=IntPtr.Zero && id>0) { return PostMessageW(parent,0x0111,(IntPtr)(id & 0xFFFF),hwnd); }
+  return PostMessageW(hwnd,0x00F5,IntPtr.Zero,IntPtr.Zero);
+ }
 }
 '@
 if ($TemporaryDirectory) {
@@ -155,11 +161,12 @@ try {
    if ($label -match '下一步|安装|Next|Install') {
     if ($clickedDescriptions.Add($description)) {
      $fgOk = [WrapperUI]::SetForegroundWindow($window)
-     [WrapperUI]::Click($next); $clicked++
+     $fgMatch = ([WrapperUI]::GetForegroundWindow() -eq $window)
+     $posted = [WrapperUI]::Click($next); $clicked++
      $lastClickAt = Get-Date
      $lastClickDescription = $description
      $stallLogged = $false
-     Write-Output "CRABOT_WINDOWS_WRAPPER_UI click=$label count=$clicked fg=$fgOk"
+     Write-Output "CRABOT_WINDOWS_WRAPPER_UI click=$label count=$clicked posted=$posted fg=$fgOk fg_match=$fgMatch"
      Start-Sleep -Milliseconds 300
     } elseif (!$stallLogged -and $lastClickAt -and $description -eq $lastClickDescription -and ((Get-Date) - $lastClickAt).TotalSeconds -ge 10) {
      $stallLogged = $true
@@ -171,8 +178,8 @@ try {
     if (Test-Path -LiteralPath (Join-Path $target 'data')) { throw 'Installer initialized business data before first GUI launch' }
     $finished=$true
     [void][WrapperUI]::SetForegroundWindow($window)
-    [WrapperUI]::Click($next)
-    Write-Output 'CRABOT_WINDOWS_WRAPPER_UI finish_clicked=true installer_data_writes=false'
+    $finishPosted = [WrapperUI]::Click($next)
+    Write-Output "CRABOT_WINDOWS_WRAPPER_UI finish_clicked=true posted=$finishPosted installer_data_writes=false"
    }
   }
   if ($verified) { break }
@@ -283,12 +290,12 @@ try {
      if ($label -match '下一步|安装|Next|Install') {
       if ($upgradeClickedPages.Add($all)) {
        [void][WrapperUI]::SetForegroundWindow($window)
-       [WrapperUI]::Click($next); Start-Sleep -Milliseconds 300
+       [void][WrapperUI]::Click($next); Start-Sleep -Milliseconds 300
       }
      } elseif (!$candidateFinished -and $label -match '完成|Finish') {
       $candidateFinished = $true
       [void][WrapperUI]::SetForegroundWindow($window)
-      [WrapperUI]::Click($next)
+      [void][WrapperUI]::Click($next)
       Write-Output 'CRABOT_WINDOWS_UPGRADE finish_clicked=true direct_candidate_launch=false'
      }
     }
