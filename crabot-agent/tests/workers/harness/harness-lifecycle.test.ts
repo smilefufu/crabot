@@ -564,6 +564,34 @@ describe('WorkerHarness.executionStatus', () => {
     expect(await harness.executionStatus([{ ...idle, worker_id: 'unreadable' }, worker])).toBe('running')
   })
 
+  it('已结束的中断 builtin 子 Agent 不触发 unknown，stalled Shell 与缺结束时间的仍保守返回 unknown', async () => {
+    let entities: Array<{ entity_id: string; type?: 'shell' | 'agent'; status: 'running' | 'completed' | 'failed' | 'killed' | 'stalled'; ended_at: string | null }> = []
+    const { harness } = await makeHarness({}, { listWorkerBackground: async () => entities })
+    const worker = await harness.spawnWorker(spawnParams())
+    const idle = { ...worker, incarnations: worker.incarnations.map(inc => ({ ...inc, state: 'idle' as const })) }
+
+    entities = [{ entity_id: 'agent-1', type: 'agent', status: 'stalled', ended_at: '2026-12-17T01:52:08.179Z' }]
+    expect(await harness.executionStatus([idle])).toBe('idle')
+
+    entities = [
+      { entity_id: 'agent-1', type: 'agent', status: 'stalled', ended_at: '2026-12-17T01:52:08.179Z' },
+      { entity_id: 'shell-run', type: 'shell', status: 'running', ended_at: null },
+    ]
+    expect(await harness.executionStatus([idle])).toBe('running')
+
+    entities = [{ entity_id: 'agent-2', type: 'agent', status: 'stalled', ended_at: null }]
+    expect(await harness.executionStatus([idle])).toBe('unknown')
+
+    entities = [{ entity_id: 'agent-3', type: 'agent', status: 'stalled', ended_at: 'not-a-date' }]
+    expect(await harness.executionStatus([idle])).toBe('unknown')
+
+    entities = [{ entity_id: 'shell-1', type: 'shell', status: 'stalled', ended_at: '2026-12-17T01:52:08.179Z' }]
+    expect(await harness.executionStatus([idle])).toBe('unknown')
+
+    entities = [{ entity_id: 'agent-4', status: 'stalled', ended_at: '2026-12-17T01:52:08.179Z' }]
+    expect(await harness.executionStatus([idle])).toBe('unknown')
+  })
+
   it('原生子 Agent 使用已核验快照，读接口不重建 runtime；缺少历史停止时间不冒充当前未知', async () => {
     const { harness, fake } = await makeHarness({ implId: 'claude-code' })
     const worker = await harness.spawnWorker(spawnParams({ impl: 'claude-code' }))

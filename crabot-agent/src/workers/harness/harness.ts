@@ -5279,7 +5279,7 @@ export class WorkerHarness {
       try {
         const entities = await background.listWorkerBackground?.(worker.worker_id)
         if (entities?.some(entity => entity.status === 'running')) return 'running'
-        if (!entities || entities.some(entity => entity.status === 'stalled')) unknown = true
+        if (!entities || entities.some(entity => entity.status === 'stalled' && !isEndedInterruptedAgent(entity))) unknown = true
       } catch { unknown = true }
       if (worker.task.status === 'queued' || worker.incarnations.length === 0) { unknown = true; continue }
       if (!needsNativeObservation) continue
