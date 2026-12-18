@@ -9,7 +9,7 @@ import cryptography
 import jwt
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
-expected = "48.0.1" if sys.platform == "darwin" and platform.machine() == "x86_64" else "50.0.2"
+expected = "48.0.1" if sys.platform == "darwin" and platform.machine() == "x86_64" else "51.0.1"
 assert cryptography.__version__ == expected, f"Unexpected cryptography version: {cryptography.__version__}"
 algorithms = []
 for algorithm, new_key in (

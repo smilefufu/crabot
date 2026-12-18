@@ -7,7 +7,7 @@ on:
         description: 'Validation target; final acceptance requires all platforms'
         type: choice
         default: all
-        options: [all, linux-x64, darwin-arm64, darwin-x64, win32-x64]
+        options: [all, linux-x64, darwin-arm64, darwin-x64, win32-x64, win32-arm64]
       suite:
         description: 'Existing suite to rerun; complete acceptance still requires both'
         type: choice
@@ -35,15 +35,15 @@ jobs:
   runtime:
     name: ${{ matrix.suite == 'regression' && 'Desktop foundation' || matrix.suite == 'gui' && 'Desktop GUI regression' || 'Desktop product' }} ${{ matrix.target }}
     needs: ubuntu-bootstrap
-    timeout-minutes: ${{ matrix.suite == 'product' && matrix.target == 'win32-x64' && 330 || matrix.suite == 'product' && (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 240 || (matrix.target == 'darwin-x64' || matrix.target == 'win32-x64') && 180 || 150 }}
+    timeout-minutes: ${{ matrix.suite == 'product' && startsWith(matrix.target, 'win32-') && 330 || matrix.suite == 'product' && (matrix.target == 'darwin-x64' || startsWith(matrix.target, 'win32-')) && 240 || (matrix.target == 'darwin-x64' || startsWith(matrix.target, 'win32-')) && 180 || 150 }}
     strategy:
       fail-fast: false
       # The same-source suites are independent: do not consume the product
       # installation window with the preceding 87-minute Intel regression batch.
       matrix:
         suite: ${{ fromJSON(inputs.suite && inputs.suite != 'all' && format('["{0}"]', inputs.suite) || '["regression","product"]') }}
-        target: ${{ fromJSON(inputs.target && inputs.target != 'all' && format('["{0}"]', inputs.target) || '["linux-x64","darwin-arm64","darwin-x64","win32-x64"]') }}
-    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","darwin-arm64":"macos-15","darwin-x64":"macos-15-intel","win32-x64":"windows-latest"}')[matrix.target] }}
+        target: ${{ fromJSON(inputs.target && inputs.target != 'all' && format('["{0}"]', inputs.target) || '["linux-x64","darwin-arm64","darwin-x64","win32-x64","win32-arm64"]') }}
+    runs-on: ${{ fromJSON('{"linux-x64":"ubuntu-24.04","darwin-arm64":"macos-15","darwin-x64":"macos-15-intel","win32-x64":"windows-latest","win32-arm64":"windows-11-arm"}')[matrix.target] }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -120,11 +120,11 @@ jobs:
           (cd scripts/lib && node node_modules/vitest/vitest.mjs run __tests__/check.test.mjs __tests__/mm-probe.test.mjs --maxWorkers=1 --minWorkers=1)
       - name: Workspace files and interrupted recovery regressions
         if: matrix.suite == 'regression'
-        timeout-minutes: ${{ matrix.target == 'win32-x64' && 45 || matrix.target == 'darwin-x64' && 25 || 15 }}
+        timeout-minutes: ${{ startsWith(matrix.target, 'win32-') && 45 || matrix.target == 'darwin-x64' && 25 || 15 }}
         run: node --test scripts/lib/__tests__/workspace-relocation-intent.test.mjs scripts/lib/__tests__/workspace-process-stop.test.mjs scripts/lib/__tests__/workspace-file-plan.test.mjs scripts/lib/__tests__/workspace-root-publish.test.mjs scripts/lib/__tests__/workspace-coordinator-entry.test.mjs scripts/lib/__tests__/workspace-interrupted-role.test.mjs scripts/lib/__tests__/admin-data-compat.test.mjs scripts/lib/__tests__/core-preparation.test.mjs scripts/lib/__tests__/workspace-data-compat.test.mjs scripts/lib/__tests__/workspace-legacy-executions.test.mjs scripts/lib/__tests__/core-preflight.test.mjs scripts/lib/__tests__/installer-compat.test.mjs
       - name: Workspace fixed coordinator and Root regressions
         if: matrix.suite == 'regression'
-        timeout-minutes: ${{ matrix.target == 'win32-x64' && 60 || 15 }}
+        timeout-minutes: ${{ startsWith(matrix.target, 'win32-') && 60 || 15 }}
         run: node --test scripts/lib/__tests__/workspace-coordinator-launch.test.mjs
       - name: Installation and program proof regressions
         if: matrix.suite == 'regression'
@@ -175,13 +175,13 @@ jobs:
       # Long recovery suites run at the same commit in workspace-core.yml, with four OS matrices.
       - name: Workspace native process dispatch regressions
         if: matrix.suite == 'regression'
-        timeout-minutes: ${{ matrix.target == 'win32-x64' && 30 || 15 }}
+        timeout-minutes: ${{ startsWith(matrix.target, 'win32-') && 30 || 15 }}
         run: |
           cd crabot-core
           node node_modules/vitest/vitest.mjs run src/workspace-human-verification.test.ts --testNamePattern "MM delegates actual fixed Agent stop code|fixed coordinator first CLI process observation journal|MM delegates fixed Native observation" --maxWorkers=1 --minWorkers=1
       - name: Workspace coordinator native dispatch and module regressions
         if: matrix.suite == 'regression'
-        timeout-minutes: ${{ matrix.target == 'darwin-x64' && 45 || matrix.target == 'win32-x64' && 30 || 15 }}
+        timeout-minutes: ${{ matrix.target == 'darwin-x64' && 45 || startsWith(matrix.target, 'win32-') && 30 || 15 }}
         run: |
           cd crabot-core
           node node_modules/vitest/vitest.mjs run src/workspace-human-verification.test.ts --testNamePattern "^(?!.*(?:current interrupted (?:source|forward) recovery admission|MM delegates actual fixed Agent stop code|fixed coordinator first CLI process observation journal|MM delegates fixed Native observation|MM consumes a human intent|MM dedicated fixed coordinator|MM delegates capture only|MM sensitive Worker stop|MM launches the actual fixed coordinator|MM submits one fixed workspace stop sequence|MM requires original Admin quiescence|post-relocation validation launches|new runtime health and Root|fixed job archive storage handoff|normal fixed-job Admin completion preparation|fixed terminal release and current Admin resume|completes two actually owned|same MM workspace recovery and later migration|isolated business Agent after workspace relocation))" --maxWorkers=1 --minWorkers=1
@@ -353,7 +353,7 @@ jobs:
         if: runner.os == 'Windows' && steps.scope.outputs.full_runtime == 'true' && inputs.retain_windows_installer == true
         uses: actions/upload-artifact@v4
         with:
-          name: windows11-offline-candidate-${{ github.sha }}
+          name: ${{ matrix.target == 'win32-arm64' && 'windows11-arm64' || 'windows11' }}-offline-candidate-${{ github.sha }}
           path: |
             .desktop-build/安装 候选/installer/distribution/*offline-candidate.exe
             .desktop-build/安装 候选/installer/distribution/artifacts.json
@@ -362,11 +362,11 @@ jobs:
           compression-level: 0
           retention-days: 7
       - name: Published legacy v2026.10.14.1 through actual installer and ordinary Main
-        if: runner.os != 'Linux' && steps.scope.outputs.full_runtime == 'true'
+        if: runner.os != 'Linux' && matrix.target != 'win32-arm64' && steps.scope.outputs.full_runtime == 'true'
         timeout-minutes: 30
         run: node .github/scripts/verify-legacy-user-takeover.mjs ".desktop-build/安装 候选/paired" ".desktop-build/安装 候选/installer" v2026.10.14.1 2>&1 | tee .desktop-build/legacy-user-stage-v2026.10.14.1.log
       - name: Published legacy v2026.10.15.1 through actual installer and ordinary Main
-        if: runner.os != 'Linux' && steps.scope.outputs.full_runtime == 'true'
+        if: runner.os != 'Linux' && matrix.target != 'win32-arm64' && steps.scope.outputs.full_runtime == 'true'
         timeout-minutes: 30
         run: node .github/scripts/verify-legacy-user-takeover.mjs ".desktop-build/安装 候选/paired" ".desktop-build/安装 候选/installer" v2026.10.15.1 2>&1 | tee .desktop-build/legacy-user-stage-v2026.10.15.1.log
       # One batch includes cold boot, warm reattach and retained-repair boot.

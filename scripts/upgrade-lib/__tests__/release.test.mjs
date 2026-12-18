@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { writeCoreRelease } from '../../lib/core-release.mjs'
 import { verifyReleasePackage } from '../../lib/release-package.mjs'
-import { getCurrentVersion, detectPlatform, writeVersionFile } from '../release.mjs'
+import { getCurrentVersion, detectPlatform, getReleaseUrls, writeVersionFile } from '../release.mjs'
 
 describe('getCurrentVersion', () => {
   let dir
@@ -57,5 +57,7 @@ describe('detectPlatform', () => {
   it('returns string of form <os>-<arch>', () => {
     const p = detectPlatform()
     expect(p).toMatch(/^(darwin|linux|windows)-(x64|arm64)$/)
+    expect(detectPlatform('win32', 'arm64')).toBe('windows-arm64')
+    expect(getReleaseUrls('v1.2.3', 'windows-arm64').url).toMatch(/windows-arm64\.zip$/)
   })
 })

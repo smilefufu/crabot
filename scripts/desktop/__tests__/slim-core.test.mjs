@@ -31,13 +31,14 @@ test('deduplication preserves actual Node imports, different versions, dependenc
 
 test('pruning removes compiler outputs and Windows documentation while retaining tools and licenses', async () => {
   const root = await fs.mkdtemp(join(tmpdir(), 'crabot-prune-test-'))
-  const removed = ['crabot-native/build/Release/helper.obj', '.product-runtime/git/ucrt64/share/doc/git-doc/git.html', '.product-runtime/git/usr/share/vim/vim92/doc/help.txt']
-  const retained = ['crabot-native/build/Release/helper.exe', 'crabot-native/build/Release/crabot-native.node', '.product-runtime/git/ucrt64/share/doc/LICENSE', '.product-runtime/git/usr/share/vim/vim92/syntax/javascript.vim', '.product-runtime/git/usr/bin/bash.exe']
+  const removed = ['crabot-native/build/Release/helper.obj', '.product-runtime/git/ucrt64/share/doc/git-doc/git.html', '.product-runtime/git/clangarm64/share/doc/git-doc/git.html', '.product-runtime/git/usr/share/vim/vim92/doc/help.txt']
+  const retained = ['crabot-native/build/Release/helper.exe', 'crabot-native/build/Release/crabot-native.node', '.product-runtime/git/ucrt64/share/doc/LICENSE', '.product-runtime/git/clangarm64/share/doc/LICENSE', '.product-runtime/git/usr/share/vim/vim92/syntax/javascript.vim', '.product-runtime/git/usr/bin/bash.exe']
   try {
     for (const file of [...removed, ...retained]) { await fs.mkdir(join(root, file, '..'), { recursive: true }); await fs.writeFile(join(root, file), 'fixture') }
     assert.deepEqual([...(await pruneBuildFiles(root, 'win32'))].sort(), removed.sort())
     for (const file of retained) await fs.access(join(root, file))
     await assert.rejects(fs.lstat(join(root, '.product-runtime/git/ucrt64/share/doc/git-doc')), { code: 'ENOENT' })
+    await assert.rejects(fs.lstat(join(root, '.product-runtime/git/clangarm64/share/doc/git-doc')), { code: 'ENOENT' })
     await assert.rejects(fs.lstat(join(root, '.product-runtime/git/usr/share/vim/vim92/doc')), { code: 'ENOENT' })
   } finally { await fs.rm(root, { recursive: true, force: true }) }
 })

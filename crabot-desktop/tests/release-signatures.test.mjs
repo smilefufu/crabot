@@ -66,6 +66,9 @@ test('wrong product, platform, architecture and version never yield an executabl
   assert.throws(() => verifier.verifyMetadata(f.raw, f.signatures, { ...context, purpose: 'repair', currentVersion: '1.2.4' }), { code: 'CRABOT_DESKTOP_RELEASE_VERSION' })
   verifier.verifyMetadata(f.raw, f.signatures, { platform: 'linux', arch: 'x64', purpose: 'install' })
   assert.throws(() => verifier.verifyMetadata(f.raw, f.signatures, { platform: 'linux', arch: 'x64', purpose: 'update' }), { code: 'CRABOT_DESKTOP_RELEASE_VERSION' })
+  const winArm = fixture({ change: m => ({ ...m, platform: 'win32', arch: 'arm64', artifact: { ...m.artifact, file: 'Crabot-1.2.3-win32-arm64.zip' } }) })
+  verifier.verifyMetadata(winArm.raw, winArm.signatures, { platform: 'win32', arch: 'arm64', purpose: 'install' })
+  assert.throws(() => verifier.verifyMetadata(winArm.raw, winArm.signatures, { platform: 'win32', arch: 'x64', purpose: 'install' }), { code: 'CRABOT_DESKTOP_RELEASE_METADATA' })
 })
 
 test('numeric and prerelease comparisons do not permit stale or equivalent update replay', () => {

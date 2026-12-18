@@ -54,7 +54,7 @@ try {
         application = path.join(output, 'opt/Crabot')
       } else {
         await runBounded(sevenZip, ['x', '-tNsis', file, '-o' + output, '-y'])
-        const embedded = path.join(output, '$PLUGINSDIR/app-64.7z')
+        const embedded = path.join(output, '$PLUGINSDIR/app-' + (process.arch === 'arm64' ? 'arm64' : '64') + '.7z')
         assert.equal((await fs.lstat(embedded)).isFile(), true)
         application = path.join(output, 'app')
         await runBounded(sevenZip, ['x', '-t7z', embedded, '-o' + application, '-y'])

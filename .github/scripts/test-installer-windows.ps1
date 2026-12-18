@@ -213,7 +213,9 @@ if ($env:OS -eq 'Windows_NT') {
                     Assert $script:PrivateNode 'private Node must be selected only after successful installation'
                     $bootstrappedVersion = (& (Join-Path $nodeDir 'node.exe') -v).TrimStart('v')
                     Assert ($LASTEXITCODE -eq 0 -and [version]$bootstrappedVersion -ge [version]'22.14.0') 'cold old-Node repair must download and verify a usable official Node ZIP'
-                    Assert ((& (Join-Path $nodeDir 'node.exe') -p 'process.arch') -eq 'x64') 'private official Node must execute as x64'
+                    $nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+                    $expectedArch = if ($nativeArch -eq 'ARM64') { 'arm64' } else { 'x64' }
+                    Assert ((& (Join-Path $nodeDir 'node.exe') -p 'process.arch') -eq $expectedArch) "private official Node must execute as $expectedArch"
                     Assert (Test-Path -LiteralPath (Join-Path $nodeDir 'node_modules/npm/bin/npm-cli.js')) 'private Node must include the bundled npm files'
                     Assert (([IO.File]::ReadAllText((Join-Path $nodeDir 'hidden-payload-fixture'))) -eq 'complete-payload') 'private Node copy must preserve hidden payload files'
                     Remove-Item -LiteralPath $nodeDir -Recurse -Force

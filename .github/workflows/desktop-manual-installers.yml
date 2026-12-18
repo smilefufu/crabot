@@ -11,7 +11,7 @@ on:
         description: 'Native Mac/Windows installer or standard Ubuntu DEB'
         type: choice
         default: darwin-arm64
-        options: [darwin-arm64, win32-x64, linux-x64]
+        options: [darwin-arm64, win32-x64, win32-arm64, linux-x64]
       source_only:
         description: 'Run only the real source development acceptance, without rebuilding installers'
         type: boolean
@@ -130,8 +130,8 @@ jobs:
           retention-days: 7
   boundary:
     name: Windows first-use data boundaries
-    if: inputs.cleanup_facts_only != true && inputs.target == 'win32-x64' && inputs.source_only == true
-    runs-on: windows-latest
+    if: inputs.cleanup_facts_only != true && startsWith(inputs.target, 'win32-') && inputs.source_only == true
+    runs-on: ${{ inputs.target == 'win32-arm64' && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 30
     defaults:
       run:
@@ -179,8 +179,8 @@ jobs:
           retention-days: 7
   decoder:
     name: Actual single-layer Windows decoder
-    if: inputs.cleanup_facts_only != true && inputs.target == 'win32-x64' && inputs.source_only == true
-    runs-on: windows-latest
+    if: inputs.cleanup_facts_only != true && startsWith(inputs.target, 'win32-') && inputs.source_only == true
+    runs-on: ${{ inputs.target == 'win32-arm64' && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 10
     defaults:
       run:
@@ -210,7 +210,7 @@ jobs:
   source:
     if: inputs.cleanup_facts_only != true
     name: Source cold boot ${{ inputs.target || 'darwin-arm64' }}
-    runs-on: ${{ inputs.target == 'win32-x64' && 'windows-latest' || inputs.target == 'linux-x64' && 'ubuntu-24.04' || 'macos-15' }}
+    runs-on: ${{ inputs.target == 'win32-arm64' && 'windows-11-arm' || inputs.target == 'win32-x64' && 'windows-latest' || inputs.target == 'linux-x64' && 'ubuntu-24.04' || 'macos-15' }}
     timeout-minutes: 30
     env:
       UV_PYTHON: '3.12'
@@ -251,7 +251,7 @@ jobs:
   installer:
     if: inputs.cleanup_facts_only != true && inputs.source_only != true && inputs.target != 'linux-x64'
     name: Offline test installer ${{ inputs.target || 'darwin-arm64' }}
-    runs-on: ${{ inputs.target == 'win32-x64' && 'windows-latest' || 'macos-15' }}
+    runs-on: ${{ inputs.target == 'win32-arm64' && 'windows-11-arm' || inputs.target == 'win32-x64' && 'windows-latest' || 'macos-15' }}
     timeout-minutes: 120
     env:
       UV_PYTHON: '3.12'
@@ -315,7 +315,9 @@ jobs:
           CRABOT_SYSTEM_PROXY_CI=1 node .github/scripts/probe-windows-system-proxy.mjs
           (cd crabot-shared && node --import tsx --test src/proxy-manager.test.ts)
           pnpm --dir crabot-channel-slack test
-          node .github/scripts/smoke-slack-onboarding.mjs
+          if [ "${{ inputs.target }}" != "win32-arm64" ]; then
+            node .github/scripts/smoke-slack-onboarding.mjs
+          fi
       - name: Existing stopped GUI update retains location and data
         if: runner.os == 'Windows'
         run: |
@@ -436,7 +438,7 @@ jobs:
         if: runner.os == 'Windows'
         run: node .github/scripts/smoke-windows-single-layer.mjs .desktop-build/manual/installer 2>&1 | tee .desktop-build/windows-wrapper.log
       - name: Published Windows CLI v2026.10.14.1 into GUI preserving existing data
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && inputs.target != 'win32-arm64'
         run: node .github/scripts/verify-legacy-user-takeover.mjs .desktop-build/manual/paired .desktop-build/manual/installer v2026.10.14.1 2>&1 | tee .desktop-build/windows-v14-takeover.log
       - name: Published CLI data into ordinary Mac App
         if: runner.os == 'macOS'
@@ -461,9 +463,9 @@ jobs:
           retention-days: 7
   windows-ui:
     name: Actual Windows EXE installation
-    if: inputs.cleanup_facts_only != true && inputs.target == 'win32-x64' && inputs.source_only != true
+    if: inputs.cleanup_facts_only != true && startsWith(inputs.target, 'win32-') && inputs.source_only != true
     needs: installer
-    runs-on: windows-latest
+    runs-on: ${{ inputs.target == 'win32-arm64' && 'windows-11-arm' || 'windows-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -471,7 +473,7 @@ jobs:
           ref: ${{ inputs.source_ref }}
       - uses: actions/download-artifact@v4
         with:
-          name: crabot-win32-x64-offline-test-${{ github.sha }}
+          name: crabot-${{ inputs.target }}-offline-test-${{ github.sha }}
           path: .desktop-build/wrapper-ui
       - name: Install the exact candidate through its real EXE interface
         shell: pwsh
@@ -495,7 +497,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-wrapper-ui-acceptance-${{ github.sha }}
+          name: ${{ inputs.target == 'win32-arm64' && 'windows-arm64' || 'windows' }}-wrapper-ui-acceptance-${{ github.sha }}
           path: |
             .desktop-build/windows-wrapper-ui.log
             .desktop-build/windows-install-dir-ui.log
