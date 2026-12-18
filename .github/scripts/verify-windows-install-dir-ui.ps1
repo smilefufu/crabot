@@ -137,8 +137,16 @@ public class InstallDirUI {
  public static void SetText(IntPtr hwnd, string value) {
   SendMessageW(hwnd, 0x000C, IntPtr.Zero, value);
  }
+ [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
+ [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr hwnd);
  public static void ClickAsync(IntPtr hwnd) {
-  PostMessageW(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  IntPtr parent = GetParent(hwnd);
+  int id = GetDlgCtrlID(hwnd);
+  if (parent != IntPtr.Zero && id > 0) {
+   PostMessageW(parent, 0x0111, (IntPtr)(id & 0xFFFF), hwnd);
+  } else {
+   PostMessageW(hwnd, 0x00F5, IntPtr.Zero, IntPtr.Zero);
+  }
  }
  [DllImport("user32.dll", EntryPoint = "SendMessageW")]
  public static extern IntPtr SendMessagePtr(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
