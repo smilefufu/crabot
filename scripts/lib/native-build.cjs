@@ -32,8 +32,25 @@ function trustedPaths(root, files) {
   if (process.platform === 'win32') {
     // Node's Windows stat does not expose ACLs. Observe them before loading any addon.
     // Worker process.env keys are case-sensitive, unlike the main Windows thread.
-    const systemRoot = process.env[Object.keys(process.env).find(key => key.toUpperCase() === 'SYSTEMROOT')]
+    const readEnv = name => process.env[Object.keys(process.env).find(key => key.toUpperCase() === name)]
+    const systemRoot = readEnv('SYSTEMROOT')
     if (!systemRoot) throw failure('无法定位 Windows 系统权限检查工具')
+    // On Windows ARM64, Windows PowerShell 5.1 (.NET Framework 4.8) takes ~20-30s per cold
+    // spawn on hosted runners. Prefer native PowerShell 7 under admin-owned ProgramFiles when
+    // installed as a regular file, keeping the exact same SID/bitmask ACL policy and falling
+    // back to Windows PowerShell 5.1 (with a 60s budget on ARM64) when absent.
+    let shell = path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+    let useCore = false
+    if (process.arch === 'arm64') {
+      const programFiles = readEnv('PROGRAMFILES')
+      if (programFiles) {
+        const candidate = path.join(programFiles, 'PowerShell/7/pwsh.exe')
+        try {
+          const stat = fs.lstatSync(candidate)
+          if (!stat.isSymbolicLink() && stat.isFile()) { shell = candidate; useCore = true }
+        } catch {}
+      }
+    }
     // Rights that change what is already there. The two lowest bits rewrite the
     // content of a file, but only add an entry to a directory: every input and
     // output is checked on its own and built from a fixed list, so an entry
@@ -43,18 +60,22 @@ function trustedPaths(root, files) {
     // Files, but the hosted Windows runners grant it Modify on the checkout, so
     // the same tree passes or fails from one runner to the next. The user running
     // the build is in that group, so what it may write is not foreign.
+    const readAcl = useCore
+      ? 'Microsoft.PowerShell.Security\\Get-Acl -LiteralPath ("Microsoft.PowerShell.Core\\FileSystem::"+$p)'
+      : 'if($d){[IO.Directory]::GetAccessControl($p)}else{[IO.File]::GetAccessControl($p)}'
     const script = '$ErrorActionPreference="Stop";$allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,"S-1-5-18","S-1-5-32-544","S-1-5-11");'
       + 'foreach($p in (ConvertFrom-Json $env:CRABOT_NATIVE_CHECK_PATHS)){'
-      + '$d=[IO.Directory]::Exists($p);$a=if($d){[IO.Directory]::GetAccessControl($p)}else{[IO.File]::GetAccessControl($p)};'
+      + '$d=[IO.Directory]::Exists($p);$a=' + readAcl + ';'
       + 'if($a.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw ("Foreign native owner: "+$p)};'
       + '$w=if($d){$env:CRABOT_NATIVE_DIRECTORY_RIGHTS}else{$env:CRABOT_NATIVE_FILE_RIGHTS};'
       + 'foreach($r in $a.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){'
       + 'if($r.AccessControlType -eq "Allow" -and ($r.FileSystemRights.value__ -band [int]$w) -and $r.IdentityReference.Value -notin $allowed){'
       + 'throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)}}}'
-    execFileSync(path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'),
-      ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: 30000, stdio: 'pipe', windowsHide: true,
-        env: { ...process.env, CRABOT_NATIVE_CHECK_PATHS: JSON.stringify([...checked]),
-          CRABOT_NATIVE_DIRECTORY_RIGHTS: rights(true), CRABOT_NATIVE_FILE_RIGHTS: rights(false) } })
+    const env = { ...process.env, CRABOT_NATIVE_CHECK_PATHS: JSON.stringify([...checked]),
+      CRABOT_NATIVE_DIRECTORY_RIGHTS: rights(true), CRABOT_NATIVE_FILE_RIGHTS: rights(false),
+      ...(useCore ? { POWERSHELL_UPDATECHECK: 'Off', POWERSHELL_TELEMETRY_OPTOUT: '1' } : {}) }
+    execFileSync(shell, ['-NoProfile', '-NonInteractive', '-Command', script],
+      { timeout: !useCore && process.arch === 'arm64' ? 60000 : 30000, stdio: 'pipe', windowsHide: true, env })
   }
 }
 
