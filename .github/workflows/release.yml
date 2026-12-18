@@ -24,9 +24,6 @@ jobs:
           - os: windows-latest
             platform: windows
             arch: x64
-          - os: windows-11-arm
-            platform: windows
-            arch: arm64
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -253,7 +250,7 @@ jobs:
         run: |
           $Version = $env:GITHUB_REF_NAME
           if ("${{ github.event_name }}" -eq "pull_request") { $Version = "pr-${{ github.event.number }}" }
-          $DirName = "crabot-${Version}-windows-${{ matrix.arch }}"
+          $DirName = "crabot-${Version}-windows-x64"
           $TempDir = "$env:TEMP\$DirName"
           New-Item -ItemType Directory -Force -Path $TempDir
 
