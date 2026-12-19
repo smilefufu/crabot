@@ -40,6 +40,13 @@ describe('Agent child environment', () => {
     ])
     expect(process.env.CRABOT_TOKEN).toBe('ambient-token')
     expect(buildChildEnv().CRABOT_TOKEN).toBeUndefined()
+    const stripped = withChildExecutionEnv(
+      { CRABOT_TOKEN: 'token-a', CRABOT_TASK_FRIEND_ID: 'friend-1' },
+      () => buildChildEnv({ GIT_TERMINAL_PROMPT: '0', CRABOT_TOKEN: undefined, CRABOT_TASK_FRIEND_ID: undefined }),
+    )
+    expect(stripped.GIT_TERMINAL_PROMPT).toBe('0')
+    expect(stripped.CRABOT_TOKEN).toBeUndefined()
+    expect(stripped.CRABOT_TASK_FRIEND_ID).toBeUndefined()
   })
 
   it('never gives script or MCP children Admin signing or human access credentials', () => {
