@@ -340,9 +340,12 @@ jobs:
         timeout-minutes: 10
         if: runner.os == 'Linux' && steps.scope.outputs.full_runtime == 'true'
         run: xvfb-run -a node .github/scripts/smoke-packaged-desktop.mjs ".desktop-build/安装 候选/gui" 2>&1 | tee .desktop-build/packaged-boot.log
-      - name: Boot actual packaged app with native session and CLI on macOS and Windows
+      # PR #308 (adeaa328) rejects detached Windows sealed releases lacking
+      # desktop-installation.json (scripts/lib/system-host-execution.cjs);
+      # Windows boots the installed paired layout below, matching desktop-manual-installers.yml.
+      - name: Boot actual packaged app with native session and CLI on macOS
         timeout-minutes: 10
-        if: runner.os != 'Linux' && steps.scope.outputs.full_runtime == 'true'
+        if: runner.os == 'macOS' && steps.scope.outputs.full_runtime == 'true'
         run: node .github/scripts/smoke-packaged-desktop.mjs ".desktop-build/安装 候选/gui" 2>&1 | tee .desktop-build/packaged-boot.log
       - name: Signed complete-archive intake with the actual bundled Python
         if: runner.os != 'Linux' && steps.scope.outputs.full_runtime == 'true'
