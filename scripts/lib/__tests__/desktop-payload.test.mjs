@@ -1996,7 +1996,7 @@ for (const conversionFailure of [false, true, 'stale-modules']) test('actual tar
   // Interpreter inspection is substituted; the sealed target Node, locks,
   // old entry bytes and actual scoped migration/rollback run here. No MM starts.
   const script = `import{pathToFileURL}from'node:url';const [module,prepared]=process.argv.slice(1);const {convertLegacyDesktopData}=await import(pathToFileURL(module).href);const value=await convertLegacyDesktopData({prepared:JSON.parse(prepared),inspectEnvironment:async()=>({status:'absent'})});console.log(JSON.stringify(value))`
-  const run = () => promisify(execFile)(node, ['--input-type=module', '--eval', script, module, JSON.stringify(prepared)], { timeout: 30_000, maxBuffer: 65536 })
+  const run = () => promisify(execFile)(node, ['--input-type=module', '--eval', script, module, JSON.stringify(prepared)], { timeout: windows && process.arch === 'arm64' ? 90_000 : 30_000, maxBuffer: 65536 })
   if (conversionFailure === true) {
     await assert.rejects(run())
     assert.equal(await fs.readFile(path.join(f.data, 'fixture/content'), 'utf8'), 'old project data')

@@ -43,8 +43,21 @@ export async function readStoppedLegacyModuleRecords(dataDir) {
     if (process.platform === 'win32') {
       // .NET observes IPv4 and IPv6 listeners without a per-record shell or
       // administrator privileges. Query failure is not an empty listener list.
+      const readEnv = name => process.env[Object.keys(process.env).find(key => key.toUpperCase() === name)]
+      const systemRoot = readEnv('SYSTEMROOT') || readEnv('WINDIR')
+      let shell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+      let timeout = process.arch === 'arm64' ? 60_000 : 10_000
+      if (process.arch === 'arm64') {
+        const systemDrive = path.win32.parse(systemRoot).root
+        const programFiles = readEnv('PROGRAMFILES') || (systemDrive ? path.join(systemDrive, 'Program Files') : '')
+        if (programFiles) {
+          const candidate = path.join(programFiles, 'PowerShell', '7', 'pwsh.exe')
+          const stat = await fs.lstat(candidate).catch(() => null)
+          if (stat && !stat.isSymbolicLink() && stat.isFile()) { shell = candidate; timeout = 30_000 }
+        }
+      }
       const script = "$ErrorActionPreference='Stop'; ConvertTo-Json -InputObject @([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | ForEach-Object { $_.Port } | Sort-Object -Unique) -Compress"
-      const { stdout } = await run(path.join(process.env.SystemRoot || process.env.WINDIR, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 10_000, maxBuffer: 1024 * 1024 })
+      const { stdout } = await run(shell, ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout, maxBuffer: 1024 * 1024 })
       const ports = JSON.parse(stdout.trim())
       if (!Array.isArray(ports) || !ports.every(port => Number.isInteger(port) && port > 0 && port <= 65535)
         || result.some(({ record }) => ports.includes(record.module_port))) fail()
