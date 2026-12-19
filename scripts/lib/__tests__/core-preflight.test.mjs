@@ -204,38 +204,42 @@ test('unknown child identity keeps the receipt protected and releases the attemp
 
 test('win32 replacement retains previous receipt across transient rename EPERM', async t => {
   const f = await fixture(t, '')
-  const lock = await acquireCliLock(f.data, 'win32-rename-retry')
-  const owner = identity.inspectProcess(process.pid)
-  const initial = { schema_version: 1, kind: 'orphan_preflight', id: randomUUID(), lock_token: cliLockToken(lock), owner, child: null }
-  const updated = { ...initial, id: randomUUID(), previous_id: initial.id }
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')
   const writeDesc = Object.getOwnPropertyDescriptor(identity, 'writePrivateFile')
   const isPrivateDesc = Object.getOwnPropertyDescriptor(identity, 'isPrivateFile')
   const realRename = fsSync.renameSync
+  const lock = await acquireCliLock(f.data, 'win32-rename-retry')
   let attempts = 0
-  Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
-  identity.writePrivateFile = (file, text) => fsSync.writeFileSync(file, text, { flag: 'wx', mode: 0o600 })
-  identity.isPrivateFile = () => true
-  t.mock.method(fsSync, 'renameSync', (from, to) => {
-    if (++attempts <= 2) throw Object.assign(new Error('transient sharing violation'), { code: 'EPERM' })
-    return realRename(from, to)
-  })
-  syncBuiltinESMExports()
-  t.after(() => {
-    t.mock.restoreAll()
+  try {
+    const owner = identity.inspectProcess(process.pid)
+    const initial = { schema_version: 1, kind: 'orphan_preflight', id: randomUUID(), lock_token: cliLockToken(lock), owner, child: null }
+    const updated = { ...initial, id: randomUUID(), previous_id: initial.id }
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    identity.writePrivateFile = (file, text) => fsSync.writeFileSync(file, text, { flag: 'wx', mode: 0o600 })
+    identity.isPrivateFile = () => true
+    t.mock.method(fsSync, 'renameSync', (from, to) => {
+      if (++attempts <= 2) throw Object.assign(new Error('transient sharing violation'), { code: 'EPERM' })
+      return realRename(from, to)
+    })
     syncBuiltinESMExports()
-    Object.defineProperty(process, 'platform', platform)
-    if (writeDesc) Object.defineProperty(identity, 'writePrivateFile', writeDesc)
-    else delete identity.writePrivateFile
-    if (isPrivateDesc) Object.defineProperty(identity, 'isPrivateFile', isPrivateDesc)
-    else delete identity.isPrivateFile
-    releaseCliLock(lock)
-  })
 
-  state.publish(f.data, initial, null)
-  assert.equal(state.read(f.data).id, initial.id)
-  state.publish(f.data, updated, initial.id)
-  assert.equal(attempts, 3)
-  assert.equal(state.read(f.data).id, updated.id)
-  assert.deepEqual(await fs.readdir(f.data), ['cli.lock', 'startup-preflight.json'])
+    state.publish(f.data, initial, null)
+    assert.equal(state.read(f.data).id, initial.id)
+    state.publish(f.data, updated, initial.id)
+    assert.equal(attempts, 3)
+    assert.equal(state.read(f.data).id, updated.id)
+    assert.deepEqual(await fs.readdir(f.data), ['cli.lock', 'startup-preflight.json'])
+  } finally {
+    try {
+      t.mock.restoreAll()
+      syncBuiltinESMExports()
+      Object.defineProperty(process, 'platform', platform)
+      if (writeDesc) Object.defineProperty(identity, 'writePrivateFile', writeDesc)
+      else delete identity.writePrivateFile
+      if (isPrivateDesc) Object.defineProperty(identity, 'isPrivateFile', isPrivateDesc)
+      else delete identity.isPrivateFile
+    } finally {
+      releaseCliLock(lock)
+    }
+  }
 })
