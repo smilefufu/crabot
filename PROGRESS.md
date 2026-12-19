@@ -4,7 +4,7 @@
 
 - PR [#308](https://github.com/smilefufu/crabot/pull/308)（squash merge `adeaa328`，`@claude` Approve [run `50409538602`](https://github.com/smilefufu/crabot/actions/runs/50409538602) 后 `merge-gate` 自动合并；分支收口提交 `086fe813d`）：依据 `crabot-docs` `db001a6`（Spec `2026-12-17-{system-sandbox-personal-resource,sandbox-simplification-and-request-workspace,linux-system-request-workspace,protected-workspace-git-observation,personal-worker-application}-design.md` 及 `research/2026-12-14-harness-remaining-deliveries.md`），主仓合入 Linux `--system` 容器隔离与预算执行（cgroup 硬限额、重启恢复、`default_task` `w-request-<64 hex>` 请求工作区绑定、`inspect_workspace_git` 只读 Git 检查，Stage 3B 移除 system 外部终端容器链路）以及个人版轻量保护（Stage 3A 移除个人 OS 沙盒/MXC，保留内存压力准入、3 名额外部 Worker 上限与进程树收尾，并恢复私聊/群聊入站合批与 `SessionLane` / `AttentionScheduler`）。
 - 跨平台实测与 CI 全绿回执（同源 `cece89300` → `086fe813d`）：`core-cli-integration.yml` 四平台矩阵（[`50356536698`](https://github.com/smilefufu/crabot/actions/runs/50356536698)）、`darwin-arm64` `.dmg` 候选包（[`50356546459`](https://github.com/smilefufu/crabot/actions/runs/50356546459)）、`win32-x64` `.exe` 候选包与真实 EXE UI/容量/ACL 验收（[`50356555883`](https://github.com/smilefufu/crabot/actions/runs/50356555883)）全部 `success`，并具备 Mac ARM64 个人 CLI 包、Linux ARM64 一次性 system/个人 VM 及 Linux x64 原生构建/双 KVM 转换全链实测。
-- **后续（`@claude` 非阻塞记录 / 发布待办）**：确认 dispatch 阶段 `execution_protection_blocked` 已入站消息保留历史且不按原 `request_id` 重投的 UX 预期；清理或迁移根目录 `HANDOFF-2026-12-08-harness-sandbox.md`；正式发布标签时由 `release.yml` 完成 `.dmg` Apple Developer 签名与公证。
+- **后续（`@claude` 非阻塞记录 / 发布待办）**：确认 dispatch 阶段 `execution_protection_blocked` 已入站消息保留历史且不按原 `request_id` 重投的 UX 预期；正式发布标签时由 `release.yml` 完成 `.dmg` Apple Developer 签名与公证（根目录 `HANDOFF-2026-12-08-harness-sandbox.md` 已清理）。
 
 ### 受管 worktree 自动清理与 system-tasks 上下文同步（2026-12-18，PR #307 已合并）
 
@@ -293,15 +293,16 @@
 - 补上既有设计漏接线：worker task 进入 `closed` 时调用 `removeTerminalShellsByTask`，清该 task 名下终态 shell；7d GC 仍作兜底。
 - 定向验证：`workerBecameClosed` + `cleanupTerminalBackgroundForTask` 相关测试通过。未部署到本机 release 实例（实例此前已手工压库恢复）。
 
-### Harness 安全执行与资源治理：第一关已测，后端未定
+### Harness 安全执行与资源治理（独立分支验证中）
 
-- [架构草案](crabot-docs/superpowers/specs/2026-11-21-harness-sandbox-and-resource-governance-design.md)覆盖宿主变更门禁、知情例外、实例总预算/弹性、普通人/专家可用性和持久文件交接；正式协议和产品执行策略尚未修改。
-- 2026-11-22 按用户所选独立本机 Linux VM 完成[第一关基础验证](crabot-docs/superpowers/research/2026-11-22-sandbox-qualification-phase1-results.md)：N 的基本资源/文件/合成桌面部分通过，但 work 整组 OOM 未通过；P 首次带 disk 配额创建被 Docker 拒绝后停止，资源/网络压力未测。42 项研究脚本测试通过，登记预算全部清零、VM 已 Stopped；真实 Crabot、动态弹性、Windows/Mac 和最终后端未定，未改现有业务 Docker 或连接事发机器。
+- [第一轮验证](crabot-docs/superpowers/research/2026-11-22-sandbox-qualification-phase1-results.md)后已确认[产品设计](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-24-harness-sandbox-product-design.md)。Linux system 模式采用 OpenSandbox、专用引擎和 cgroup v2，macOS 采用受管 Linux VM。保留 CPU、内存和进程数限制，暂缓持久磁盘配额及存储迁移。
+- 11 月 29 日定位到 8 次整包扫描占冷启动耗时的 99.4%。11 月 30 日在独立分支修复新实例误走升级流程和重复核验，ARM64 实测冷启动 22.113 秒，未延长超时。详见[实测记录 §75–79](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。完整链路验收通过后再提产品 PR。
 
-### 源码升级原生依赖修复（2026-11-22，未部署）
+### 源码升级原生依赖修复（2026-11-22，PR #264 已合并）
 
 - 按已确认 [spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-22-source-upgrade-native-bootstrap-design.md) 修复缺 addon 时升级入口无法加载、目标准备未编译 native、切换清单遗漏三处缺口；升级 helper 隔离构建，普通运行命令只消费已验证产物。
-- Mac ARM 已通过真实编译/加载、并发及失败清理、目标切换和 native 回退定向验证；升级器全量 124 项通过、1 项 CI-only 跳过。四平台真实编译/加载与升级事务回归由 Native foundation CI 验收，逐平台结果在交付时汇报。未升级、停止或改写现场实例；system 源码整机协调仍另案。
+- Mac ARM 已通过真实编译和加载、并发及失败清理、目标切换和 native 回退定向验证。升级器全量 124 项通过、1 项 CI-only 跳过。system 源码整机协调仍另案。
+- 12 月 14 日本机源码实例更新至 `56855e1c6`，沿用 Node 22.22.3，无数据迁移。8 个模块和 3 个端点均健康，2,205 个构建文件与清单一致。停机时 Admin 任务表没有执行中记录，另有一个后台 Worker 中断后自动续跑。后续升级前需同时核对 Worker 台账。
 
 ### 派工复核熔断修复（2026-11-20，PR #263，未部署）
 
@@ -538,6 +539,11 @@
 - 用户要求删除导致评测偏离正式使用配置的旧全量模式：运行时只保留渐进加载，旧模式及按会话切换环境变量不再生效。核心工具、按族追加和权限不变（独立 MCP 总开关后已于 2026-11-16 删除）；宿主请求授权改为直接查单个工具定义，不再借用 full 投影。
 - 新增实际首请求与下一轮加载回归先红后绿；定向 278 项及 Agent 类型检查通过，覆盖权限、恢复及三种 API 序列化。扩大回归 2178 项通过，仍有原版已复现的既有失败、一次 SDK 超时和独立测试依赖缺失，未宣称全量通过。未改提示词、Worker 加载、Provider 或生产部署。旧 full 模式成绩保留；新原30题仅加入此修复，先核实实际核心请求与逐模块编译一致性，再启动。
 
+### 本地 Harness 原 30 题评测（2026-11-04，未达 95 分）
+
+- 11 月 3 日修正测量后，历史版本从 72.6507 分调整为 85.9553 分。评测包基于 `d5897938`，未包含主控指南修复 #228。测量修正本身没有改变产品能力。独立 Claude Code 对照仅测 Code 10 题，单轮 77.927 分，样本不足以判断稳定排名。
+- 11 月 4 日统一配置纳入 #228，Code 80.6620、Web 80.0000、Office 82.8080，综合 **81.1567**。27 题正常结束，3 题超时按保存产物计分。Office 评分器将首行标题当成表头，Web 页面在 513px 宽度下溢出。原分保留，后续调优已暂停。两次评测使用不同版本，均为历史结果。报告见本地 `crabot-unified-native-baseline30-20261104/report.md`。
+
 ### 微信 MQTT 磁盘故障：已恢复
 
 - 2026-11-03 21:03（上海时间）Docker 内部盘耗尽，EMQX Mnesia 写入 `enospc`，随后重启/挂载失败；手机因 MQTT 断线暂停采集。2026-11-04 按用户授权仅清理未使用构建缓存，Docker 报告 16.47GB，虚拟盘可用由约 1.4GiB 增至 13.1GiB（98%→76%），启动原 MQTT 容器。
@@ -609,7 +615,7 @@
 - Windows整组另发现主界面品牌已改CRABOT而拒绝提示断言仍用Crabot；只对齐该断言及卸载验收驱动的实际菜单名称，保留ENOENT/文件/日志及所有保护检查。原生Windows绑定9项和本机9项通过，卸载驱动仅做源码对齐，完整卸载验收仍以整组结果为准。
 - Windows临时维护副本清理曾失败，新增安全阶段/错误号诊断，清理范围/guard/断言不变；[独立30次41550694054](https://github.com/smilefufu/crabot/actions/runs/41550694054)和`486078f9`[完整Windows维护组](https://github.com/smilefufu/crabot/actions/runs/41551345699/job/125639418794)通过，原始间歇失败根因仍未定位，不称已修复。Mac权限CI另复现好友刚显示时打开绑定框被晚到的表单初始化关闭；新增稳定先红后绿回归，将原初始化移到显示前完成，身份/权限/API保持。Native CI补建元数据测试所需Shared；Web482项、权限界面62项、Native本机99项通过/24项平台跳过，类型检查通过，当前完整CI继续核对。证据与范围见[Ubuntu验收记录](https://github.com/smilefufu/crabot-docs/blob/main/guides/desktop-ubuntu-acceptance.md)。
 
-### Slack 频道远端历史：实现完成，PR 验证中
+### Slack 频道远端历史（PR #230 已合并）
 
 - 依据已确认 [Spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-11-02-slack-remote-history-design.md)，群 get_history 查询平台主聊天，包含入群前及未 @Bot 的消息；after/before 在 Slack Channel 内转为 start/end。查询不回填缓存或重新执行旧消息，DM／单条详情仍为缓存，完整 thread 不在本次范围内。
 - 正式协议和[实施计划](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/plans/2026-11-02-slack-remote-history-implementation.md)已更新；公开／私有频道缺失先复现为 2 项失败，修复后 Slack 全模块 88 项通过、5 项因平台条件跳过，相关 Agent 工具 19 项通过；Slack 构建、Agent 类型检查通过。已验证 Agent→Channel 日期转换、完整性错误及无缓存／事件副作用。本机未配置 Slack 实例，尚未部署或完成真实 Windows Slack 验收。
@@ -626,7 +632,7 @@
 - 新dev流程的源码GUI/Core与release GUI/Core在Windows、Mac ARM/Intel、Linux均实际并行运行，数据/端口隔离、分别停止和重启通过；Linux证据在[41405225245已完成的共存步骤](https://github.com/smilefufu/crabot/actions/runs/41405225245)日志中，该整次作业后因旧CLI接入失败取消，不能记整次成功。新dev使用29000/13000，release使用19000/3000；既有源码生产部署不会自动搬端口。未验证并行真实模型任务。
 - Ubuntu原始原生安装器初装失败`CRABOT_INSTALL_BROWSER_SANDBOX`：浏览器探针未指定共享Node，寻找已在瘦身时删除的Playwright私有Node。相同不可变包的原探针失败、共享Node驱动成功，且[仅给探针补环境路径的完整安装反事实检查](https://github.com/smilefufu/crabot/actions/runs/41412234314)通过；原始产品仍失败，不能算修复。旧CLI14→GUI另失败`CRABOT_MAINTENANCE_PENDING`，schema4停在verifying，未启动MM；具体底层原因尚未证实，CLI15及后续升级未通过。Ubuntu仍使用app/releases、releases及current-release.json，未落实固定目录覆盖。GNOME Wayland/图形polkit、完整卸载与真实Win11用户环境不以CI代验。
 
-### 主控常驻职责与指南生命周期：实现完成，PR 验证中
+### 主控常驻职责与指南生命周期（PR #228 已合并）
 
 - 依据已确认 [Spec](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/specs/2026-10-29-manager-core-guidance-lifecycle-design.md)，将普通沟通、委托、Worker 反馈判断和验收交付规则归并常驻；取消 `manager.worker-events` 独立目录与事件注入。语音、群聊/独立请求、系统线程及每日反思边界不变。
 - 完整指南按普通历史保留，自动提供根据当前完整正文去重，包含带时间戳的手动工具回包；正常压缩后缺失再补供，当前自省必需流程沿既有控制上下文保护。旧检查点只按原临时 ID 清理，短唤醒提示仍按原生命周期收口。
@@ -955,7 +961,10 @@
 - 非阻塞与阻塞两种误用均先复现失败；修复后后台工具 22 项、builtin 生产装配提示词 2 项通过；扩大运行链检查的 3 项失败在未改基线上同样复现。未部署。
 - 按确认文案补齐 `delegate_task` 生命周期说明：`launched` 仅表示启动，通知直接返回结果或错误，无其他工作时结束本轮不会终止子 Agent，通知后继续父任务。系统提示词和 guidance 不变；新增说明检查先失败后通过，委派工具、后台工具及生产装配共 40 项定向检查通过。
 
-### 微信图片按需获取高清版本：Crabot 已部署，端到端待验收
+### 微信图片按需获取高清版本（2026-10-19，切换隧道前已验收）
+
+- 当日 14:31，真实微信图片经 `fetch_image` 获取高清原图，模型正确识图并回复微信。此前手机上传失败时，隧道的四条 QUIC 连接均超时，丢包位置未确定。手机端已补充脱敏上传日志，重试策略保持不变。
+- 15:58 切换到 HTTP/2 后，三次合成图片上传、下载及哈希核对均通过，手机直连探测 60/60 通过。截至该轮结束，仍待新入站微信图片验证切换后的完整链路。
 
 - 按 9 月 25 日确认的 [spec](crabot-docs/superpowers/specs/2026-09-25-wechat-hd-image-on-demand-design.md)，微信图片默认只提供存在性、质量和取图引用，避免缩略图进入视觉输入；主控按需获取高清，或仅取得文件路径交付 Worker，权限不变。
 - 系统在原取图调用内等待最多 120 秒，重复请求合并；取消、新输入和超时结束等待，迟到结果不另行唤醒。质量未知、尚未就绪和下载失败分别反馈，主动读取保留高清字节。
