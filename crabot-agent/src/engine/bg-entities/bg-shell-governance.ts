@@ -727,7 +727,7 @@ export class BgShellWatchdog {
     entry.judgeTimer = undefined
 
     const current = await this.options.registry.get(entityId).catch(() => null)
-    if (!current || current.type !== 'shell' || current.status !== 'running' || current.governance_judged_at) {
+    if (!current || current.type !== 'shell' || current.status !== 'running' || current.governance_judged_at || current.stop_requested_at) {
       return
     }
 
@@ -740,6 +740,7 @@ export class BgShellWatchdog {
         workerGoal = undefined
       }
     }
+    if (this.stopped || this.entries.get(entityId) !== entry) return
 
     const spawnedMs = Date.parse(current.spawned_at)
     const elapsedSeconds = Number.isFinite(spawnedMs) ? Math.max(0, Math.round((Date.now() - spawnedMs) / 1000)) : 180
@@ -773,7 +774,7 @@ export class BgShellWatchdog {
     if (this.stopped || !this.entries.has(entityId)) return
 
     const latest = await this.options.registry.get(entityId).catch(() => null)
-    if (!latest || latest.type !== 'shell' || latest.status !== 'running' || latest.governance_judged_at) {
+    if (!latest || latest.type !== 'shell' || latest.status !== 'running' || latest.governance_judged_at || latest.stop_requested_at) {
       return
     }
 
@@ -800,7 +801,17 @@ export class BgShellWatchdog {
     const runtimeMs = Number.isFinite(spawnedMs) ? Math.max(0, Date.now() - spawnedMs) : 0
 
     let killed: BgShellRegistryRecord | null = null
-    if (current.resource_scope !== undefined) {
+    if (current.managed_domain !== undefined) {
+      if (current.stop_requested_at) return
+      const stopped = await this.options.registry.stopManagedShell(current, reason).catch(error => {
+        console.error(`[bg-shell-watchdog] managed cleanup unconfirmed for ${entityId}:`, error)
+        return false
+      })
+      if (!stopped || hadLiveChild) return
+      const settled = await this.options.registry.get(entityId).catch(() => null)
+      if (settled?.type !== 'shell' || settled.status !== 'killed' || settled.terminated_reason !== reason) return
+      killed = settled
+    } else if (current.resource_scope !== undefined) {
       await this.options.registry.update(entityId, { stop_requested_at: nowIso } as Partial<BgShellRegistryRecord>).catch(() => undefined)
       const resourceResult = await stopResourceScope(current.resource_scope)
       if (resourceResult.cleanup !== 'complete') {

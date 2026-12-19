@@ -5,6 +5,7 @@ import path from 'node:path'
 import { isStandardComputerUse, type ComputerUseRuntimeStatus, type ComputerUseSetupRequest } from 'crabot-shared'
 import type { MCPServerConfig } from '../types.js'
 import type { ToolDefinition } from '../engine/types.js'
+import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
 
 const managedConfigurations = new WeakSet<MCPServerConfig>()
 export function isManagedComputerUse(config: MCPServerConfig): boolean { return managedConfigurations.has(config) }
@@ -138,9 +139,10 @@ export class ComputerUseOwner {
   async prepare(configs: ReadonlyArray<MCPServerConfig>): Promise<MCPServerConfig[]> {
     const standard = configs.find(isStandardComputerUse)
     if (!standard) { await this.close().catch(error => console.error('[computer-use] cleanup pending:', error.message)); return [...configs] }
-    if (this.config?.args?.[0] !== standard.args?.[0]) this.clearDiagnostics()
-    this.config = standard
     try {
+      assertHostExecutionAllowed()
+      if (this.config?.args?.[0] !== standard.args?.[0]) this.clearDiagnostics()
+      this.config = standard
       if (!this.connected) {
         if (this.child) await this.close()
         this.preparation ??= this.start(standard).finally(() => { this.preparation = undefined })
@@ -151,7 +153,8 @@ export class ComputerUseOwner {
     } catch (error) {
       console.error('[computer-use] unavailable:', error instanceof Error ? error.message : String(error))
       await this.close().catch(error => console.error('[computer-use] cleanup pending:', error.message))
-      this.reason = error instanceof Error && /^COMPUTER_USE_[A-Z_]+$/.test(error.message) ? error.message : 'COMPUTER_USE_RUNTIME_UNAVAILABLE'
+      if ((error as { code?: string } | null)?.code === 'CRABOT_EXECUTION_UNAVAILABLE') this.reason = 'COMPUTER_USE_HOST_REQUIRED'
+      else this.reason = error instanceof Error && /^COMPUTER_USE_[A-Z_]+$/.test(error.message) ? error.message : 'COMPUTER_USE_RUNTIME_UNAVAILABLE'
       return configs.filter(config => config !== standard)
     }
   }
@@ -168,6 +171,7 @@ export class ComputerUseOwner {
     }
     env.CRABOT_COMPUTER_USE_ROOT = root
     env.CRABOT_COMPUTER_USE_STATE_DIR = this.stateDirectory()
+    assertHostExecutionAllowed()
     const child = fork(service, [], { env, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
     this.child = child
     child.stderr?.on('data', () => {}) // Runtime errors cross IPC without process environment or credentials.

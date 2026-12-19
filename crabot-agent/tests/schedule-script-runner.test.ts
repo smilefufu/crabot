@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises'
+import { createHash } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { AgentScheduleScriptRequest, AgentScheduleScriptResult } from 'crabot-shared'
 
 import { TraceStore } from '../src/core/trace-store.js'
 import {
@@ -49,6 +51,191 @@ describe('ScheduleScriptRunner', () => {
     runners.push(runner)
     return { root, traceStore, markerDir, runner, deliver }
   }
+
+  const managedDomain = {
+    domain_id: '9d0c8248-a491-46cb-bce8-0fa3574181cb',
+    execution_id: 'schedule-script-b0ab34cb-6341-41b4-84f3-8d7f6e22321f',
+  }
+  const managedHandle = 'f1a6a35e-c96a-4a13-b014-87c4952ddae8'
+  const managedRun = {
+    scheduleId: 'managed-plan', triggerId: 'managed-trigger', scheduleName: 'managed script',
+    source: 'printf fixture', sourceSha256: createHash('sha256').update('printf fixture').digest('hex'),
+    timeoutSeconds: 2, deliverResult: true,
+    targetSession: { channel_id: 'telegram', session_id: 'original-target', type: 'private' as const },
+  }
+
+  it('closes the trace without starting a host script when execution protection cannot be resolved', async () => {
+    const runProcess = vi.fn()
+    const f = await fixture(undefined, {
+      managedScript: () => { throw new Error('private fixture path') },
+      runProcess,
+    })
+    await expect(f.runner.admit(managedRun)).rejects.toThrow('Schedule script execution protection is unavailable')
+    const trace = f.traceStore.getTraces(10, 0).traces[0]
+    expect(trace).toMatchObject({ status: 'failed' })
+    expect(trace.spans[0]).toMatchObject({ status: 'failed', details: { failure_kind: 'spawn_error' } })
+    expect(runProcess).not.toHaveBeenCalled()
+    expect(f.deliver).not.toHaveBeenCalled()
+  })
+
+  it('persists a managed-domain marker before the single script submission and retains the original delivery target', async () => {
+    let markerPath = ''
+    const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+      if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+      if (request.operation !== 'run') throw new Error('Unexpected request')
+      const marker = JSON.parse(await fs.readFile(markerPath, 'utf8'))
+      expect(marker).toMatchObject({ schema_version: 2, domain: managedDomain, trigger_id: managedRun.triggerId })
+      expect(marker).not.toHaveProperty('source')
+      expect(marker).not.toHaveProperty('pid')
+      expect(request).toEqual({ operation: 'run', handle_id: managedHandle, source: managedRun.source })
+      return { outcome: { kind: 'exit', exit_code: 0, stdout_bytes: 7, stderr_bytes: 0,
+        stdout_has_non_whitespace: true, output_tail: 'fixture', cleanup: 'complete' } }
+    })
+    const runProcess = vi.fn()
+    const f = await fixture(undefined, { managedScript: () => managed, runProcess })
+    markerPath = path.join(f.markerDir, managedRun.triggerId + '.json')
+    await f.runner.admit(managedRun)
+    await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+    expect(runProcess).not.toHaveBeenCalled()
+    expect(managed.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'run'])
+    expect(f.deliver).toHaveBeenCalledWith(expect.objectContaining({
+      targetSession: managedRun.targetSession, outputTail: 'fixture', outcome: 'succeeded',
+    }))
+  })
+
+  it('retains an unresolved original domain during recovery without preparing a second execution', async () => {
+    const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+      expect(request).toEqual({ operation: 'reconcile', domain: managedDomain })
+      return { stopped: false }
+    })
+    const f = await fixture(undefined, { managedScript: () => managed })
+    await fs.mkdir(f.markerDir)
+    const marker = {
+      schema_version: 2, domain: managedDomain, schedule_id: managedRun.scheduleId, trigger_id: managedRun.triggerId,
+      source_sha256: managedRun.sourceSha256, created_at: new Date().toISOString(),
+    }
+    const markerPath = path.join(f.markerDir, managedRun.triggerId + '.json')
+    await fs.writeFile(markerPath, JSON.stringify(marker))
+    await f.runner.recover()
+    await f.runner.admit({ ...managedRun, triggerId: 'later-trigger' })
+    expect(JSON.parse(await fs.readFile(markerPath, 'utf8'))).toEqual(marker)
+    expect(managed).toHaveBeenCalledOnce()
+    expect(f.deliver).not.toHaveBeenCalled()
+    expect(f.traceStore.getTraces(10, 0).traces[0].spans[0]).toMatchObject({ details: { outcome: 'skipped' } })
+  })
+
+  it('delivers once and later rechecks an ended managed script without replaying its input', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+        if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+        if (request.operation === 'reconcile') {
+          expect(request).toEqual({ operation: 'reconcile', domain: managedDomain })
+          return { stopped: true }
+        }
+        if (request.operation !== 'run') throw new Error('Unexpected request')
+        return { outcome: { kind: 'timed_out', exit_code: null, stdout_bytes: 0, stderr_bytes: 0,
+          stdout_has_non_whitespace: false, output_tail: '', cleanup: 'unknown' } }
+      })
+      const f = await fixture(undefined, { managedScript: () => managed })
+      await f.runner.admit(managedRun)
+      await waitUntil(() => timers.mock.calls.some(([, delay]) => delay === 90_000))
+      const markerPath = path.join(f.markerDir, managedRun.triggerId + '.json')
+      await expect(fs.access(markerPath)).resolves.toBeUndefined()
+      expect(f.deliver).toHaveBeenCalledTimes(1)
+      expect(f.deliver).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'failed' }))
+      const [recheck] = timers.mock.calls.find(([, delay]) => delay === 90_000)!
+      recheck()
+      await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+      expect(managed.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'run', 'reconcile'])
+      expect(f.deliver).toHaveBeenCalledTimes(1)
+      expect(f.traceStore.getTraces(10, 0).traces[0].spans[0]).toMatchObject({ details: { failure_kind: 'timeout' } })
+    } finally { timers.mockRestore() }
+  })
+
+  it('shares a late check with the next distinct trigger and only starts that trigger after settlement', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    let finish!: (result: AgentScheduleScriptResult) => void
+    const receipt = new Promise<AgentScheduleScriptResult>(resolve => { finish = resolve })
+    try {
+      let runs = 0
+      const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+        if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+        if (request.operation === 'reconcile') return receipt
+        if (request.operation !== 'run') throw new Error('Unexpected request')
+        return { outcome: { kind: 'exit', exit_code: 0, stdout_bytes: 0, stderr_bytes: 0,
+          stdout_has_non_whitespace: false, output_tail: '', cleanup: ++runs === 1 ? 'unknown' : 'complete' } }
+      })
+      const f = await fixture(undefined, { managedScript: () => managed })
+      await f.runner.admit(managedRun)
+      await waitUntil(() => timers.mock.calls.some(([, delay]) => delay === 90_000))
+      const later = f.runner.admit({ ...managedRun, triggerId: 'independent-later-trigger' })
+      await waitUntil(() => managed.mock.calls.some(([request]) => request.operation === 'reconcile'))
+      const [recheck] = timers.mock.calls.find(([, delay]) => delay === 90_000)!
+      recheck()
+      expect(managed.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'run', 'reconcile'])
+      finish({ stopped: true })
+      await later
+      await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+      expect(managed.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'run', 'reconcile', 'prepare', 'run'])
+      expect(f.deliver.mock.calls.map(([result]) => result.triggerId)).toEqual([managedRun.triggerId, 'independent-later-trigger'])
+    } finally {
+      finish({ stopped: false })
+      timers.mockRestore()
+    }
+  })
+
+  it.each(['replacement', 'shutdown'] as const)('keeps the marker if %s happens during the original-domain recheck', async (change) => {
+    const timers = vi.spyOn(globalThis, 'setTimeout')
+    let finish!: (result: AgentScheduleScriptResult) => void
+    const receipt = new Promise<AgentScheduleScriptResult>(resolve => { finish = resolve })
+    try {
+      const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+        if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+        if (request.operation === 'reconcile') return receipt
+        if (request.operation !== 'run') throw new Error('Unexpected request')
+        return { outcome: { kind: 'exit', exit_code: 0, stdout_bytes: 0, stderr_bytes: 0,
+          stdout_has_non_whitespace: false, output_tail: '', cleanup: 'unknown' } }
+      })
+      const f = await fixture(undefined, { managedScript: () => managed })
+      await f.runner.admit(managedRun)
+      await waitUntil(() => timers.mock.calls.some(([, delay]) => delay === 90_000))
+      const later = f.runner.admit({ ...managedRun, triggerId: 'checked-replacement' })
+      await waitUntil(() => managed.mock.calls.some(([request]) => request.operation === 'reconcile'))
+      const markerPath = path.join(f.markerDir, managedRun.triggerId + '.json')
+      const original = await fs.readFile(markerPath, 'utf8')
+      const asWritten = change === 'replacement' ? JSON.stringify({ ...JSON.parse(original), created_at: 'changed' }) + '\n' : original
+      if (change === 'replacement') await fs.writeFile(markerPath, asWritten)
+      else await f.runner.stop()
+      finish({ stopped: true })
+      if (change === 'shutdown') await expect(later).rejects.toThrow('Schedule script runner is closing')
+      else {
+        await later
+        expect(f.traceStore.getTraces(10, 0).traces[0].spans[0]).toMatchObject({ details: { outcome: 'skipped' } })
+      }
+      expect(await fs.readFile(markerPath, 'utf8')).toBe(asWritten)
+      expect(managed.mock.calls.map(([request]) => request.operation)).toEqual(['prepare', 'run', 'reconcile'])
+    } finally {
+      finish({ stopped: false })
+      timers.mockRestore()
+    }
+  })
+
+  it('cancels the original preparation when permission is revoked before committing input', async () => {
+    const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+      if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+      if (request.operation === 'cancel') return { cancelled: true }
+      throw new Error('Script dispatch must remain blocked')
+    })
+    const f = await fixture(undefined, { managedScript: () => managed })
+    const revoked = Object.assign(new Error('Schedule authorization revoked'), { code: 'AGENT_SCHEDULE_AUTH_REVOKED' })
+    await expect(f.runner.admit(managedRun, async () => { throw revoked })).rejects.toBe(revoked)
+    await waitUntil(() => managed.mock.calls.length === 2)
+    const [prepare, cancel] = managed.mock.calls.map(([request]) => request)
+    expect(prepare.operation).toBe('prepare')
+    expect(cancel).toEqual({ operation: 'cancel', preparation_id: 'preparation_id' in prepare ? prepare.preparation_id : null })
+    expect(f.deliver).not.toHaveBeenCalled()
+  })
 
   it('admits only after a 0600 marker exists, then records and delivers the bounded result', async () => {
     const f = await fixture(undefined, { readProcessIdentity: undefined })
@@ -412,6 +599,27 @@ describe('ScheduleScriptRunner', () => {
     await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
     expect(f.deliver).toHaveBeenCalledTimes(2)
     expect(f.deliver.mock.calls[1][0]).toMatchObject({ triggerId: 't-default-always', outcome: 'succeeded' })
+  })
+
+  it('persists and settles schema_version 2 markers on win32 without opening the directory handle', async () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
+    const open = vi.spyOn(fs, 'open')
+    const managed = vi.fn(async (request: AgentScheduleScriptRequest): Promise<AgentScheduleScriptResult> => {
+      if (request.operation === 'prepare') return { prepared: true, handle_id: managedHandle, domain: managedDomain }
+      if (request.operation !== 'run') throw new Error('Unexpected request')
+      return { outcome: { kind: 'exit', exit_code: 0, stdout_bytes: 2, stderr_bytes: 0,
+        stdout_has_non_whitespace: true, output_tail: 'ok', cleanup: 'complete' } }
+    })
+    try {
+      const f = await fixture(undefined, { managedScript: () => managed })
+      await f.runner.admit(managedRun)
+      await waitUntil(async () => (await fs.readdir(f.markerDir)).length === 0)
+      expect(open.mock.calls.some(([targetPath]) => String(targetPath) === f.markerDir)).toBe(false)
+      expect(f.deliver).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'succeeded', outputTail: 'ok' }))
+    } finally {
+      open.mockRestore()
+      platform.mockRestore()
+    }
   })
 
 })

@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import { AdminModule } from './index.js'
 import { newCredentialsFromPassword, writeCredentials } from './credentials.js'
+import type { WorkerImplementationConfig } from './types.js'
 
 const TEST_DATA_DIR = path.join(process.cwd(), 'test-data', 'worker-management-api')
 const TEST_PROTOCOL_PORT = 19817
@@ -88,6 +89,29 @@ describe('Worker implementation management API（P6-B §5）', () => {
     } } })
     expect(res.status).toBe(503)
     expect((await res.json() as { code?: string }).code).toBe('ADMIN_CORE_AGENT_UNAVAILABLE')
+  })
+
+  it.each([
+    { installed: false, mode: 'native_account', message: /codex 执行器尚未就绪.*「执行保护」.*重试/ },
+    { installed: true, mode: 'existing_host', message: /^codex has no translator for existing_host$/ },
+  ])('PUT 拒绝启用 Codex（installed=$installed, mode=$mode）并给出对应原因', async ({ installed, mode, message }) => {
+    const rpc = vi.spyOn(admin as unknown as { callAgentRpc: () => Promise<unknown> }, 'callAgentRpc')
+      .mockResolvedValue({ items: [{ impl: 'codex', installed, connection_capabilities: [{ mode: 'native_account' }] }] })
+    try {
+      const { config } = await (await get()).json() as { config: WorkerImplementationConfig }
+      const response = await put({ expected_revision: config.revision, config: { implementations: {
+        ...config.implementations, codex: { enabled: true, connection: { mode } },
+      } } })
+
+      expect(response.status).toBe(400)
+      expect(await response.json()).toEqual({
+        error: expect.stringMatching(message),
+        code: 'ADMIN_WORKER_CONNECTION_UNSUPPORTED',
+      })
+      expect((await (await get()).json() as { config: WorkerImplementationConfig }).config).toEqual(config)
+    } finally {
+      rpc.mockRestore()
+    }
   })
 
   it('PUT 成功：enable claude-code existing_host，revision +1', async () => {

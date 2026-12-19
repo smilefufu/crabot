@@ -4,6 +4,7 @@ import { getDataRootDir } from '../core/data-paths'
 import { resourceChildEnv } from './tool-resources'
 import { prepareToolScope, scopedArgv, bindToolScope, finishResourceScope, finishToolResources, terminateToolScope, terminateToolScopeAndWait, resourceFailure, toolScopeForChild, stopResourceScope, type ToolResourceResult } from './tool-resource-scope'
 import { assertWorkspaceExecutionAllowed } from 'crabot-shared'
+import { assertHostExecutionAllowed } from './execution-protection.js'
 
 export interface HostProcessLimits {
   readonly timeoutMs: number
@@ -59,6 +60,7 @@ const DEFAULT_KILL_GRACE_MS = 500
  * returning so a later caller failure can never become an Agent-level uncaught `error` event.
  */
 export function launchHostProcess(spec: HostProcessLaunchSpec): ChildProcess {
+  assertHostExecutionAllowed()
   assertWorkspaceExecutionAllowed(getDataRootDir())
   const requestedStdio = spec.stdio ?? ['pipe', 'pipe', 'pipe']
   if (process.env.CRABOT_TOOL_CGROUP_ROOT && (!Array.isArray(requestedStdio) || requestedStdio.length !== 3)) {

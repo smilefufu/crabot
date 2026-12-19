@@ -1,5 +1,6 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { executeCommandHook } from '../../../src/hooks/command-hook'
+import * as protection from '../../../src/engine/execution-protection'
 import type { HookDefinition, HookInput } from '../../../src/hooks/types'
 
 const baseInput: HookInput = {
@@ -55,6 +56,22 @@ describe('executeCommandHook', () => {
     }
     const result = await executeCommandHook(hook, baseInput, { workingDirectory: '/tmp' })
     expect(result.action).toBe('continue')
+  })
+
+  it('refuses a host command after readiness while retaining fixed internal hooks', async () => {
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('execution protection denied') })
+    const verification = vi.fn(async () => {})
+    const context = { workingDirectory: '/tmp', assertExecutionProtectionReady: verification }
+    try {
+      await expect(executeCommandHook({ event: 'PostToolUse', type: 'command', command: 'echo fixture' }, baseInput, context))
+        .rejects.toThrow('execution protection denied')
+      await expect(executeCommandHook({ event: 'PostToolUse', type: 'command', command: '__internal:lsp-diagnostics' }, baseInput, context))
+        .resolves.toMatchObject({ action: 'continue' })
+      expect(verification).toHaveBeenCalledTimes(2)
+      expect(gate).toHaveBeenCalledOnce()
+    } finally {
+      gate.mockRestore()
+    }
   })
 
   it('returns continue when command is undefined', async () => {

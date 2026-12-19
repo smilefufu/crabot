@@ -21,6 +21,8 @@ import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
 
+import * as catalogue from '../../src/agent/builtin-mcp-catalog.js'
+import type { McpConnector } from '../../src/agent/mcp-connector.js'
 import { UnifiedAgent } from '../../src/unified-agent.js'
 import { ConfigLoader } from '../../src/core/config-loader.js'
 import * as agentHandlerModule from '../../src/agent/agent-handler.js'
@@ -186,7 +188,10 @@ async function waitUntil(cond: () => boolean | Promise<boolean>, timeoutMs = 800
 /** UnifiedAgent 私有件在测试里的视图（TS 私有性只在编译期）。 */
 interface AgentInternals {
   managerStack?: ManagerStack
-  rpcClient: { call: (...args: unknown[]) => Promise<unknown> }
+  rpcClient: {
+    call: (...args: unknown[]) => Promise<unknown>
+    callModuleManagerSensitive: (method: string, params: unknown, moduleId: string, metadata: unknown) => Promise<unknown>
+  }
   methodHandlers: Map<string, (params: unknown) => unknown>
   adminPort?: number
   buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin']
@@ -216,6 +221,10 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     agents.add(agent)
     const internals = agent as unknown as AgentInternals
     internals.adminPort = 1
+    vi.spyOn(internals.rpcClient, 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method === 'verify_execution_ready') return { ready: true }
+      throw new Error(`unexpected sensitive fixture MM RPC: ${method}`)
+    })
     // This fixture supplies the trusted Admin permission response; tools and filesystem execution remain real.
     vi.spyOn(internals.rpcClient, 'call').mockImplementation(async (_port, method) => {
       if (method === 'resolve_principal_permissions') return { resolved: testPrincipal(), sources: {} }
@@ -236,12 +245,14 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     delete process.env.CRABOT_AGENT_DATA_DIR
     process.env.DATA_DIR = join(tmpRoot, 'data')
     llm = makeScriptedLLM()
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('fixture-runtime-bearer')
     // 生产链路上唯一被替换的件：`adapterFromSdkEnv` 是 unified-agent 把 model slot 变成
     // 真会发 HTTP 的 adapter 的唯一出口（manager 与 builtin worker 共用它）。
     vi.spyOn(agentHandlerModule, 'adapterFromSdkEnv').mockReturnValue(llm.adapter as never)
   })
 
   afterEach(async () => {
+    vi.unstubAllGlobals()
     await Promise.all([...agents].map((agent) => agent.stop().catch(() => undefined)))
     agents.clear()
     vi.restoreAllMocks()
@@ -271,6 +282,129 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     })
     return { workerId: worker.worker_id, workspace: worker.incarnations[0].workspace }
   }
+
+  it('refuses production Harness spawn when the current Core proof is unavailable', async () => {
+    const { internals } = boot(), harness = internals.managerStack!.harness
+    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValue(new Error('Core protection unavailable'))
+    await expect(spawnBuiltin(internals, 'wechat::refused')).rejects.toThrow('执行保护不可用')
+    expect(await harness.listWorkers('wechat::refused')).toHaveLength(0)
+    expect(llm.adapter.stream).not.toHaveBeenCalled()
+  })
+
+  it('refuses a stale catalogue for the installed LSP without treating custom servers as builtins', async () => {
+    const tool = { name: 'document_symbols', inputSchema: { type: 'object' } }
+    const lsp = { name: 'lsp', transport: 'stdio' as const, command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }
+    const read = catalogue.createBuiltinMcpCatalogue(tmpRoot, tmpRoot)
+    expect(read({ ...lsp, args: [join(tmpRoot, 'custom.js')] })).toBeUndefined()
+    expect(read({ ...lsp, env: { EXTRA: '1' } })).toBeUndefined()
+    for (const servers of [{ git: [tool], lsp: [tool], scrapling: [tool] }, { lsp: [], scrapling: [tool] }]) {
+      await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({ schema_version: 1, servers }), { mode: 0o600 })
+      expect(() => read(lsp)).toThrow('MCP_CATALOG_UNAVAILABLE')
+    }
+  })
+
+  it.each(['user', 'system'])('routes %s files, Git and Shell by installation and lists LSP without launching it', async scope => {
+    const tool = { name: 'document_symbols', inputSchema: { type: 'object', properties: {} } }
+    await fs.writeFile(join(tmpRoot, 'builtin-mcp-catalog.json'), JSON.stringify({
+      schema_version: 1, servers: { lsp: [tool], scrapling: [tool] },
+    }), { mode: 0o600 })
+    if (scope === 'user') {
+      const version = '1.0.0'
+      for (const name of ['package.json', 'product-runtime.json']) await fs.writeFile(join(tmpRoot, name), JSON.stringify({ version }))
+      await fs.writeFile(join(tmpRoot, 'cli.mjs'), '// fixture')
+      await require('../../../scripts/lib/core-release.mjs').writeCoreRelease(tmpRoot,
+        { schema_version: 1, version, platform: process.platform, arch: process.arch, commit: 'a'.repeat(40), source_dirty: false })
+    }
+    const originalCatalogue = catalogue.createBuiltinMcpCatalogue
+    const readCatalogue = originalCatalogue(tmpRoot, tmpRoot)
+    expect(readCatalogue({ name: 'git', transport: 'stdio', command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'git', 'main.js')] })).toBeUndefined()
+    vi.spyOn(catalogue, 'createBuiltinMcpCatalogue').mockImplementation((_root, data) => originalCatalogue(tmpRoot, data))
+    const location = require('../../../scripts/lib/cli-location.cjs')
+    if (scope === 'system') vi.stubGlobal('process', Object.create(process, { platform: { value: 'linux' } }))
+    vi.spyOn(location, 'assertSelectedCli').mockReturnValue({ scope, selected: true, root: tmpRoot, coreRoot: tmpRoot })
+    const { internals } = boot()
+    const agent = internals as unknown as {
+      mcpConnector: McpConnector
+      builtinBgRegistry: { managedShellRpc(): unknown }
+      scheduleScriptRunner: { deps: { managedScript(): unknown } }
+    }
+    const worker_id = 'w-a62baa53-e24a-4967-a022-51334dfd6a13'
+    const incarnation_id = 'f0a9a03f-eef0-4414-8829-05ff0287d7bd'
+    const workspace_root = join(tmpRoot, 'data', 'workspaces', 'default', 'tasks', worker_id)
+    await fs.mkdir(workspace_root, { recursive: true })
+    const principal = testPrincipal()
+    const runtime = internals.buildBuiltinWorkerRuntime({ worker_id, workspace: { root: workspace_root },
+      workspace_git: { worker_id, incarnation_id, workspace_root },
+      principal_permissions: { ...principal, tool_access: { ...principal.tool_access, shell: false } } })!
+    const files = resolveTools(runtime).filter(tool => ['Read','Write','Edit','Glob','Grep'].includes(tool.name))
+    expect(files.map(tool => tool.name).sort()).toEqual(['Edit','Glob','Grep','Read','Write'])
+    const system = scope === 'system'
+    expect(files.every(tool => !!tool.traceMetadata?.managed_file_tool === system)).toBe(true)
+    expect(typeof agent.builtinBgRegistry.managedShellRpc()).toBe(system ? 'function' : 'undefined')
+    expect(typeof agent.scheduleScriptRunner.deps.managedScript()).toBe(system ? 'function' : 'undefined')
+    const git = resolveTools(runtime).find(tool => tool.name === 'inspect_workspace_git')!
+    const calls = vi.mocked(internals.rpcClient.callModuleManagerSensitive)
+    const result = await git.call({}, {})
+    const received = JSON.parse(String(result.output))
+    if (system) {
+      // This fixture has no Core. A missing domain must never fall back to a local Git process.
+      expect(received.git.current.state.status).toBe('error')
+      expect(calls.mock.calls.find(([method]) => method === 'agent_builtin_file')?.[1])
+        .toMatchObject({ operation: 'prepare', inspection: 'workspace_git', task_workspace: { worker_id } })
+    } else {
+      expect(received.git.current.state.status).toBe('not_repository')
+      expect(calls.mock.calls.some(([method]) => method === 'agent_builtin_file')).toBe(false)
+    }
+    await agent.mcpConnector.connectAll([{ name: 'lsp', transport: 'stdio', command: 'node',
+      args: [join(tmpRoot, 'crabot-mcp-tools', 'dist', 'lsp', 'main.js')] }])
+    expect(agent.mcpConnector.getAllTools().map(available => available.name)).toContain('mcp__lsp__document_symbols')
+    expect(vi.mocked(internals.rpcClient.callModuleManagerSensitive).mock.calls.some(([method]) => method === 'agent_mcp')).toBe(false)
+  })
+
+  it('injects the current Core proof into the production builtin runtime, without caching readiness', async () => {
+    const { internals } = boot()
+    const runtime = internals.buildBuiltinWorkerRuntime({ worker_id: 'original', workspace: { root: tmpRoot }, principal_permissions: testPrincipal() })!
+    await runtime.assertExecutionProtectionReady!()
+    const lostProof = new Error('Core protection lost')
+    vi.mocked(internals.rpcClient.callModuleManagerSensitive).mockRejectedValueOnce(lostProof)
+    await expect(runtime.assertExecutionProtectionReady!()).rejects.toMatchObject({
+      name: 'ExecutionProtectionError', code: 'SERVICE_UNAVAILABLE', cause: lostProof,
+    })
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledTimes(2)
+    for (const call of [1, 2]) {
+      expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenNthCalledWith(call,
+        'verify_execution_ready', {}, 'p7f-runtime-agent', { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+    }
+  })
+
+  it('runs a real production Write through Harness and builtin Engine with current Core proof', async () => {
+    const skills: SkillConfig[] = ['browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery', 'tmp-page']
+      .map(name => ({ id: name, name, description: name, skill_dir: join(tmpRoot, 'skills', name) }))
+    const { internals } = boot(makeConfig({ skills })), file = join(tmpRoot, 'protected-worker-result.txt')
+    const { registry, harness } = internals.managerStack!
+    const route = vi.spyOn(registry, 'routeWorkerEvent')
+    const rpc = vi.mocked(internals.rpcClient.call), existing = rpc.getMockImplementation()!
+    rpc.mockImplementation(async (port, method, params, source) => {
+      if (method === 'resolve' && (params as { module_id: string }).module_id === 'wechat') return { modules: [{ port: 2 }] }
+      if (port === 2 && method === 'get_session') return { session: { id: 'protected-production', channel_id: 'wechat', type: 'private' } }
+      return existing(port, method, params, source)
+    })
+    llm.queue.push({ toolCalls: [{ name: 'Write', id: 'protected-write', input: { file_path: file, content: 'protected worker result' } }], stopReason: 'tool_use' }, FINISH)
+    const { workerId } = await spawnBuiltin(internals, 'wechat::protected-production')
+    await waitUntil(async () => (await internals.managerStack!.harness.listWorkers('wechat::protected-production'))
+      .some(worker => worker.worker_id === workerId && worker.task.status === 'halted' && worker.incarnations[0].ended_reason === 'completed'))
+    expect(await fs.readFile(file, 'utf8')).toBe('protected worker result')
+    // The ledger changes before the Manager has acknowledged the completion.
+    await (harness as unknown as { stateChangeTails: Map<string, Promise<void>> }).stateChangeTails.get(`${workerId}#builtin#1`)
+    expect(route.mock.calls[0][0].worker_id).toBe(workerId)
+    expect(await route.mock.results[0].value).toMatchObject({ outcome: 'completed', consumedEvents: true })
+    expect(rpc).toHaveBeenCalledWith(2, 'get_session',
+      { session_id: 'protected-production' }, 'p7f-runtime-agent')
+    expect(internals.rpcClient.callModuleManagerSensitive).toHaveBeenCalledWith('verify_execution_ready', {}, 'p7f-runtime-agent',
+      { authorizationBearer: 'fixture-runtime-bearer', timeoutMs: 2000 })
+  })
 
   it('request-bound production factory verifies the real ledger and runs a live guarded Write through the Engine', async () => {
     const { internals } = boot(), stack = internals.managerStack!, runtime = internals as any
@@ -357,8 +491,12 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
       origin: { trigger_type: 'message' }, report_to: { channel_id: 'wechat', session_id: 'request-production' } }, kind === 'group' ? publicAuthority : authority)
     const originalIncarnation = worker.incarnations[0]
     await waitUntil(async () => (await stack.harness.findWorker(worker.worker_id))?.worker.incarnations[0].state === 'idle', timeout)
-    const firstRequest = modelRequests.mock.calls.find(([params]: any[]) => params.tools.some((tool: any) => tool.name === 'finish_task'))[0]
-    expect(firstRequest.tools.some((tool: any) => tool.name === 'Bash')).toBe(false)
+    const workerTurns = () => modelRequests.mock.calls.map(([params]) => params as Parameters<LLMAdapter['stream']>[0])
+      .filter(params => params.tools.some(tool => tool.name === 'finish_task'))
+    const [firstRequest] = workerTurns()
+    expect(firstRequest.systemPrompt).toContain('只暂停这一步')
+    expect(firstRequest.tools.some(tool => tool.name === 'Bash')).toBe(false)
+    const beforeRefresh = workerTurns().length
     const changed = kind === 'group' ? group : owner
     changed.resolved.tool_access.shell = true
     changed.resolved.tool_access.file_io = true
@@ -366,7 +504,22 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
       { text: '完成', stopReason: 'end_turn' })
     vi.spyOn(ConfigLoader, 'pull').mockResolvedValueOnce({ config: { ...runtime.config, agent_config: runtime.agentConfig, runtime_config_authenticated: true }, revision: (runtime.configRevision ?? 0) + 1 })
     await runtime.onEvent({ type: 'admin.agent_config_invalidated', payload: { config_revision: (runtime.configRevision ?? 0) + 1, domains: ['permissions'] } })
+    // The Manager is scripted to stay silent. A permission refresh alone must not dispatch another builtin turn.
+    expect(workerTurns()).toHaveLength(beforeRefresh)
+    await expect(fs.stat(join(originalIncarnation.workspace, 'live.txt'))).rejects.toMatchObject({ code: 'ENOENT' })
+    const tools = buildWorkerTools({
+      harness: stack.harness, requestGuard: stack.requestGuard,
+      requestControl: { scope: kind === 'group' ? 'shared' : 'request', authority: async () => kind === 'group' ? publicAuthority : authority },
+      context: () => ({ managerKey: key, episodeId: 'permission-update', creatorFriendId: friend.id,
+        reportTo: { channel_id: 'wechat', session_id: 'request-production' } }),
+    })
+    const continuation = await tools.find(tool => tool.name === 'send_to_worker')!.call({
+      worker_id: worker.worker_id, text: 'Continue the original write using the current tools.',
+    }, {})
+    expect(continuation.isError).toBe(false)
+    expect(JSON.parse(continuation.output)).toMatchObject({ status: 'delivered', worker_id: worker.worker_id })
     await waitUntil(async () => (await fs.readFile(join(originalIncarnation.workspace, 'live.txt'), 'utf8').catch(() => '')).trim() === 'live', timeout)
+    expect(workerTurns()[beforeRefresh].tools.some(tool => tool.name === 'Bash')).toBe(true)
     expect((await stack.requestGuard.load(worker.worker_id))!.request.request_id).toBe(request.request_id)
     expect((await stack.harness.findWorker(worker.worker_id))!.worker.incarnations).toHaveLength(1)
     expect((await stack.conversationRequests.get(key, request.request_id))!.record.worker_ids).toEqual([worker.worker_id])
@@ -393,9 +546,9 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
     agents.delete(restarted.agent)
   }
 
-  it.each(['group', 'friend'] as const)('applies a %s permission hint to the same waiting request and Worker without another human message', kind => verifyPermissionRefresh(kind))
+  it.each(['group', 'friend'] as const)('applies a %s permission change on the next authorized turn of the same Worker without another human message', kind => verifyPermissionRefresh(kind))
 
-  it.skipIf(!process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR)('real model continues the same waiting Worker after a permission hint', async () => {
+  it.skipIf(!process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR)('real model continues the same waiting Worker on the next authorized turn after a permission change', async () => {
     const { ModelProviderManager } = await import('../../../crabot-admin/src/model-provider-manager.js')
     const manager = new ModelProviderManager(process.env.CRABOT_ACCEPTANCE_PROVIDER_DIR!)
     // Load-only: do not initialize, seed, or mutate the live provider store.
@@ -1374,7 +1527,7 @@ describe('builtin worker 生产装配（PR F 第 2 步）', () => {
   // --- 缺配置时 fail-loud ---
 
   it('model_config 缺 cost_effective slot → 工厂抛错，spawn 如实落成一次失败尝试（不静默降级）', async () => {
-    const { internals } = boot(makeConfig({ modelConfig: { fast: connInfo('model-A') } }))
+    const { internals } = boot(makeConfig({ modelConfig: { powerful: connInfo('model-A') } }))
     const managerKey = (`test::${'friend-noconf'}` as ManagerKey)
 
     // Keep this test on the intended factory failure seam instead of the earlier runtime

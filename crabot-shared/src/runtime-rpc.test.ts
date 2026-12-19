@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { once } from 'node:events'
+import { randomUUID } from 'node:crypto'
 import { after, before, test } from 'node:test'
-import { RuntimeRpcPeer, RuntimeRpcError } from './runtime-rpc.js'
+import { RuntimeRpcPeer, RuntimeRpcError, workerConnectionPrefix } from './runtime-rpc.js'
 
 const entry = new URL('../dist/index.js', import.meta.url).href
 let child: ChildProcess
@@ -19,6 +20,20 @@ before(async () => {
         super({ moduleId: 'fixture', moduleType: 'channel', version: '0.1.0', protocolVersion: '0.2.0', port: 20001 })
         this.registerMethod('peer_copy', () => ({ samePeer: getProcessRpcPeer() === peerCopy.getProcessRpcPeer(), sameError: new RuntimeRpcError('FORBIDDEN', 'denied') instanceof peerCopy.RuntimeRpcError }))
         this.registerMethod('echo', params => { params.items.push('child'); return params })
+        this.registerMethod('worker_source_read', params => {
+          const read = () => getProcessRpcPeer().callUserExternalWorkerPermission(19000, 'resolve_request_permission_source',
+            { kind: 'friend' }, 'test-only-bearer', params.challenge_id, 1000)
+          const first = read()
+          return Promise.all([first, read().then(() => 'unexpected', err => err.code)])
+        })
+        this.registerMethod('worker_connection_read', async params => {
+          const peer = getProcessRpcPeer()
+          await peer.callUserExternalWorkerPermission(19000, 'resolve_request_permission_source',
+            { kind: 'friend' }, 'test-only-bearer', params.challenge_id, 1000)
+          const result = await peer.callUserExternalWorkerConnection(19000,
+            { impl: 'codex', expected_policy_revision: 7 }, 'test-only-bearer', params.challenge_id, 1000)
+          return result.connection.apikey === 'synthetic-test-marker' && result.envelope
+        })
         this.registerMethod('fail', () => { throw new RpcError('FORBIDDEN', 'denied', { retryable: false }) })
         this.registerMethod('nested', async params => this.rpcClient.call(19000, 'parent_echo', params, 'fixture'))
         this.registerMethod('sensitive', () => this.rpcClient.callSensitive(19000, 'get_agent_config', { marker: 'assertion-secret' }, 'fixture', { authorizationBearer: 'bearer-secret' }))
@@ -44,10 +59,21 @@ before(async () => {
   child.stdout!.on('data', bytes => { diagnostics += bytes })
   child.stderr!.on('data', bytes => { diagnostics += bytes })
   peer = new RuntimeRpcPeer(child)
-  peer.handle(call => {
+  peer.handle((call, envelopeId) => {
     received.push(call)
     assert.equal(call.target, 19000)
     if (call.method === 'register') return { registered: true }
+    if (call.method === 'resolve_request_permission_source') {
+      assert.deepEqual(call.metadata, { authorizationBearer: 'test-only-bearer' })
+      assert.deepEqual(call.params, { kind: 'friend' })
+      return envelopeId
+    }
+    if (call.method === 'resolve_worker_connection') {
+      assert.equal(call.source, 'crabot-agent')
+      assert.deepEqual(call.metadata, { authorizationBearer: 'test-only-bearer' })
+      assert.deepEqual(call.params, { impl: 'codex', expected_policy_revision: 7 })
+      return { connection: { apikey: 'synthetic-test-marker' }, envelope: envelopeId }
+    }
     if (call.method === 'get_agent_config') {
       assert.equal(call.metadata?.authorizationBearer, 'bearer-secret')
       assert.deepEqual(call.params, { marker: 'assertion-secret' })
@@ -102,6 +128,19 @@ test('sensitive calls use separate metadata and never print secrets', async () =
   await assert.rejects(call('unsafe'), error => error instanceof RuntimeRpcError && error.code === 'SENSITIVE_RPC_REQUIRES_NO_TRACE_TRANSPORT')
   assert.equal(received.length, count)
   for (const marker of ['assertion-secret', 'bearer-secret', 'connection-secret']) assert.ok(!diagnostics.includes(marker))
+})
+
+test('correlates the original permission read by its real IPC envelope and preserves the first waiter', async () => {
+  const challenge_id = randomUUID()
+  const before = received.length
+  assert.deepEqual(await call('worker_source_read', { challenge_id }), [challenge_id, 'FORBIDDEN'])
+  assert.equal(received.length, before + 1)
+})
+test('uses a separate connection envelope on the original private IPC channel without exposing credentials', async () => {
+  const challenge_id = randomUUID(), before = received.length
+  assert.equal(await call('worker_connection_read', { challenge_id }), workerConnectionPrefix + challenge_id)
+  assert.equal(received.length, before + 2)
+  for (const marker of ['test-only-bearer', 'synthetic-test-marker']) assert.ok(!diagnostics.includes(marker))
 })
 test('bad target and malformed authorization are rejected', async () => {
   await assert.rejects(peer.call({ target: 20002, method: 'health', params: {}, source: 'parent' }), { code: 'NOT_FOUND' })

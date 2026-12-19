@@ -5,6 +5,8 @@ import type { MCPServerManager, MCPServerRegistryEntry } from './mcp-skill-manag
 type AgentMcpConfig = ReturnType<MCPServerManager['toAgentConfig']>
 type PreparedEnvironment = { command: string; args: string[]; env: Record<string, string> }
 const { validateManagedMcp } = require('../../scripts/lib/managed-mcp-config.cjs')
+const { assertHostExecutionAllowed, requiresManagedWork } = require('../../scripts/lib/system-host-execution.cjs')
+const coreRoot = path.resolve(__dirname, '../..')
 const inFlight = new Map<string, Promise<PreparedEnvironment>>()
 // Python base publication is shared. Serialize bounded offline preparation to avoid two initial publishers.
 let prepareTail: Promise<unknown> = Promise.resolve()
@@ -14,6 +16,7 @@ function prepare(root: string, dataDir: string, entry: MCPServerRegistryEntry): 
   const pending = inFlight.get(key)
   if (pending) return pending
   const operation = prepareTail.catch(() => {}).then(() => new Promise<PreparedEnvironment>((resolve, reject) => {
+    assertHostExecutionAllowed(coreRoot)
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
       /^(PATH|HOME|USER|LOGNAME|USERPROFILE|APPDATA|LOCALAPPDATA|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR|LANG|LC_.*)$/i.test(key)))
     execFile(process.execPath, [path.join(root, 'scripts/lib/managed-mcp-prepare.cjs'),
@@ -35,6 +38,10 @@ export async function resolveManagedMcpConfig(
 ): Promise<AgentMcpConfig> {
   if (!entry.managed_runtime) return config
   validateManagedMcp(entry)
+  if (requiresManagedWork(coreRoot)) {
+    return { ...config, command: 'node', args: [path.join(coreRoot, 'scripts/lib/managed-mcp-run.cjs'),
+      entry.id, entry.managed_runtime, entry.command!, ...(config.args ?? [])] }
+  }
   const prepared = await prepare(root, dataDir, entry)
   return { ...config, command: prepared.command, args: [...prepared.args, ...(config.args ?? [])],
     env: { ...config.env, ...prepared.env } }

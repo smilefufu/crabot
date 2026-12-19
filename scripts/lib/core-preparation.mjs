@@ -47,7 +47,7 @@ export function prepareCoreEnvironment({ root, dataDir, source = process.env, lo
 
 // Caller owns the lifecycle lock and stopped-state proof. All adapters use the
 // same scoped migrations and request preparation, before any business ingress.
-export async function applyStartupMigrations(root, dataDir, env, log = () => {}, { outputFd } = {}) {
+export async function applyStartupMigrations(root, dataDir, env, log = () => {}, { outputFd, onOutput } = {}) {
   assertVersionMaintenanceAllowsStart(dataDir)
   const pending = verifyDataCompatibility(root, dataDir)
   if (workspace.workspaceMaintenancePending(dataDir)) {
@@ -56,7 +56,7 @@ export async function applyStartupMigrations(root, dataDir, env, log = () => {},
     return // Management recovery only: preserve the active intent and all business formats.
   }
   if (readVersionMaintenance(dataDir)?.backup) await assertLocalMigrationData(dataDir, pending, root)
-  const result = await runMigrations(root, dataDir, (script, directory, context) => runScript(script, directory, { ...context, root, env, outputFd }),
+  const result = await runMigrations(root, dataDir, (script, directory, context) => runScript(script, directory, { ...context, root, env, outputFd, onOutput }),
     { info: log, warn: log, error: log }, { lockHeld: true })
   if (!result.ok) throw Object.assign(new Error(`Migration failed: ${result.failedModule}/${result.failedAt}`), { code: 'CRABOT_MIGRATION_FAILED' })
 }

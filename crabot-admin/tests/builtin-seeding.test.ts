@@ -218,7 +218,7 @@ describe('getBuiltinSubAgents', () => {
     expect(r.verification).toContain('PLAN_PATH')
     expect(r.verification).toContain('累计改动文件')
     expect(r.verification).not.toContain('STATUS=CANNOT_VERIFY')
-    expect(r.allowed_mcp_server_ids).toEqual(['lsp', 'git'])
+    expect(r.allowed_mcp_server_ids).toEqual(['lsp'])
   })
 
   it('split reviewers stay specialized instead of describing the default path', () => {
@@ -255,19 +255,19 @@ describe('getBuiltinSubAgents', () => {
     expect(r.role).toContain('不写代码 / 不改代码')
   })
 
-  it('allowed_mcp_server_ids 按 MCP server name 开放（lsp/git/scrapling 内置 MCP）', () => {
+  it('allowed_mcp_server_ids 按 MCP server name 开放（lsp/scrapling 内置 MCP）', () => {
     // 注意：白名单按 server **name** 匹配（运行时工具名 mcp__<name>__*），不是 id；
     // 内置 server 的 id 每实例随机（generateId），代码只能按 name 引用。
     const byName = Object.fromEntries(
       getBuiltinSubAgents().map((s) => [s.name, s.allowed_mcp_server_ids]),
     )
-    expect(byName.code_planner).toEqual(['lsp', 'git'])
-    expect(byName.code_writer).toEqual(['lsp', 'git'])
-    expect(byName.research_collector).toEqual(['scrapling', 'lsp', 'git'])
-    expect(byName.goal_auditor).toEqual(['git'])
-    expect(byName.task_reviewer).toEqual(['lsp', 'git'])
-    expect(byName.spec_reviewer).toEqual(['git'])
-    expect(byName.code_quality_reviewer).toEqual(['lsp', 'git'])
+    expect(byName.code_planner).toEqual(['lsp'])
+    expect(byName.code_writer).toEqual(['lsp'])
+    expect(byName.research_collector).toEqual(['scrapling', 'lsp'])
+    expect(byName.goal_auditor).toEqual([])
+    expect(byName.task_reviewer).toEqual(['lsp'])
+    expect(byName.spec_reviewer).toEqual([])
+    expect(byName.code_quality_reviewer).toEqual(['lsp'])
   })
 })
 

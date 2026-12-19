@@ -1,9 +1,10 @@
-import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import net from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTmpPageTools } from '../../src/agent/tmp-page-tools.js'
+import * as protection from '../../src/engine/execution-protection.js'
 
 let currentDataDir = ''
 let ensureServer: (() => Promise<void> | void) | undefined
@@ -111,6 +112,22 @@ describe('tmp-page tools', () => {
 
     expect(result.isError).toBe(true)
     expect(result.json).toEqual({ success: false, error_code: 'TMP_PAGE_SERVER_START_FAILED' })
+  })
+
+  it('withholds an unqualified publishing service before startup or file creation', async () => {
+    currentDataDir = await mkdtemp(path.join(tmpdir(), 'tmp-page-protection-'))
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw Error('execution protection denied') })
+    const start = vi.fn()
+    ensureServer = start
+    try {
+      const result = await callTool('tmp_page_create', { title: 'Fixture', html: '<p>fixture</p>' })
+      expect(result.json).toMatchObject({ success: false, error_code: 'TMP_PAGE_SERVER_START_FAILED' })
+      expect(start).not.toHaveBeenCalled()
+      await expect(stat(path.join(currentDataDir, 'tmp-pages'))).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally {
+      gate.mockRestore()
+      await rm(currentDataDir, { recursive: true, force: true })
+    }
   })
 
   it('waits until the spawned server is reachable before returning a URL', async () => {

@@ -88,6 +88,58 @@ test('shared update persists its distinct stages and excludes omitted or newly r
 })
 
 
+test('a failed source restart after protected snapshots remains fenced until observed, without replay', options, async t => {
+  const { store, registry } = await fixture(t)
+  const stopped = { state: 'stopped', generation: null }
+  const instances = registry.read().map(entry => ({ entry, observation: entry.uid === 1001
+    ? { state: 'running', generation: 'original' } : stopped }))
+  const plan = planSystemUpgrade({ installRoot: '/opt/crabot', source: { id: 'a'.repeat(64), version: '1.2.3' },
+    target: { id: 'b'.repeat(64), version: '1.2.4' }, instances,
+    executionHandoff: { source_profile_sha256: 'c'.repeat(64), target_profile_sha256: 'd'.repeat(64) } })
+  let alice = stopped
+  const starts = [], stops = [], snapshots = []
+  const upgrade = {
+    selected: () => plan.source.id,
+    handoff: {
+      checkSource: () => {},
+      checkSnapshots: () => { throw new Error('source backend changed before handoff') },
+    },
+    stop: entry => { stops.push(entry.uid); return stopped },
+    snapshot: entry => { snapshots.push(entry.uid); return { system_operation_id: plan.id } },
+    cancelSnapshot: (_, id) => assert.equal(id, plan.id),
+    observe: entry => entry.uid === 1001 ? alice : stopped,
+    startSource: entry => {
+      starts.push(entry.uid)
+      alice = { state: 'running', generation: 'replacement', core_id: plan.source.id, ready: false }
+      throw new Error('required modules not ready')
+    },
+  }
+  await store.prepare(plan)
+  const failed = await store.run(plan.id, { upgrade })
+  assert.equal(failed.phase, 'completed')
+  assert.equal(failed.error.message, 'source backend changed before handoff')
+  assert.deepEqual(failed.results.map(row => row.state), ['unknown', 'kept_stopped'])
+  assert.ok(failed.results.every(row => !row.migration_dispatched))
+  assert.deepEqual(store.maintenance().unsettled, [1001])
+  const cancel = async () => {
+    const record = await store.prepareRecovery(plan.id, 'cancel', { checkCoordinator: async () => {} })
+    return store.runRecovery(plan.id, record.recovery.id, upgrade)
+  }
+  await cancel()
+  assert.deepEqual(store.maintenance().unsettled, [1001])
+  assert.throws(() => store.assertIdle(), { code: 'CRABOT_SYSTEM_BUSY' })
+  alice = stopped
+  const settled = await cancel()
+  assert.equal(settled.exit_code, 1)
+  assert.deepEqual(settled.results.map(row => row.state), ['kept_stopped', 'kept_stopped'])
+  assert.equal(settled.results[0].original_action_unknown, true)
+  assert.deepEqual(store.maintenance().unsettled, [])
+  store.assertIdle()
+  assert.deepEqual(stops, [1001])
+  assert.deepEqual(snapshots, [1001, 1002])
+  assert.deepEqual(starts, [1001])
+})
+
 test('private completion without the public fence update cannot be reported as success', options, async t => {
   const { store, plan } = await fixture(t); await store.prepare(plan)
   const write = store.write.bind(store)
@@ -101,6 +153,37 @@ test('private completion without the public fence update cannot be reported as s
   assert.equal(store.maintenance().phase, 'running')
   assert.throws(() => store.completion(plan.id), { code: 'CRABOT_SYSTEM_JOURNAL_FAILED' })
   assert.throws(() => store.assertIdle(), { code: 'CRABOT_SYSTEM_BUSY' })
+})
+
+test('an older source plan gains its target-verified protection binding before any user or service action', options, async t => {
+  const { store, registry } = await fixture(t)
+  const executionHandoff = { source_profile_sha256: 'c'.repeat(64), target_profile_sha256: 'd'.repeat(64) }
+  const source = { id: 'a'.repeat(64), version: '1.2.3' }, target = { id: 'b'.repeat(64), version: '1.2.4' }
+  const plan = planSystemUpgrade({ installRoot: '/opt/crabot', source, target,
+    instances: registry.read().map(entry => ({ entry, observation: { state: 'stopped' } })) })
+  await store.prepare(plan)
+  let selected = source.id
+  const calls = []
+  const result = await store.run(plan.id, { upgrade: original => {
+    assert.equal(original.execution_handoff, undefined)
+    assert.equal(store.maintenance().phase, 'prepared')
+    return {
+      executionHandoff,
+      handoff: {
+        checkSource: () => assert.deepEqual(store.read(store.file(plan.id), true).plan.execution_handoff, executionHandoff),
+        checkSnapshots: async () => ({}), stopSource: async () => calls.push('source-exit'), confirmSourceStopped: async () => {},
+        prepareTarget: async () => calls.push('prepare-target'), startTargetControl: async () => {}, confirmTarget: async () => {},
+      },
+      snapshot: async () => ({ system_operation_id: plan.id }),
+      selected: async () => selected,
+      select: async () => { selected = target.id },
+      migrate: async () => calls.push('migrate'),
+      observe: async () => ({ state: 'stopped' }),
+    }
+  } })
+  assert.deepEqual(calls, ['source-exit', 'prepare-target', 'migrate', 'migrate'])
+  assert.equal(result.exit_code, 0)
+  assert.equal(result.platform_handoff, 'platform_target_ready')
 })
 
 test('recovery cannot take over a still-active coordinator or its descendants', options, async t => {

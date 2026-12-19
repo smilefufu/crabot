@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from 'vitest'
 import { ComputerUseSetup } from './computer-use-setup.js'
 
-function fixture(platform = 'darwin') {
+function fixture(platform = 'darwin', session: 'active' | 'unavailable' = 'active') {
   const configuration = { enabled: true, standard: true, root: '/fixture', key: 'standard' }
-  const deps = { configuration: () => ({ ...configuration }), host: async () => ({ platform, hostname: 'test-computer', session: 'active' as const }),
+  const deps = { configuration: () => ({ ...configuration }), host: async () => ({ platform, hostname: 'test-computer', session }),
+    hostSetupAllowed: vi.fn().mockReturnValue(true),
     runtime: vi.fn().mockImplementation(async () => ({ state: 'ready', checks_at: new Date().toISOString(), checks: [
       { name: 'session_active', status: 'pass' }, { name: 'ax_capability', status: 'pass' }, { name: 'screen_capture_capability', status: 'pass' },
     ] })), permissions: vi.fn().mockResolvedValue({ accessibility: true, screen_recording: true }),
@@ -15,6 +16,20 @@ function fixture(platform = 'darwin') {
 const settle = async () => { for (let i = 0; i < 15; i++) await Promise.resolve() }
 
 describe('human desktop setup lifecycle', () => {
+  it.each(['active', 'unavailable'] as const)('requires an instance desktop when host setup is refused and the host session is %s', async session => {
+    const { setup, deps } = fixture('linux', session)
+    deps.hostSetupAllowed.mockReturnValue(false)
+    const reason = 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED'
+    expect(await setup.status()).toMatchObject({
+      enabled: true, reason, runtime: { state: 'uninitialized' }, capture: { status: 'unverified' },
+    })
+    await expect(setup.start()).rejects.toThrow(reason)
+    await expect(setup.reveal()).rejects.toThrow(reason)
+    for (const probe of [deps.runtime, deps.permissions, deps.request, deps.settings, deps.reveal, deps.invalidate]) {
+      expect(probe).not.toHaveBeenCalled()
+    }
+    await setup.close()
+  })
   it('does not label an unattempted screenshot as failed when native controls fail', async () => {
     const { setup, deps } = fixture('win32')
     deps.runtime.mockImplementation(async () => ({ state: 'ready', checks_at: new Date().toISOString(),

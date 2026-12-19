@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto'
 import { verifyRootDirectory } from './system-user.mjs'
 import { verifyLegacyReleaseEntries } from './legacy-release-identity.mjs'
 import { systemError } from './system-registry.mjs'
-import { legacyReleaseFiles } from './legacy-release-files.mjs'
+import { legacyLinuxSystemRelease } from './legacy-release-files.mjs'
 import { legacyEntryFiles, entryFenceBytes, hashEntry, readEntry } from './legacy-entry-files.mjs'
 const catalog = JSON.parse(await fs.readFile(new URL('../desktop/legacy-releases.json', import.meta.url), 'utf8'))
 
@@ -30,7 +30,7 @@ export async function verifyLegacySystemCodePaths(root, relatives, ownerUid = 0)
   }
 }
 
-// ownerUid/checkRoot are internal filesystem-fixture seams, not CLI/env options.
+// ownerUid/checkRoot/arch are internal filesystem-fixture seams, not CLI/env options.
 async function sharedRoot(root, platform, ownerUid, checkRoot) {
   if (platform !== 'linux') throw systemError('旧共享发行的自动转换仅支持Linux。', 'CRABOT_LEGACY_UNSUPPORTED')
   root = path.resolve(root)
@@ -48,26 +48,32 @@ async function sharedRoot(root, platform, ownerUid, checkRoot) {
 function summary(root, version, files) {
   return { version, installRoot: root, code_fingerprint: createHash('sha256').update(JSON.stringify({ version, root, files })).digest('hex') }
 }
-export async function discoverLegacySystemRelease({ root, platform = process.platform, ownerUid = 0, checkRoot = verifyRootDirectory }) {
+export async function discoverLegacySystemRelease({ root, platform = process.platform, arch = process.arch, ownerUid = 0, checkRoot = verifyRootDirectory }) {
   root = await sharedRoot(root, platform, ownerUid, checkRoot)
   await verifyLegacySystemCodePaths(root, ['VERSION'], ownerUid)
-  const { version, files } = await verifyLegacyReleaseEntries(root, { platform,
+  const { version, files } = await verifyLegacyReleaseEntries(root, { platform, arch, linuxSystem: true,
     beforeRead: ({ files }) => verifyLegacySystemCodePaths(root, Object.keys(files), ownerUid) })
   return summary(root, version, files)
 }
 
 // Public code bytes only. This works after UID drop without opening the root's
 // private fence record; it observes code and does not grant conversion authority.
-export async function discoverFencedLegacySystemRelease({ root, platform = process.platform, ownerUid = 0, checkRoot = verifyRootDirectory }) {
+export async function discoverFencedLegacySystemRelease({ root, platform = process.platform, arch = process.arch, ownerUid = 0, checkRoot = verifyRootDirectory }) {
   root = await sharedRoot(root, platform, ownerUid, checkRoot)
   await verifyLegacySystemCodePaths(root, ['VERSION'], ownerUid)
   const version = (await readEntry(path.join(root, 'VERSION'))).bytes.toString('utf8').trim()
-  if (!catalog.versions.includes(version)) throw systemError('此历史版本尚未列入自动接管范围，请保留原安装。', 'CRABOT_LEGACY_UNSUPPORTED')
-  const files = legacyReleaseFiles(catalog, version, platform)
+  const release = legacyLinuxSystemRelease(catalog, version)
+  if (!release || release.arch && release.arch !== arch) throw systemError('旧共享发行的版本或架构无法核验，未继续转换。', 'CRABOT_LEGACY_UNSUPPORTED')
+  const { files } = release
   await verifyLegacySystemCodePaths(root, Object.keys(files), ownerUid)
   for (const [name, original] of Object.entries(files)) {
     const expected = legacyEntryFiles.includes(name) ? hashEntry(entryFenceBytes(name, 'system')) : original
     if (hashEntry((await readEntry(path.join(root, name))).bytes) !== expected) throw systemError('旧共享代码或入口隔离已改变，未继续转换。', 'CRABOT_LEGACY_UNSUPPORTED')
   }
   return summary(root, version, files)
+}
+
+// The caller has already verified this release's exact shared-code identity.
+export function legacySystemReleaseTransport(version) {
+  return legacyLinuxSystemRelease(catalog, version)?.transport
 }

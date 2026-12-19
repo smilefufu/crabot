@@ -3,30 +3,42 @@ import { execFileSync } from 'node:child_process'
  * Module Manager 入口文件
  */
 
-import ModuleManager from './index.js'
+import ModuleManager, { resolvePersonalExecutionReadyCheck } from './index.js'
 import path from 'node:path'
 import fs from 'node:fs'
 import { homedir } from 'node:os'
 import { buildCoreModules } from './core-modules.js'
 import { ensureAgentVenv } from './agent-venv.js'
 import { createOrphanTerminationConfirmer, createStaleManagedRecordConfirmer } from './orphan-recovery-prompt.js'
+import { ExecutionAgentMcpRegistry } from './execution-agent-mcp-registry.js'
+import { ExecutionAgentMcpBroker } from './execution-agent-mcp-broker.js'
+import { ExecutionAgentScheduleBroker } from './execution-agent-schedule-broker.js'
+import { ExecutionAgentBuiltinShellBroker } from './execution-agent-builtin-shell-broker.js'
+import { ExecutionAgentBuiltinFileBroker } from './execution-agent-builtin-file-broker.js'
+import { beginAgentMcpDomain } from './execution-agent-mcp-factory.js'
+import { connectExecutionControl } from './execution-control-client.js'
+import { ExecutionDomainRetirementClient } from './execution-domain-retirement-client.js'
+import { parseLinuxExecutionInstalledProfile } from './execution-installed-profile.js'
 
 async function main(): Promise<void> {
   // 获取模块路径
   const CRABOT_ROOT = path.resolve(process.cwd(), '..')
   // A desktop removal fence blocks direct MM startup before any data/PID work.
   require('../../scripts/lib/desktop-installation.cjs').locateDesktopCore(CRABOT_ROOT)
+  const managedSystem = await require('../../scripts/lib/system-execution-control.mjs').verifyManagedSystemCoreStartup(CRABOT_ROOT)
   const ADMIN_DIR = path.join(CRABOT_ROOT, 'crabot-admin')
   const AGENT_DIR = path.join(CRABOT_ROOT, 'crabot-agent')
   const PORT_OFF = parseInt(process.env.CRABOT_PORT_OFFSET || '0', 10)
   const DATA_DIR = process.env.DATA_DIR
     || path.join(homedir(), '.crabot', PORT_OFF > 0 ? `data-${PORT_OFF}` : 'data')
-  const managedStartup = Boolean(process.env.CRABOT_INSTANCE_GENERATION)
+  const host = require('../../scripts/lib/system-host-execution.cjs')
+  const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
+  const managedGeneration = process.env.CRABOT_INSTANCE_GENERATION
   const locks = require('../../scripts/lib/cli-lock.mjs')
   let startupLock: string | undefined
-  if (managedStartup) {
+  if (managedGeneration) {
     require('../../scripts/lib/mm-startup.cjs').verifyManagedMmStartup({
-      root: CRABOT_ROOT, dataDir: DATA_DIR, generation: process.env.CRABOT_INSTANCE_GENERATION,
+      root: CRABOT_ROOT, dataDir: DATA_DIR, generation: managedGeneration,
     })
   } else {
     // Direct/dev startup prepares data before publishing its own PID or ingress.
@@ -65,16 +77,15 @@ async function main(): Promise<void> {
   // 前置到 PATH，让 agent shell 的 python3/pip3 落到实例 venv 而非系统 python。
   // uv 不可用或创建失败时返回 null，保持原 PATH（等价历史行为）。
   const { loadProductRuntime, productEnvironment } = require('../../scripts/lib/product-runtime.cjs')
-  const { isDevelopmentTree } = require('../../scripts/lib/development-environment.mjs')
   const productRuntime = isDevelopmentTree(CRABOT_ROOT) ? null : loadProductRuntime(CRABOT_ROOT, { required: process.env.CRABOT_PRODUCT_REQUIRED === '1' })
   if (productRuntime) Object.assign(process.env, productEnvironment(productRuntime, DATA_DIR))
-  const agentVenvPath = ensureAgentVenv(DATA_DIR, undefined, productRuntime)
+  const agentVenvPath = managedSystem ? null : ensureAgentVenv(DATA_DIR, undefined, productRuntime)
   if (agentVenvPath && !productRuntime) {
     process.env.PATH = agentVenvPath
   }
 
   // 加载环境变量文件（统一从根目录 .env 读取）
-  const envFiles = isDevelopmentTree(CRABOT_ROOT) ? [] : [
+  const envFiles = managedSystem || isDevelopmentTree(CRABOT_ROOT) ? [] : [
     path.join(CRABOT_ROOT, '.env'),
   ]
   let envLoaded = false
@@ -150,6 +161,25 @@ async function main(): Promise<void> {
   })
 
 
+  const readWorkProfile = () =>
+    parseLinuxExecutionInstalledProfile(JSON.parse(fs.readFileSync(path.join(CRABOT_ROOT, 'execution-profile.json'), 'utf-8')))
+  const openAgentDomain = () => connectExecutionControl('/run/crabot-execution-control',
+    require('../../scripts/lib/process-identity.cjs').inspectPeerCredentials,
+    { inFlight: 4, frameBytes: 65536, pendingBytes: 131080, requestMs: 45000 })
+  const workOwner = managedSystem?.owner
+  const agentMcpDomains = workOwner ? new ExecutionAgentMcpRegistry(32) : undefined
+  const installedExecutionProfile = workOwner ? readWorkProfile() : undefined
+  const domainRetirement = workOwner && installedExecutionProfile && process.platform === 'linux'
+    ? new ExecutionDomainRetirementClient(workOwner, 2 * installedExecutionProfile.work_slots_per_instance, openAgentDomain)
+    : undefined
+  const connectAgentDomain=domainRetirement?.connect??openAgentDomain
+  const work = installedExecutionProfile?.workload.work
+  const agentMcpBroker = work && agentMcpDomains ? new ExecutionAgentMcpBroker(agentMcpDomains, (request, signal, desktop) =>
+    beginAgentMcpDomain(CRABOT_ROOT, connectAgentDomain, request, signal, workOwner, work, desktop), 32, 64) : undefined
+  const agentScheduleBroker = workOwner ? new ExecutionAgentScheduleBroker(connectAgentDomain, workOwner) : undefined
+  const agentBuiltinShellBroker = workOwner ? new ExecutionAgentBuiltinShellBroker(connectAgentDomain, workOwner) : undefined
+  const agentBuiltinFileBroker = workOwner ? new ExecutionAgentBuiltinFileBroker(connectAgentDomain, workOwner) : undefined
+  // system mode only admits builtin; retained external domains still use their original cleanup paths.
   const manager = new ModuleManager({
     port: PORT,
     port_range: {
@@ -166,6 +196,20 @@ async function main(): Promise<void> {
     confirmOrphanTermination,
     confirmStaleManagedRecord,
     transport: 'ipc',
+    agentMcpDomains,
+    agentMcpBroker,
+    agentScheduleBroker,
+    agentBuiltinShellBroker,
+    agentBuiltinFileBroker,
+    assertExecutionReady: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
+      .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem)
+      : resolvePersonalExecutionReadyCheck(CRABOT_ROOT, DATA_DIR, {
+        selectedHostInstallation: host.selectedHostInstallation,
+        isDevelopmentTree,
+      }),
+    allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
+    observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
+      .observeManagedSystemExecutionProtection(CRABOT_ROOT, managedSystem) : undefined,
   })
 
   // 优雅关闭
@@ -191,7 +235,7 @@ async function main(): Promise<void> {
   process.channel?.unref()
 
   // 启动
-  manager.start().then(() => locks.releaseCliLock(startupLock)).catch((error) => {
+  manager.start().then(() => locks.releaseCliLock(startupLock)).catch(error => {
     console.error('Failed to start Module Manager:', error)
     process.exit(1)
   })

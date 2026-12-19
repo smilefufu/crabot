@@ -10,7 +10,7 @@
 | --- | --- |
 | `lima.yaml`、`host_vm.py` | 固定 4 vCPU/12 GiB/40 GiB 的专用 VZ VM；独立 runtime、环境白名单、无 home/agent/X11 共享和业务端口转发 |
 | `verify_images.py` | Lima/Ubuntu 固定 SHA-256、Canonical 公钥指纹与校验清单签名；需要 PGPy 0.6.0。PGPy 不是完整撤销/PKI 验证器 |
-| `pull_fixed_images.py` | 宿主仅经官方 Registry v2 下载三个固定 arm64 child manifest、config 和 layer，验 hash/size/diff ID；生成离线导入归档与 provenance。无 Docker 调用，不解包镜像层 tar |
+| `pull_fixed_images.py` | 从官方 Registry v2 下载锁定的 Linux 子清单、配置和层，核对摘要与大小后生成离线导入归档与 provenance |
 | `pull_fixed_images_test.py` | 无网络的假 Registry/blob 测试：opaque 封装、manifest/config/diff 身份、坏 hash、缓存、限额与 HTTPS；不运行镜像 |
 | `guest_bootstrap.sh` | 从已绑定的 host_vm shell 进入专用 VM 后，一次性建立测试根、marker、脚本及预算；禁止在其他 Linux 机器直接调用 |
 | `native_route.sh` | 原生 N 路线：固定 NsJail 3.6、systemd/cgroup v2、受限卷、私有 namespace、有限输出和精确收口 |
@@ -73,6 +73,8 @@ guest 访问 Registry 受阻时，可以在本次宿主任务目录准备下列�
 python3 pull_fixed_images.py --root "$QUAL_ROOT"
 ```
 
+构建 x64 发行材料时使用 `--arch amd64`。两种架构的官方子清单、镜像 ID 和归档摘要均收录在[固定镜像清单](../../execution/image-assets.json)。x64 输出使用 `*-amd64.tar` 与 `provenance-amd64.json`。
+
 缓存与输出在 `downloads/fixed-images`：压缩 blob 累计上限 1 GiB，展开层 2 GiB，归档 3 GiB，宿主至少保留 30 GiB；每个请求 60 秒，整轮 20 分钟。gzip 仅展开成 opaque `layer.tar`，不解析或提取层内路径。已验证的完整 blob/layer 可以复用；不接受 hash 不符的缓存，不承诺未完成 blob 的 Range 续传。不支持的 manifest/layer 媒体类型直接拒绝。
 
 输出 `execd-arm64.tar`、`egress-arm64.tar`、`python-arm64.tar` 和 `provenance.json`，包含 `source_manifest`、`config_id`、`diff_ids`、`local_tag`、`archive_sha256`。`--image python` 可用于单项诊断，但 provenance 每次只保存本轮选择；离线准备结束前必须再运行一次不带 `--image` 的完整命令，生成三项记录，不凭片段推定其他镜像已经验证。
@@ -105,3 +107,12 @@ bash -n native_route.sh prepare_osb.sh guest_bootstrap.sh guest_osb_bootstrap.sh
 运行报告分通过、失败、未测；保留初始失败和修正。合成 canary 可以用于私密性负例，不能读取真实私钥/业务凭据。只导出脱敏证据，不导出平台 API key、egress token、VM 私钥或整个 runtime。
 
 结束时先按登记对象停止各路线工作、沙盒、server/engine，核对实际残留；不执行全局 prune、宽泛进程名强杀或删除未知目录。最后通过已绑定的 host_vm 停止专用 VM并确认 Stopped/管理端口收口。保留数据和诊断，清理未知如实记录；不自动重放。第二关真实 Crabot 离线集成须另有明确授权。
+
+
+## 后端集成与终态恢复夹具（2026-11-26）
+
+`platform-runtime-setup.py`、`platform-network-bootstrap.py`、`platform-backend-runtime.cjs`在同一授权独立VM内装配固定专用engine、OpenSandbox、无权slirp、固定slots及两真实UID。`platform-terminal-recovery.cjs`只对原已stopped/C已归还的h记录验证新进程、原生flock与元数据退休；禁止平台请求和业务重放。实际分项通过、初始失败及收尾见文档仓[检查点§15](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)。
+
+这些夹具绑定固定日期、路径、资产和逐文件哈希的Core输入，不是产品安装器或通用复跑CLI。旧夹具与新契约不兼容时必须重新核对并冻结输入，不能直接用新dist覆盖旧实测材料。退休观察超时仍是失败；只有实际内核证明及原租约匹配后才清元数据，不能按经过时间推定已回收。完整Core、批量受管启动、稳定复用时延及全链尚未通过。
+
+`managed-core-birth.cjs`核实际systemd/native出生；`managed-core-launch.cjs`进一步使用实际固定启动器、私有账本和两专用Linux账号，但controller/Core仍是替身。按[检查点§18](https://github.com/smilefufu/crabot-docs/blob/main/superpowers/research/2026-11-25-harness-sandbox-integration-progress.md)区分f的共享父池分项与g的独占父位/正常停机观察：g二启被dying阻断，定向回收仅研究补证，不能把它当完整产品回收或Core接线通过。夹具ROOT路径/输入随冻结代际变化，不直接对旧代运行当前脚本。

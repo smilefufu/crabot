@@ -21,15 +21,7 @@ static CliUserPath ReadCliUserPath(HKEY key) {
   for (size_t i = result.value.size(); i < bytes / sizeof(wchar_t); i++) if (text[i]) throw std::runtime_error("Invalid current user PATH");
   return result;
 }
-static std::wstring CliWideArgument(napi_env env, napi_value value) {
-  size_t length;
-  if (napi_get_value_string_utf16(env, value, nullptr, 0, &length) != napi_ok || length > 32760) throw std::runtime_error("Invalid CLI path argument");
-  std::vector<char16_t> text(length + 1);
-  if (napi_get_value_string_utf16(env, value, text.data(), text.size(), &length) != napi_ok) throw std::runtime_error("Invalid CLI path argument");
-  std::wstring result(reinterpret_cast<wchar_t*>(text.data()), length);
-  if (result.find(L'\0') != std::wstring::npos) throw std::runtime_error("Invalid CLI path argument");
-  return result;
-}
+static std::wstring CliWideArgument(napi_env env, napi_value value) { return WindowsProcessArgument(env, value); }
 static napi_value ReadUserPathCall(napi_env env, napi_callback_info info) {
   try {
     size_t argc = 0; napi_get_cb_info(env, info, &argc, nullptr, nullptr, nullptr);

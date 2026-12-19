@@ -111,3 +111,17 @@ describe('Windows managed Chrome/CDP', () => {
     expect(spawn).toHaveBeenCalledWith(binary, expect.any(Array), expect.any(Object))
   })
 })
+
+it('blocks an unqualified system browser before CDP probing, and preserves an unverified process record', async () => {
+  const protection = require('../../scripts/lib/system-host-execution.cjs')
+  vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => {
+    throw Error('execution protection denied')
+  })
+  vi.mocked(existsSync).mockReturnValue(true)
+  await expect(manager.ensureRunning()).rejects.toThrow('execution protection denied')
+  expect(manager.isCdpReady).not.toHaveBeenCalled()
+  expect(spawn).not.toHaveBeenCalled()
+  await expect(manager.stop()).rejects.toThrow('进程归属无法核验')
+  expect(fs.readFile).not.toHaveBeenCalled()
+  expect(fs.unlink).not.toHaveBeenCalled()
+})

@@ -4,11 +4,12 @@ import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { inspectLegacySystemDataDirectory, assertLegacySystemDataLayout } from './legacy-system-directory.mjs'
 import { inspectInstance } from './instance-runtime.mjs'
-import { discoverFencedLegacySystemRelease } from './legacy-system-release.mjs'
+import { discoverFencedLegacySystemRelease, legacySystemReleaseTransport } from './legacy-system-release.mjs'
 import path from 'node:path'
 import identity from './process-identity.cjs'
 import { discoverLegacySystemAccount, readLegacySystemManifest } from './legacy-system-account.mjs'
 import { withVerifiedLegacyProcessGraph, assertLegacyProcessesCurrent } from './legacy-process-graph.mjs'
+import { withVerifiedLegacySystemIpc } from './legacy-system-ipc.mjs'
 import { systemError } from './system-registry.mjs'
 const fail = () => { throw systemError('旧运行实例的实际目录、端口或来源不一致，未转换。', 'CRABOT_LEGACY_SYSTEM_RUNTIME') }
 function assertStoppedData(dataDir) {
@@ -18,18 +19,21 @@ function assertStoppedData(dataDir) {
   catch (error) { if (error.code !== 'ENOENT') throw error; records = [] }
   if (records.some(file => file.endsWith('.json'))) fail()
 }
-async function verifiedSystemRuntime(context, use, { observeAccount = discoverLegacySystemAccount, observeProcesses = withVerifiedLegacyProcessGraph,
+async function verifiedSystemRuntime(context, use, { observeAccount = discoverLegacySystemAccount, observeProcesses,
   readManifest = readLegacySystemManifest, signal } = {}, standardStopped = false) {
   const account = await observeAccount(context)
-  return observeProcesses(context.release.installRoot, async (snapshot, rpc) => {
+  const mmPort = 19000 + context.port_offset_hint
+  const preview = legacySystemReleaseTransport(context.release.version) === 'ipc'
+  const observe = observeProcesses ?? (preview ? withVerifiedLegacySystemIpc : withVerifiedLegacyProcessGraph)
+  return observe(context.release.installRoot, async (snapshot, rpc) => {
     let dataDir
     if (snapshot.state === 'running') {
-      if (snapshot.mm_port !== 19000 + context.port_offset_hint) fail()
+      if (snapshot.mm_port !== mmPort) fail()
       const agent = await rpc.getDefinition('crabot-agent')
       try {
         if (typeof agent.env?.DATA_DIR !== 'string' || !path.isAbsolute(agent.env.DATA_DIR) || /[\0\r\n]/.test(agent.env.DATA_DIR)) fail()
         dataDir = fs.realpathSync(agent.env.DATA_DIR)
-        if (dataDir === '/' || !identity.isOwnedDirectory(dataDir) || typeof agent.env.CRABOT_AGENT_DATA_DIR !== 'string'
+        if (preview && dataDir !== snapshot.data_dir || dataDir === '/' || !identity.isOwnedDirectory(dataDir) || typeof agent.env.CRABOT_AGENT_DATA_DIR !== 'string'
           || fs.realpathSync(agent.env.CRABOT_AGENT_DATA_DIR) !== path.join(dataDir, 'agent') || typeof agent.cwd !== 'string'
           || fs.realpathSync(agent.cwd) !== path.join(context.release.installRoot, 'crabot-agent')
           || agent.env.CRABOT_PORT_OFFSET !== undefined && agent.env.CRABOT_PORT_OFFSET !== String(context.port_offset_hint)) fail()
@@ -58,10 +62,11 @@ async function verifiedSystemRuntime(context, use, { observeAccount = discoverLe
       return use({ ...account, runtime_state: 'no_known_launcher' }, null)
     }
     assertLegacyProcessesCurrent(snapshot)
+    const directory = inspectLegacySystemDataDirectory(dataDir, snapshot.data_directory)
     return use({ ...account, runtime_state: 'running', data_binding: 'observed_running', data_dir: dataDir,
-      data_directory: inspectLegacySystemDataDirectory(dataDir).identity,
+      data_directory: directory.identity,
       controller: snapshot.controller, mm: snapshot.mm, mm_port: snapshot.mm_port, launch_kind: snapshot.launch_kind }, rpc)
-  }, { signal })
+  }, { signal, mmPort })
 }
 
 export function discoverLegacySystemDeployment(context, options) {
@@ -71,7 +76,7 @@ export function discoverLegacySystemDeployment(context, options) {
 // Read-only prior-binding verification. Code policy belongs to the scene caller;
 // this grants no lifecycle authority and does not derive a new stopped data path.
 export async function withObservedLegacySystemBinding(context, expected, use, { observeAccount = discoverLegacySystemAccount,
-  observeProcesses = withVerifiedLegacyProcessGraph, signal } = {}) {
+  observeProcesses, signal } = {}) {
   if (!['running', 'stopped'].includes(expected?.runtime_state) || expected.data_binding !== (expected.runtime_state === 'running' ? 'observed_running' : 'verified_stopped')
     || !expected.data_directory || typeof expected.data_dir !== 'string' || !path.isAbsolute(expected.data_dir)) fail()
   return verifiedSystemRuntime(context, async (snapshot, rpc) => {

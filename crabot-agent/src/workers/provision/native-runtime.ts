@@ -14,7 +14,10 @@ export function nativeEventChannel(workspace: Workspace, directory: string): Cli
 
 /** Verify the host-owned execution area before any provision side effect; historical layouts retain their guards. */
 export async function verifyPrivateNativeRuntime(workspace: Workspace): Promise<void> {
-  if (workspace.runtime_root === undefined) return
+  if (workspace.runtime_root === undefined) {
+    if (workspace.workspace_id !== undefined) throw new Error('已绑定的 CLI 工作区缺少私有运行目录。')
+    return
+  }
   if (!workspace.workspace_id || !path.isAbsolute(workspace.runtime_root)) throw new Error('Private CLI runtime has no verified workspace binding')
   const project = await fs.realpath(workspace.root), runtime = await fs.realpath(workspace.runtime_root)
   const stat = await fs.lstat(workspace.runtime_root)
@@ -42,8 +45,8 @@ export function verifyNativeRuntimeMetadata(meta: { workspace_root?: unknown; wo
 }
 
 export async function verifyNativeBinding(actual: Workspace, expected?: Workspace): Promise<void> {
-  if (expected && (expected.runtime_root || actual.runtime_root)
-    && (expected.root !== actual.root || expected.runtime_root !== actual.runtime_root || expected.workspace_id !== actual.workspace_id)) {
+  if (expected && (expected.workspace_id !== actual.workspace_id || expected.runtime_root !== actual.runtime_root
+    || (actual.runtime_root !== undefined && expected.root !== actual.root))) {
     throw new Error('Private CLI runtime does not match the host workspace binding')
   }
   await verifyPrivateNativeRuntime(actual)

@@ -53,6 +53,61 @@ describe('UnifiedAgent runtime config invalidation', () => {
     expect(agent.configStale).toBe(false)
   })
 
+  it('freshly verifies Core protection using only sensitive transport metadata',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(ConfigLoader,'getRuntimeBearer').mockReturnValue('exact-test-runtime')
+    const read=vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockResolvedValue({ready:true})
+    await agent.assertRuntimeExecutionProtection();await agent.assertRuntimeExecutionProtection()
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledWith('verify_execution_ready',{},'crabot-agent',{authorizationBearer:'exact-test-runtime',timeoutMs:2000})
+  })
+
+  it.each([undefined,null,{}, {ready:false},{ready:true,owner:'other'}])('refuses an unknown or malformed Core protection proof: %j',async proof=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockResolvedValue(proof)
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+  })
+
+  it('preserves the independent config gate after an awaited protection read',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockImplementation(async()=>{agent.configStale=true;return {ready:true}})
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toThrow('AGENT_RUNTIME_CONFIG_STALE')
+  })
+
+  it('does not reconnect a service prepared under a superseded authenticated configuration', async () => {
+    const cfg = config()
+    const server = { name: 'target', transport: 'stdio' as const, command: 'node' }
+    cfg.agent_config!.mcp_servers = [server]
+    const agent = boot(cfg) as any
+    agent.adminPort = 19998
+    agent.configRevision = 4
+    vi.spyOn(ConfigLoader, 'pull').mockResolvedValue({ config: cfg, revision: 4 })
+    vi.spyOn(agent.computerUseOwner, 'prepare').mockImplementation(async () => {
+      agent.configRevision = 5
+      return [server]
+    })
+    const reconnect = vi.spyOn(agent.mcpConnector, 'reconnectOne')
+    await expect(agent.handleReconnectMcpServer({ server_name: 'target' })).rejects.toMatchObject({
+      code: 'AGENT_RUNTIME_CONFIG_STALE',
+    })
+    expect(reconnect).not.toHaveBeenCalled()
+  })
+
+  it('does not retry or expose the body of a failed protection read',async()=>{
+    const agent=boot(config()) as any
+    const read=vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockRejectedValue(new Error('private platform response'))
+    await expect(agent.assertRuntimeExecutionProtection()).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+    expect(read).toHaveBeenCalledOnce()
+  })
+
+  it('wires the fixed Agent proof through actual Manager assembly before an episode can be created',async()=>{
+    const agent=boot(config()) as any
+    vi.spyOn(agent.rpcClient,'callModuleManagerSensitive').mockRejectedValue(new Error('protection unavailable'))
+    const create=vi.spyOn(agent.managerStack.registry,'getOrCreate')
+    await expect(agent.managerStack.registry.runWake('admin-web::admin-chat',undefined)).rejects.toMatchObject({code:'SERVICE_UNAVAILABLE'})
+    expect(create).not.toHaveBeenCalled()
+  })
+
   it('bounds shutdown when an in-flight manager run never settles', async () => {
     const agent = boot(config()) as any
     agent.shutdownBudgetMs = 80
@@ -137,6 +192,28 @@ describe('UnifiedAgent runtime config invalidation', () => {
 
     await vi.waitFor(() => expect(candidate.disconnectAll).toHaveBeenCalledTimes(1))
     expect(replaceWith).not.toHaveBeenCalled()
+  })
+
+  it.each(['startup', 'config refresh'])('requests the authenticated Core MCP channel in system mode on %s', async entry => {
+    vi.spyOn(require('../../../scripts/lib/system-host-execution.cjs'), 'requiresManagedWork').mockReturnValue(true)
+    const cfg = config()
+    cfg.agent_config!.mcp_servers = [{ name: 'protected', transport: 'stdio', command: 'node', args: ['fixture.js'] }]
+    const agent = boot(cfg) as any
+    vi.spyOn(agent.computerUseOwner, 'prepare').mockResolvedValue(cfg.agent_config!.mcp_servers)
+    vi.spyOn(ConfigLoader, 'getRuntimeBearer').mockReturnValue('exact-test-runtime')
+    const rpc = vi.spyOn(agent.rpcClient, 'callModuleManagerSensitive').mockRejectedValue(new Error('Core MCP unavailable'))
+
+    if (entry === 'startup') {
+      agent.startMcpConnections()
+      await agent.mcpStartupPromise
+    } else {
+      await agent.applyRuntimeConfigCandidate(cfg)
+    }
+
+    expect(rpc).toHaveBeenCalledWith('agent_mcp', expect.objectContaining({
+      operation: 'open', server_name: 'protected', command: 'node', args: ['fixture.js'],
+    }), 'crabot-agent', { authorizationBearer: 'exact-test-runtime', timeoutMs: 95000 })
+    expect(agent.mcpConnector.count).toBe(0)
   })
 
   it('clears stale after a successful equal-revision authenticated pull without reapplying config', async () => {
@@ -356,10 +433,12 @@ describe('UnifiedAgent runtime config invalidation', () => {
     // onStart 给降级 Agent 挂退避 pull；无需任何 invalidation 事件即可自愈。
     agent.lspManager.start = vi.fn().mockResolvedValue(undefined)
     await agent.onStart()
-    await new Promise((resolve) => setTimeout(resolve, 1300))
+    await vi.waitFor(() => {
+      expect(agent.configRevision).toBe(2)
+      expect(agent.configAuthenticated).toBe(true)
+    }, { timeout: 4000 })
     expect(pull).toHaveBeenCalled()
     expect(agent.configStale).toBe(false)
-    expect(agent.configAuthenticated).toBe(true)
     expect(agent.agentConfig.system_prompt).toBe('healed')
     // worker 层必须真正建起来：roles 补齐、handler 安装，入口放开后不是残废状态。
     expect(agent.roles.has('worker')).toBe(true)

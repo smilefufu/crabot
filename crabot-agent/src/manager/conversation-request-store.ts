@@ -154,7 +154,7 @@ export class ConversationRequestStore {
       return { byId: new Map(), sourcesById: new Map() }
     }
     let state: State
-    try { state = this.validateState(key, JSON.parse(loaded.raw), sourceSnap.byId) }
+    try { state = ConversationRequestStore.decodeState(key, JSON.parse(loaded.raw), sourceSnap.byId) }
     catch (error) { this.invalidateCache(key); throw error }
     const byId = new Map(state.requests.map(item => [item.request_id, item]))
     const finalSourcesVersion = await this.sources.currentVersion(key)
@@ -169,7 +169,7 @@ export class ConversationRequestStore {
     else this.invalidateCache(key)
     return { byId, sourcesById: sourceSnap.byId }
   }
-  private validateState(key: ManagerKey, value: unknown, sources: ReadonlyMap<string, TrustedHumanInput>): State {
+  static decodeState(key: ManagerKey, value: unknown, sources: ReadonlyMap<string, TrustedHumanInput>): State {
     if (!exact(value, ['version', 'requests']) || value.version !== 1 || !Array.isArray(value.requests)) throw new Error('Unsupported request store')
     const ids = new Set<string>(), workers = new Set<string>(), checked: ConversationRequestRecord[] = []
     for (const item of value.requests) {
@@ -191,7 +191,7 @@ export class ConversationRequestStore {
     let value: unknown
     try { value = JSON.parse(await fs.readFile(this.file(key), 'utf8')) }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, requests: [] }; throw error }
-    return this.validateState(key, value, sources)
+    return ConversationRequestStore.decodeState(key, value, sources)
   }
   private async write(key: ManagerKey, state: State): Promise<void> {
     this.invalidateCache(key)

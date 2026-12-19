@@ -57,6 +57,55 @@ test('system legacy data has its actual source, root operation and manifest bind
   await assert.rejects(f.begin())
 })
 
+function hostReleaseTarget(t, platform, arch) {
+  for (const [name, value] of Object.entries({ platform, arch })) {
+    const original = Object.getOwnPropertyDescriptor(process, name)
+    Object.defineProperty(process, name, { ...original, value })
+    t.after(() => Object.defineProperty(process, name, original))
+  }
+}
+
+test('the Linux x64 system preview takes and reads back the original employee snapshot', options, async t => {
+  hostReleaseTarget(t, 'linux', 'x64')
+  const f = await fixture(t)
+  f.params.context.release.version = 'v2026.12.4.1'
+  await acquireCliLock(f.dataDir, 'system-preview-snapshot')
+  const { record, backup } = await f.backedUp()
+  const observed = readVersionMaintenance(f.dataDir)
+  assert.equal(observed.phase, 'backed_up')
+  assert.equal(observed.id, record.id)
+  assert.equal(observed.system_operation_id, f.params.operationId)
+  assert.deepEqual(observed.legacy_source, record.legacy_source)
+  assert.equal(observed.backup.sha256, backup.sha256)
+  assert.equal(await fs.readFile(path.join(backup.directory, 'data/fixture/content'), 'utf8'), 'before')
+})
+
+test('preview maintenance decoding checks the original scope, operating system, architecture and version', options, async t => {
+  hostReleaseTarget(t, 'linux', 'x64')
+  const f = await fixture(t)
+  await acquireCliLock(f.dataDir, 'system-preview-record')
+  const original = await f.begin(), file = path.join(f.dataDir, 'desktop-maintenance.json')
+  const preview = { ...original, source_version: 'v2026.12.4.1' }
+  await fs.writeFile(file, JSON.stringify(preview))
+  assert.deepEqual(readVersionMaintenance(f.dataDir), preview)
+  Object.defineProperty(process, 'arch', { value: 'arm64' })
+  assert.throws(() => readVersionMaintenance(f.dataDir), { code: 'CRABOT_MAINTENANCE_PENDING' })
+  Object.defineProperty(process, 'arch', { value: 'x64' })
+  Object.defineProperty(process, 'platform', { value: 'darwin' })
+  assert.throws(() => readVersionMaintenance(f.dataDir), { code: 'CRABOT_MAINTENANCE_PENDING' })
+  Object.defineProperty(process, 'platform', { value: 'linux' })
+  for (const version of ['v2026.12.4.2', [preview.source_version]]) {
+    await fs.writeFile(file, JSON.stringify({ ...preview, source_version: version }))
+    assert.throws(() => readVersionMaintenance(f.dataDir), { code: 'CRABOT_MAINTENANCE_PENDING' })
+  }
+  const user = structuredClone(preview)
+  user.legacy_source.scope = 'user'
+  delete user.system_operation_id
+  delete user.legacy_source.manifest_fingerprint
+  await fs.writeFile(file, JSON.stringify(user))
+  assert.throws(() => readVersionMaintenance(f.dataDir), { code: 'CRABOT_MAINTENANCE_PENDING' })
+})
+
 for (const changed of ['missing-data', 'wrong-source', 'wrong-manifest', 'wrong-data', 'no-running-binding', 'live-pid', 'module-pending', 'damaged-target']) {
   test('system source preflight refuses without writing a replacement: ' + changed, options, async t => {
     const f = await fixture(t); await acquireCliLock(f.dataDir, 'system-source-fixture')

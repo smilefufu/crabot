@@ -170,6 +170,16 @@ test('fixed maintenance bootstrap carries the native loader and loads without an
   assert.equal(await fs.stat(path.join(root, '.desktop-build')).then(() => true, () => false), false)
 })
 
+test('Windows native receipts cover the ordinary installer, launcher and cleanup programs', async () => {
+  const module = { exports: {} }
+  vm.runInNewContext(await fs.readFile(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8'), {
+    module, process: { platform: 'win32' }, require: createRequire(import.meta.url),
+  })
+  assert.deepEqual([...module.exports.nativeFiles()], [
+    'crabot-native.node', 'crabot.exe', 'crabot-copy-cleanup.exe', 'crabot-install-directory.exe', 'crabot-hidden-console.exe',
+  ])
+})
+
 test('Windows source ACL lookup handles case-sensitive worker environment snapshots', () => {
   const module = { exports: {} }, calls = [], require = createRequire(import.meta.url)
   vm.runInNewContext(require('node:fs').readFileSync(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8'), {
@@ -201,12 +211,10 @@ test('a principal that may only add entries beside the native inputs is trusted;
   assert.match(script, /CRABOT_NATIVE_DIRECTORY_RIGHTS/)
   assert.match(script, /CRABOT_NATIVE_FILE_RIGHTS/)
   assert.match(script, /-band \[int\]\$w/)
-  // Hosted runners grant Authenticated Users Modify on the checkout: the build
-  // user is in that group, so it is trusted or every run would fail somewhere at random.
-  assert.ok(script.includes('"S-1-5-11"'), 'Authenticated Users is trusted')
+  // Membership of a broad group does not authorize its other members to rewrite inputs.
+  assert.equal(script.includes('"S-1-5-11"'), false, 'Authenticated Users must not be a trusted writer or owner')
   assert.ok(script.includes('throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)'), 'a refusal names the path, the principal and the rights')
 })
-
 test('Windows ARM64 prefers non-symlink PowerShell 7 under ProgramFiles and falls back to Windows PowerShell 5.1; x64 stays on 5.1', () => {
   const require = createRequire(import.meta.url), nodeFs = require('node:fs'), source = nodeFs.readFileSync(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8')
   const candidate = path.join('fixed-program-files', 'PowerShell/7/pwsh.exe'), legacy = path.join('fixed-system-root', 'System32/WindowsPowerShell/v1.0/powershell.exe')
@@ -238,7 +246,7 @@ test('Windows ARM64 prefers non-symlink PowerShell 7 under ProgramFiles and fall
   assert.equal(armPwsh.options.env.POWERSHELL_TELEMETRY_OPTOUT, '1')
   assert.match(armPwsh.script, /Microsoft\.PowerShell\.Security\\Get-Acl -LiteralPath \("Microsoft\.PowerShell\.Core\\FileSystem::"\+\$p\)/)
   assert.match(armPwsh.script, /\[IO\.Directory\]::Exists\(\$p\)/)
-  assert.ok(armPwsh.script.includes('"S-1-5-11"'))
+  assert.equal(armPwsh.script.includes('"S-1-5-11"'), false)
   for (const fallback of [
     runCase('arm64', null),
     runCase('arm64', { isSymbolicLink: () => true, isFile: () => true }),
@@ -281,16 +289,28 @@ test('Windows ARM64 prefers non-symlink PowerShell 7 under ProgramFiles and fall
   assert.equal(runStripped('arm64', null).command, derivedLegacy)
   assert.equal(runStripped('x64', { isSymbolicLink: () => false, isFile: () => true }).command, derivedLegacy)
 })
-if (process.platform === 'win32') test('a real directory grants may only add entries; changing existing native inputs is refused', async t => {
-  const run = promisify(execFile), parent = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'Crabot 原生目录权限 ')))
+test('a real directory grants may only add entries; changing existing native inputs is refused', { skip: process.platform !== 'win32' }, async t => {
+  const run = promisify(execFile), parent = path.join(await fs.realpath(tmpdir()), 'Crabot 原生目录权限 ' + randomUUID())
+  identity.createPrivateDirectory(parent)
   t.after(() => fs.rm(parent, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
-  const root = path.join(parent, 'source'), inputs = path.join(root, 'crabot-native', 'src')
-  await fs.mkdir(inputs, { recursive: true }); await fs.writeFile(path.join(inputs, 'identity.cc'), 'inert')
-  const users = '*S-1-5-32-545', icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe')
-  // Every user may add files and subfolders here, as a workspace on a data volume inherits.
-  await run(icacls, [root, '/grant', `${users}:(OI)(CI)(RX)`, `${users}:(CI)(AD)`, `${users}:(CI)(WD)`])
-  assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]))
-  // Letting the same group rewrite existing files is a real change to the inputs.
-  await run(icacls, [root, '/grant', `${users}:(OI)(CI)(W)`])
-  assert.throws(() => nativeBuild.trustedPaths(root, [path.join(inputs, 'identity.cc')]), /Writable native path: .+S-1-5-32-545/)
+  const icacls = path.join(process.env.SystemRoot, 'System32', 'icacls.exe')
+  for (const sid of ['S-1-5-32-545', 'S-1-5-11']) await t.test(sid, async () => {
+    const root = path.join(parent, sid), inputs = path.join(root, 'crabot-native', 'src')
+    const input = path.join(inputs, 'identity.cc')
+    await fs.mkdir(inputs, { recursive: true }); await fs.writeFile(input, 'inert')
+    // These rights add entries beside existing inputs without changing them.
+    await run(icacls, [root, '/grant', `*${sid}:(OI)(CI)(RX)`, `*${sid}:(CI)(AD)`, `*${sid}:(CI)(WD)`])
+    assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [input]))
+    // On a file the same two bits modify its bytes, even when every ancestor is safe.
+    for (const right of ['WD', 'AD']) {
+      await run(icacls, [input, '/grant', `*${sid}:(${right})`])
+      assert.doesNotThrow(() => nativeBuild.trustedPaths(root, []))
+      assert.throws(() => nativeBuild.trustedPaths(root, [input]), new RegExp('Writable native path: .+' + sid))
+      await run(icacls, [input, '/remove:g', '*' + sid])
+      assert.doesNotThrow(() => nativeBuild.trustedPaths(root, [input]))
+    }
+    await run(icacls, [root, '/grant', `*${sid}:(OI)(CI)(W)`])
+    assert.throws(() => nativeBuild.trustedPaths(root, [input]), new RegExp('Writable native path: .+' + sid))
+    assert.equal(await fs.readFile(input, 'utf8'), 'inert')
+  })
 })

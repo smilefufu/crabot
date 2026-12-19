@@ -1,17 +1,58 @@
 #!/usr/bin/env node
 // Runs real local product components against disposable data; no model calls or desktop input.
 import assert from 'node:assert/strict'
-import { promises as fs } from 'node:fs'
+import { existsSync, promises as fs } from 'node:fs'
 import { resolve, join, dirname, delimiter } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
 
 const exec = promisify(execFile)
 const source = await fs.realpath(resolve(dirname(fileURLToPath(import.meta.url)), '../..'))
 const root = await fs.realpath(resolve(process.argv[2] ?? source))
+
+function isUnselectedStagedRelease(coreRoot) {
+  if (!existsSync(join(coreRoot, 'core-release.json')) && !existsSync(join(coreRoot, 'core-files.json'))) return false
+  if (process.platform === 'linux' && (existsSync('/etc/crabot/system/instances.json') || existsSync('/etc/crabot/cluster.version'))) return false
+  const req = createRequire(join(coreRoot, 'package.json'))
+  if (req('./scripts/lib/cli-location.cjs').locateCliInstallation(coreRoot)) return false
+  if (process.platform === 'darwin' && req('./scripts/lib/mac-app-binding.cjs').macAppPathForCore(coreRoot)) return false
+  if (process.platform === 'linux' && req('./scripts/lib/ubuntu-app-binding.cjs').ubuntuAppForCore(coreRoot)) return false
+  return true
+}
+
+if (isUnselectedStagedRelease(root)) {
+  const stagedNode = join(root, process.platform === 'win32' ? '.product-runtime/node/node.exe' : '.product-runtime/node/bin/node')
+  const nodeBin = existsSync(stagedNode) ? stagedNode : process.execPath
+  const tempBase = await fs.realpath(process.env.RUNNER_TEMP || tmpdir())
+  const tempParent = await fs.realpath(await fs.mkdtemp(join(tempBase, 'c-')))
+  const installRoot = join(tempParent, 'c'), installData = join(tempParent, 'd')
+  const childEnv = { ...process.env, DATA_DIR: installData }
+  for (const key of ['CRABOT_HOME', 'CRABOT_DEV', 'CRABOT_PORT_OFFSET', 'CRABOT_PRODUCT_REQUIRED']) delete childEnv[key]
+  try {
+    const installScript = `import{pathToFileURL}from'node:url';import{join}from'node:path';
+      const[sourceRoot,installRoot,dataDir]=process.argv.slice(1);
+      const{installStandaloneCli}=await import(pathToFileURL(join(sourceRoot,'scripts/lib/standalone-cli-install.mjs')).href);
+      process.stdout.write((await installStandaloneCli({sourceRoot,installRoot,dataDir})).coreRoot);`
+    const { stdout: installedCore } = await exec(nodeBin, ['--input-type=module', '-e', installScript, root, installRoot, installData],
+      { env: childEnv, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 })
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), installedCore.trim(), ...process.argv.slice(3)],
+      { env: childEnv, stdio: 'inherit' })
+    const [code, signal] = await once(child, 'exit')
+    if (code !== 0) throw new Error(`Staged product runtime smoke failed (code=${code}, signal=${signal})`)
+    const verifyScript = `import{pathToFileURL}from'node:url';import{join}from'node:path';
+      const{verifyCoreRelease}=await import(pathToFileURL(join(process.argv[1],'scripts/lib/core-release.mjs')).href);
+      await verifyCoreRelease(process.argv[1]);`
+    await exec(nodeBin, ['--input-type=module', '-e', verifyScript, root],
+      { env: childEnv, timeout: 300_000, maxBuffer: 4 * 1024 * 1024 })
+  } finally {
+    await fs.rm(tempParent, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+  }
+  process.exit(0)
+}
 const require = createRequire(import.meta.url)
 const product = require(join(root, 'scripts/lib/product-runtime.cjs'))
 const pythonEnv = require(join(root, 'scripts/lib/product-python-env.cjs'))
@@ -43,6 +84,23 @@ try {
   }
   report.node = await run(runtime.executables.node, ['--version'])
   assert.equal(await run(runtime.executables.node, ['-p', 'process.execPath']), await fs.realpath(runtime.executables.node))
+  if (process.platform === 'win32') {
+    const node = runtime.executables.node
+    const arch = await run(node, ['-p', 'process.arch'])
+    assert.equal(arch, runtime.manifest.arch)
+    const suite = join(source, 'scripts/lib/__tests__/process-job.test.mjs')
+    const tap = await run(node, ['--test', '--test-reporter=tap', suite], {
+      env: { SystemRoot: process.env.SystemRoot, Path: env[pathKey], TEMP: data, TMP: data, CRABOT_JOB_TEST_CORE_ROOT: root },
+    })
+    assert.match(tap, /^ok \d+ - a refused assignment closes the fixture without creating a descendant\r?$/m)
+    assert.match(tap, /^ok \d+ - a job ends its detached descendant after the root exits and preserves an unrelated copy of Node\r?$/m)
+    assert.match(tap, /^ok \d+ - closing the job kills members that outlive the root\r?$/m)
+    assert.match(tap, /^# skipped 0\r?$/m)
+    report.windows_job = {
+      node_arch: arch, os_machine: await run(node, ['-p', 'require("node:os").machine()']),
+      exit_checks: ['refused_assignment', 'explicit_termination', 'last_handle_close', 'unrelated_same_image_survives'],
+    }
+  }
   const agentPython = join(pythonPath.split(delimiter)[0], process.platform === 'win32' ? 'python.exe' : 'python')
   report.python = await run(agentPython, ['-I', '-X', 'utf8', '-c', 'import sys,pip; print(sys.version.split()[0])'])
   assert.match(report.python, /^3\.12\./)
@@ -190,7 +248,8 @@ try {
     mcpConfigs.push({ name: 'probe-python-' + index, command: python, args: [join(source, '.github/scripts/fixtures/product-mcp.py')] })
   }
   const { McpConnector } = await import(pathToFileURL(join(root, 'crabot-agent/dist/agent/mcp-connector.js')).href)
-  connector = new McpConnector()
+  const { createPersonalMcpTransport } = await import(pathToFileURL(join(root, 'crabot-agent/dist/agent/personal-mcp-transport.js')).href)
+  connector = new McpConnector(createPersonalMcpTransport())
   await connector.connectAll(mcpConfigs)
   assert.equal(connector.count, 3)
   assert.equal(connector.getAllTools().length, 3)

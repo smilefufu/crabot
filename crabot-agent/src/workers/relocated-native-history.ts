@@ -3,7 +3,7 @@ import path from 'node:path'
 import { sha256CanonicalJson } from 'crabot-shared'
 import { version } from '../core/workspace-maintenance-files.js'
 import { verifyNativeRuntimeMetadata } from './provision/native-runtime.js'
-import type { IncarnationHandle } from './types.js'
+import type { IncarnationHandle, Workspace } from './types.js'
 
 export interface WorkspaceHistoryCoordinates {
   readonly before_root: string
@@ -11,7 +11,12 @@ export interface WorkspaceHistoryCoordinates {
   readonly verify: () => Promise<void>
 }
 export type WorkspaceHistoryReader = (handle: IncarnationHandle) => Promise<WorkspaceHistoryCoordinates | null>
+export type OriginalNativeHistoryReader = (handle: IncarnationHandle) => Promise<{
+  recordedRoot: string; workspace: Readonly<Workspace>; connectionHome?: string; verify: () => Promise<void>
+} | null>
 interface NativeHistoryMetadata {
+  managed_runtime_device?: string
+  managed_runtime_inode?: string
   workspace_root?: string
   workspace_id?: string
   runtime_root?: string
@@ -38,10 +43,21 @@ export async function workspaceHistoryFor(handle: IncarnationHandle, reader?: Wo
 
 /** Original meta is observed, never repaired or rebound to a new executable runtime. */
 export async function nativeHistorySource(handle: IncarnationHandle, reader: WorkspaceHistoryReader | undefined,
-  readMetadata: () => Promise<NativeHistoryMetadata | undefined>) {
-  const history = await workspaceHistoryFor(handle, reader)
-  if (!history) return null
+  readMetadata: () => Promise<NativeHistoryMetadata | undefined>, originalReader?: OriginalNativeHistoryReader | null) {
+  const relocated = await workspaceHistoryFor(handle, reader)
+  const original = relocated ? undefined : await originalReader?.(handle)
+  const history = relocated ?? (original && { before_root: original.recordedRoot, after_root: original.workspace.root, verify: original.verify })
+  if (!history) {
+    if (originalReader !== undefined) throw failure()
+    return null
+  }
+  if (original) await history.verify()
   const metadata = await readMetadata()
+  if (originalReader !== undefined && (metadata?.managed_runtime_device !== undefined || metadata?.managed_runtime_inode !== undefined)) throw failure()
+  if (original && (metadata?.session_id !== handle.session_ref || metadata.workspace_id !== original.workspace.workspace_id
+    || metadata.runtime_root !== original.workspace.runtime_root || (metadata.codex_home !== undefined
+      && metadata.codex_home !== path.join(original.workspace.runtime_root ?? original.recordedRoot, '.codex')
+      && metadata.codex_home !== original.connectionHome))) throw failure()
   if (!metadata || metadata.workspace_root !== history.before_root || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(handle.session_ref)
     || (metadata.session_id ?? handle.session_ref) !== handle.session_ref) throw failure()
   verifyNativeRuntimeMetadata(metadata)
@@ -53,7 +69,7 @@ export async function nativeHistorySource(handle: IncarnationHandle, reader: Wor
     await history.verify()
   }
   await verify()
-  return { metadata, history, verify }
+  return { metadata, history, verify, original: !!original }
 }
 
 export function relocatedNativePath(history: WorkspaceHistoryCoordinates, original: string): string {
@@ -66,6 +82,7 @@ export type NativeHistorySource = NonNullable<Awaited<ReturnType<typeof nativeHi
 export async function nativeHistoryDirectory(source: NativeHistorySource, original: string): Promise<string> {
   await source.verify()
   const directory = relocatedNativePath(source.history, original), canonical = await fs.realpath(directory)
+  if (source.original && canonical !== directory) throw failure()
   if (within(source.history.before_root, original) && (!within(source.history.after_root, canonical) || await fs.realpath(source.history.after_root) !== source.history.after_root)) throw failure()
   if (!(await fs.stat(canonical)).isDirectory()) throw failure()
   await source.verify()
@@ -79,18 +96,25 @@ export function nativeHistorySourcePath(history: WorkspaceHistoryCoordinates, or
 }
 
 /** Read one original native source. This cannot launch, provision, restore, watch or mutate a CLI. */
-export async function readNativeHistoryText(source: NativeHistorySource, original: string): Promise<string> {
+export async function readNativeHistoryText(source: NativeHistorySource, original: string, headerOnly = false): Promise<string> {
   await source.verify()
   const file = relocatedNativePath(source.history, original), canonical = await fs.realpath(file)
+  if (source.original && canonical !== file) throw failure()
   if (within(source.history.before_root, original) && (!within(source.history.after_root, canonical) || await fs.realpath(source.history.after_root) !== source.history.after_root)) throw failure()
   const before = await fs.lstat(canonical, { bigint: true })
-  if (!before.isFile() || before.isSymbolicLink()) throw failure()
+  if (!before.isFile() || before.isSymbolicLink() || source.original && before.nlink !== 1n) throw failure()
   const handle = await fs.open(canonical, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
   try {
     if (version(await handle.stat({ bigint: true })) !== version(before) || await fs.realpath(file) !== canonical) throw failure()
     await source.verify()
     if (await fs.realpath(file) !== canonical || version(await fs.lstat(canonical, { bigint: true })) !== version(before)) throw failure()
-    const body = await handle.readFile('utf8')
+    let body: string
+    if (headerOnly) {
+      const bytes = Buffer.alloc(Math.min(Number(before.size), 256 * 1024))
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+      const end = bytes.subarray(0, bytesRead).indexOf(0x0a)
+      body = end < 0 ? '' : bytes.subarray(0, end).toString('utf8')
+    } else body = await handle.readFile('utf8')
     if (version(await handle.stat({ bigint: true })) !== version(before)
       || version(await fs.lstat(canonical, { bigint: true })) !== version(before) || await fs.realpath(file) !== canonical) throw failure()
     await source.verify()

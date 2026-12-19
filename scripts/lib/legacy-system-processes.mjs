@@ -46,9 +46,9 @@ export function collectLegacySystemProcesses(root, options) {
   }
   return rows
 }
-export function assertLegacySystemProcessCoverage(plan, rows, { stopped = false } = {}) {
+export function assertLegacySystemProcessCoverage(plan, rows, { stopped = false, beforeReboot = false } = {}) {
   validateSystemConversionPlan(plan)
-  if (!Array.isArray(rows) || typeof stopped !== 'boolean') fail()
+  if (!Array.isArray(rows) || typeof stopped !== 'boolean' || typeof beforeReboot !== 'boolean' || stopped && beforeReboot) fail()
   const processes = new Map()
   for (const row of rows) {
     const current = row?.process
@@ -68,6 +68,12 @@ export function assertLegacySystemProcessCoverage(plan, rows, { stopped = false 
         || original === observation.mm && actual.process.parent !== observation.controller.pid) fail()
       allowed.set(original.pid, String(entry.uid))
     }
+  }
+  if (beforeReboot) {
+    // Only fence the entry. Detached consumers are neither adopted nor stopped.
+    const runningOwners = new Set(allowed.values())
+    if (rows.some(row => row.uses_source && !runningOwners.has(row.process.owner))) fail()
+    return
   }
   for (let changed = true; changed;) {
     changed = false

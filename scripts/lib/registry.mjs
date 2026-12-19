@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import lockfile from 'proper-lockfile'
 
 const MIN_OFFSET = 100
-const MAX_OFFSET = 9900
+const MAX_OFFSET = 20000
 const STEP = 100
 
 export function readRegistry(path) {

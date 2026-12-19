@@ -27,6 +27,8 @@ export type InboxSettlement = 'delivered' | 'dead_letter'
 export interface InboxSettlementDetail {
   readonly seq?: number
   readonly reason?: string
+  /** Host-owned failure text; never input text or a replay instruction. */
+  readonly failureReason?: string
   readonly certainty?: 'not_delivered' | 'unknown'
 }
 
@@ -37,6 +39,8 @@ export interface InboxSettledResult {
 }
 
 export interface InboxItem {
+  /** Per-flush Harness facts only; not a producer receipt and never persisted. */
+  readonly onDispatch?: (stage: 'entered' | 'accepted') => void
   readonly text: string
   readonly raw: boolean
   /** Prioritize this item ahead of ordinary queued text without reordering redirects. */

@@ -22,6 +22,11 @@ const CDP_BASE_PORT = 9222
 const CDP_READY_TIMEOUT_MS = 15_000
 const CDP_POLL_INTERVAL_MS = 500
 const KILL_TIMEOUT_MS = 5_000
+const coreRoot = path.resolve(__dirname, '../..')
+
+function assertHostBrowserAllowed(): void {
+  require('../../scripts/lib/system-host-execution.cjs').assertHostExecutionAllowed(coreRoot)
+}
 
 export class BrowserManager {
   private readonly dataDir: string
@@ -152,6 +157,11 @@ export class BrowserManager {
   }
 
   isCdpReady(): Promise<boolean> {
+    try {
+      assertHostBrowserAllowed()
+    } catch {
+      return Promise.resolve(false)
+    }
     return new Promise((resolve) => {
       const socket = new net.Socket()
       const timer = setTimeout(() => {
@@ -178,7 +188,9 @@ export class BrowserManager {
   // ---------------------------------------------------------------------------
 
   async ensureRunning(): Promise<string> {
+    assertHostBrowserAllowed()
     if (this.isAlive() && await this.isCdpReady()) {
+      assertHostBrowserAllowed()
       return this.cdpUrl
     }
 
@@ -208,6 +220,7 @@ export class BrowserManager {
 
     const config = await this.loadConfig()
 
+    assertHostBrowserAllowed()
     if (config.profile_mode === 'user' && process.platform !== 'win32') {
       await this.killExistingChrome()
     }
@@ -226,6 +239,7 @@ export class BrowserManager {
       '--no-default-browser-check',
     ]
 
+    assertHostBrowserAllowed()
     const child = spawn(chromePath, args, {
       detached: true,
       stdio: 'ignore',
@@ -319,6 +333,14 @@ export class BrowserManager {
     }
 
     // Fall back to PID file
+    try {
+      assertHostBrowserAllowed()
+    } catch {
+      if (existsSync(this.pidPath)) {
+        throw new Error('原浏览器记录的进程归属无法核验。请系统管理员检查原浏览器进程和诊断记录。')
+      }
+      return
+    }
     try {
       const pidStr = await fs.readFile(this.pidPath, 'utf-8')
       const pid = parseInt(pidStr.trim(), 10)

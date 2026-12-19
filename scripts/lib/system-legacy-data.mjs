@@ -11,7 +11,7 @@ import pythonSelection from './agent-python-selection.cjs'
 import { acquireCliLock, releaseCliLock } from './cli-lock.mjs'
 import { inspectLegacySystemDataDirectory, privatizeLegacySystemDataDirectory, assertLegacySystemDataLayout } from './legacy-system-directory.mjs'
 import { withFencedLegacySystemRuntime } from './legacy-system-runtime.mjs'
-import { withVerifiedLegacyProcessGraph } from './legacy-process-graph.mjs'
+import { observeLegacyProcessGraph } from './legacy-process-graph.mjs'
 import { inspectInstance } from './instance-runtime.mjs'
 import { verifyCoreRelease } from './core-release.mjs'
 import cliLocation from './cli-location.cjs'
@@ -61,7 +61,7 @@ function ownManifest(file, uid) {
 // are current-UID fixture seams. None are accepted from CLI, env or role permits.
 export async function maintainLegacySystemUser(entry, { action, source, observation, sourceFenceId, operationId, targetRoot, snapshot, env, outputFd,
   manifestFile = path.join(entry.home, '.crabot/instance.json'), runtimeOptions, inspectEnvironment = inspectLegacyPythonEnvironment,
-  prepareEnvironment = prepareLegacyPythonRebuild, processes = withVerifiedLegacyProcessGraph, inspectCurrent = inspectInstance }) {
+  prepareEnvironment = prepareLegacyPythonRebuild, processes = observeLegacyProcessGraph, inspectCurrent = inspectInstance }) {
   const actual = userInfo()
   if (entry.uid <= 0 || actual.uid !== entry.uid || actual.gid !== entry.gid || actual.username !== entry.user || actual.homedir !== entry.home) fail()
   validateSystemConversionInstance({ entry, observation }, source)
@@ -94,7 +94,7 @@ export async function maintainLegacySystemUser(entry, { action, source, observat
       if (readVersionMaintenance(dataDir) || snapshot?.system_operation_id !== operationId || snapshot.target_id !== target.id) fail()
       const current = inspectCurrent(dataDir)
       if (current.state !== 'stopped' && !(current.state === 'running' && current.record?.install_root === targetRoot)) fail()
-      await processes(source.installRoot, value => { if (value.state !== 'stopped') fail() })
+      if ((await processes(source.installRoot)).state !== 'stopped') fail()
       const directory = path.join(dataDir + '.desktop-backups', snapshot.backup.id)
       const backup = await verifyMaintenanceBackup(directory, snapshot.backup.sha256)
       if (backup.source !== dataDir || verifyDataCompatibility(targetRoot, dataDir).length) fail()

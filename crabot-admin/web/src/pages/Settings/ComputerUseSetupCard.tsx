@@ -83,7 +83,8 @@ export const ComputerUseSetupCard: React.FC = () => {
     finally { if (alive.current) setLoading(false) }
   }
 
-  const blocked = !status?.enabled || !status.standard || status.host.session !== 'active' || status.runtime.state === 'quarantined'
+  const needsManagedDesktop = status?.reason === 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED'
+  const blocked = needsManagedDesktop || !status?.enabled || !status.standard || status.host.session !== 'active' || status.runtime.state === 'quarantined'
   const failedCheck = status?.runtime.checks?.find(check => check.status === 'fail')
   const detail = error ?? (checkTimedOut ? '检查尚未完成，请重新检查。' : undefined)
     ?? desktopErrorText(status?.setup?.reason ?? status?.reason ?? status?.runtime.reason ?? status?.capture.reason)
@@ -95,9 +96,9 @@ export const ComputerUseSetupCard: React.FC = () => {
   return (
     <Card title="桌面控制" className="settings-card">
       <section id="computer-use" className="computer-use-setup" aria-label="桌面控制设置">
-        <p className="settings-card__hint">让 CRABOT 读取屏幕并操作桌面应用。系统授权完成后会自动验证并连接工具。</p>
+        {!needsManagedDesktop && <p className="settings-card__hint">让 CRABOT 读取屏幕并操作桌面应用。系统授权完成后会自动验证并连接工具。</p>}
         <p role="status">{status ? `${status.enabled ? '已启用 · ' : ''}${desktopStatusText(status)}` : '正在读取实际状态…'}</p>
-        {status && <p className="settings-card__hint">设置目标：运行 CRABOT 的电脑「{status.host.hostname}」（{platformText[status.host.platform] ?? status.host.platform}）</p>}
+        {status && !needsManagedDesktop && <p className="settings-card__hint">设置目标：运行 CRABOT 的电脑「{status.host.hostname}」（{platformText[status.host.platform] ?? status.host.platform}）</p>}
         <div className="browser-settings__actions">
           <Button onClick={start} disabled={blocked || loading || running}>{running ? '设置进行中…' : '设置桌面控制'}</Button>
           <Button variant="secondary" onClick={() => { setCheckTimedOut(false); setCheckRound(round => round + 1); void check() }} disabled={loading}>重新检查</Button>
@@ -106,7 +107,7 @@ export const ComputerUseSetupCard: React.FC = () => {
         {!status?.enabled && status && <p><Link to="/mcp-servers">管理桌面控制开关</Link></p>}
         {detail && <p role="alert" className="settings-card__hint">{detail}</p>}
         {checking && status?.runtime.checks_at && <p className="settings-card__hint">上次检查完成于 {new Date(status.runtime.checks_at).toLocaleString()}，正在复查；下方为上次结果。</p>}
-        {open && status && (
+        {open && status && !needsManagedDesktop && (
           <div className="computer-use-setup__steps">
             {status.host.platform === 'darwin' ? <>
               <p>CuaDriver 是 CRABOT 使用的桌面控制组件。请在系统提示中为 CuaDriver 批准以下权限。</p>

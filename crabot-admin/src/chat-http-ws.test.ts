@@ -5,6 +5,7 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { WebSocket } from 'ws'
+import { EXECUTION_PROTECTION_RETRY_MESSAGE, EXECUTION_PROTECTION_UNAVAILABLE } from 'crabot-shared'
 import AdminModule from './index.js'
 import { ChatManager } from './chat-manager.js'
 import { MediaStore } from './media-store.js'
@@ -14,6 +15,8 @@ describe('real loopback HTTP and legacy WS use the same chat admission', () => {
   let directory: string, manager: ChatManager, server: Server, endpoint: string
   let rpc: ReturnType<typeof vi.fn>
   let sessionValid: boolean
+  let protectionReady: boolean
+  let waitForProtection: (() => Promise<void>) | undefined
   let verifySession: ReturnType<typeof vi.fn>
   const sockets: WebSocket[] = []
   beforeEach(async () => {
@@ -21,8 +24,13 @@ describe('real loopback HTTP and legacy WS use the same chat admission', () => {
     const media = new MediaStore(directory); await media.init()
     rpc = vi.fn(async () => ({}))
     sessionValid = true
+    protectionReady = true
+    waitForProtection = undefined
     verifySession = vi.fn(async token => sessionValid && token === 'fixture-human' ? { sub: 'admin' } : null)
-    manager = new ChatManager(directory, { call: rpc, callSensitive: rpc } as never, async () => 12345, 'fixture-secret', verifySession, media)
+    manager = new ChatManager(directory, { call: rpc, callSensitive: rpc } as never, async () => 12345, 'fixture-secret', verifySession, media, async () => {
+      await waitForProtection?.()
+      if (!protectionReady) throw new Error('private platform failure')
+    })
     await manager.loadData()
     const handler = (AdminModule.prototype as any).handlePostChatMessageApi
     server = createServer((request, response) => {
@@ -60,6 +68,49 @@ describe('real loopback HTTP and legacy WS use the same chat admission', () => {
     expect(params.message.content.text).toBe(request.text)
     expect(params.admin_chat_assertion).toEqual(expect.any(String))
     expect(manager.getMessages(100)).toHaveLength(1)
+  })
+
+  it('refuses HTTP attachments and WebSocket text before committing an unprotected input', async () => {
+    protectionReady = false
+    const before = await readdir(path.join(directory, 'media-store'))
+    const body = new FormData()
+    body.append('request_id', 'protected-http')
+    body.append('text', 'request during an outage')
+    body.append('files', new File(['fixture attachment'], 'local.txt', { type: 'text/plain' }))
+    const response = await fetch(endpoint + '/chat/messages', { method: 'POST',
+      headers: { Authorization: 'Bearer fixture-human' }, body })
+    expect(response.status).toBe(503)
+    await expect(response.json()).resolves.toEqual({ code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+
+    const socket = new WebSocket(endpoint.replace('http:', 'ws:').replace(/\/api$/, '') + '/ws/chat?token=fixture-human')
+    sockets.push(socket)
+    await once(socket, 'open')
+    const reply = once(socket, 'message')
+    socket.send(JSON.stringify({ type: 'chat_message', request_id: 'protected-ws', content: 'new request' }))
+    expect(JSON.parse(String((await reply)[0]))).toEqual({ type: 'chat_error',
+      request_id: 'protected-ws', error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+    expect(manager.getMessages(10)).toEqual([])
+    expect(await readdir(path.join(directory, 'media-store'))).toEqual(before)
+    expect(rpc).not.toHaveBeenCalled()
+  })
+
+  it('checks the original human session again after an awaited protection check', async () => {
+    let resume!: () => void
+    let started!: () => void
+    const waiting = new Promise<void>(resolve => { resume = resolve })
+    const reached = new Promise<void>(resolve => { started = resolve })
+    waitForProtection = async () => { started(); await waiting }
+    const body = new FormData()
+    body.append('request_id', 'revoked-while-checking')
+    body.append('text', 'must remain a draft')
+    const request = fetch(endpoint + '/chat/messages', { method: 'POST',
+      headers: { Authorization: 'Bearer fixture-human' }, body })
+    await reached
+    sessionValid = false
+    resume()
+    expect((await request).status).toBe(403)
+    expect(manager.getMessages(10)).toEqual([])
+    expect(rpc).not.toHaveBeenCalled()
   })
 
   it('legacy WS followed by an identical HTTP retry creates one message and one dispatch', async () => {

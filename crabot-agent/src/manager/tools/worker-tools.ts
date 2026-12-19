@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { bindWorkerRequestTool, workerRequestCaller, type WorkerRequestControl } from './worker-request-context.js'
 import type { WorkerRequestGuard } from '../../workers/harness/request-guard.js'
+import { PersonalTaskBusy } from '../../workers/harness/personal-task-admission.js'
 import { allowed } from '../../permissions/tool-authorization.js'
 import type { ToolCallContext } from '../../engine/types.js'
 /**
@@ -38,6 +39,7 @@ import type { ToolCallContext } from '../../engine/types.js'
  */
 
 import type { ListWorkerSubagentsParams, ListWorkerSubagentsResult, GetWorkerSubagentDetailParams, GetWorkerSubagentDetailResult, GetWorkerSubagentTraceParams, GetWorkerSubagentTraceResult } from '../read-model.js'
+import { RpcCallError, RuntimeRpcError } from 'crabot-shared'
 import { defineTool } from '../../engine/index.js'
 import type { ToolDefinition, ToolCallResult } from '../../engine/index.js'
 import { INPUT_DELIVERY_TIMEOUT_MS, type WorkerHarness } from '../../workers/harness/harness'
@@ -233,6 +235,7 @@ export interface WorkerToolsDeps {
       verification: string
       verification_stale?: boolean
       degraded?: string
+      execution_restriction?: string
       ready: boolean
       detail?: string
     }>
@@ -264,6 +267,7 @@ function invalid(message: string): ToolCallResult {
  * 二者互补,不是重复)。
  */
 function mapError(prefix: string, error: unknown): ToolCallResult {
+  if (error instanceof PersonalTaskBusy) return invalid(error.message)
   const message = error instanceof Error ? error.message : String(error)
   console.error(`[worker-tools] ${prefix} failed:`, error)
   if (error instanceof QueryEstablishmentError) {
@@ -497,7 +501,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       '补充/返工用 send_to_worker；复用持续无效时，关闭旧执行器后可新建，并在 prompt 中' +
       '交代当前完整要求、必要事实和产物位置，新执行器不自动继承旧上下文。异步语义:本工具在执行器化身创建完成后即返回' +
       '(不等执行器把任务做完),返回 worker_id;执行器每跑完一轮(转 idle)或结束时会作为' +
-      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。impl 缺省按部署偏好选择;已知项目时必须指定该项目的实际 workspace 根，同项目执行器共享文件；确实无法确定项目时才省略，进入默认工作区的隔离任务目录。',
+      '事件唤醒你,事件带状态和待处置回合；用 get_worker_activity 读取原生会话。省略 impl 时按部署偏好选可用执行器。system mode 只支持内置 Worker。已知项目时必须指定实际 workspace 根，同项目执行器共享文件。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -509,7 +513,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
           type: 'string',
           description: '交给执行器的任务描述/初始输入。要它目标驱动就把目标写在这里',
         },
-        impl: { type: 'string', enum: WORKER_IMPL_IDS as unknown as string[], description: '执行器实现,缺省按部署偏好' },
+        impl: { type: 'string', enum: WORKER_IMPL_IDS as unknown as string[], description: '执行器实现。system mode 下明确指定外部执行器时说明限制，不改派' },
         workspace: { type: 'string', description: '已确认项目在本机的实际目录；同项目复用同一路径。无法确定项目或远程查询不需要本机项目文件时省略，使用默认工作区的隔离任务目录；远程路径写入任务说明' },
         thread_id: { type: 'string', description: '可选群内 Thread ID（宿主自动装配讨论原文）；不传为主聊天' },
       },
@@ -568,7 +572,15 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
         return ok({ status: result.status, worker_id: worker.worker_id, impl: incarnation?.impl,
           ...(incarnation && incarnation.impl !== 'legacy' ? { workspace_git: incarnation.workspace_git } : {}) })
       } catch (error) {
-        return mapError('spawn_worker', error)
+        const failure = mapError('spawn_worker', error)
+        const code = error instanceof RpcCallError || error instanceof RuntimeRpcError ? error.code : undefined
+        if (code === 'CAPACITY_WAIT') {
+          return invalid(`[CAPACITY_WAIT] ${failure.output}\n请在原任务核对本次是否已派发。需要等待时，向人类说明原因，收到完成通知后再核验。`)
+        }
+        if (code === 'OUTCOME_UNKNOWN') {
+          return invalid(`[OUTCOME_UNKNOWN] ${failure.output}\n请从原任务核实这次派发的结果，不要换工具重发。`)
+        }
+        return failure
       }
     },
   })
@@ -621,10 +633,11 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       try {
         const worker = await awaitWithinSendToWorkerDeadline(deadlineAt, () => authorizeWorker(worker_id, callContext))
         const legacyContinuationAuth = capturedLegacyContinuationAuth?.(worker.manager_key)
+        const requestCaller = workerRequestCaller(callContext)
         const result = await harness.sendToWorker(worker_id, text, {
           managerKey: context().managerKey,
           deadline_at: new Date(deadlineAt).toISOString(),
-          ...(workerRequestCaller(callContext) ? { authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
+          ...(requestCaller ? { requestCaller, authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
           ...(immediate_redirect !== undefined ? { immediate_redirect } : {}),
           ...(trimmedThreadId !== undefined ? { thread_id: trimmedThreadId } : {}),
           ...(legacyContinuationAuth ? { legacyContinuationAuth } : {}),
@@ -661,9 +674,10 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
       try {
         await authorizeWorker(worker_id, callContext)
+        const requestCaller = workerRequestCaller(callContext)
         const result = await harness.queryWorker(worker_id, question, {
           managerKey: context().managerKey,
-          ...(workerRequestCaller(callContext) ? { authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
+          ...(requestCaller ? { requestCaller, authorize: async () => { await authorizeWorker(worker_id, callContext) } } : {}),
         })
         return ok(result)
       } catch (error) {
@@ -816,7 +830,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
   const requestWorkerStop = defineTool({
     name: 'request_worker_stop',
-    description: '请求停止执行器主线、已登记 fork 与 Harness 可核验的执行器自有执行。返回持久化 control operation；受理不等于已停止，只有核验成功后任务才会转为 closed，无法证明完整停止时停止结果为 unknown。',
+    description: '撤回指定且确未派发的等待任务，返回 withdrawn 与 worker_id。已启动时停止主线、已登记 fork 和可核实的自有执行，返回 operation；受理不等于已停止，核实后才关闭，存疑为 unknown。',
     inputSchema: {
       type: 'object',
       properties: { worker_id: { type: 'string', description: '目标执行器 id' } },
@@ -827,7 +841,13 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
       const workerId = (input as { worker_id?: string }).worker_id
       if (!workerId || typeof workerId !== 'string') return invalid('request_worker_stop: worker_id 必填且为字符串')
       try {
-        await authorizeWorker(workerId, callContext)
+        const worker = await authorizeWorker(workerId, callContext)
+        if (worker.capacity_wait) {
+          const caller = workerRequestCaller(callContext)
+          if (!caller) return invalid(ACCESS_DENIED)
+          await harness.withdrawWaitingWorker(worker, caller)
+          return ok({ withdrawn: true, worker_id: workerId })
+        }
         return ok({ operation: await harness.requestWorkerStop(workerId) })
       } catch (error) {
         return mapError(`request_worker_stop(${workerId})`, error)
@@ -938,10 +958,9 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
 
       try {
         await authorizeWorker(worker_id, callContext)
-        const terminal = await harness.getWorkerTerminal(
-          worker_id,
-          seq !== undefined ? { seq } : undefined
-        )
+        const terminal = await harness.getWorkerTerminal(worker_id, {
+          seq, authorize: () => authorizeWorker(worker_id, callContext),
+        })
         return ok({ worker_id, terminal })
       } catch (error) {
         return mapError(`get_worker_terminal(${worker_id})`, error)
@@ -1014,9 +1033,9 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
   const listWorkerImplementations = defineTool({
     name: 'list_worker_implementations',
     description:
-      '列出可用的执行器实现（builtin/claude-code/codex）的当前状态：enabled/ready/' +
+      '列出执行器实现（builtin/claude-code/codex）的当前状态：enabled/ready/' +
       'capabilities/preference/default 与脱敏原因。需要选择实现或回应用户偏好时先查；' +
-      'preference 只是给你的自然语言软指导，不是硬规则。',
+      'default 和 preference 是已保存的偏好。是否可派用看当前 ready，有 execution_restriction 时说明该限制。',
     inputSchema: { type: 'object', properties: {} },
     isReadOnly: true,
     call: async (): Promise<ToolCallResult> => {
@@ -1039,6 +1058,7 @@ export function buildWorkerTools(deps: WorkerToolsDeps): ToolDefinition[] {
             verification: st.verification,
             ...(st.verification_stale ? { verification_stale: true } : {}),
             ...(st.degraded ? { degraded: st.degraded } : {}),
+            ...(st.execution_restriction ? { execution_restriction: st.execution_restriction } : {}),
             ...(st.detail ? { detail: st.detail } : {}),
           })),
         })

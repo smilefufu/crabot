@@ -91,3 +91,14 @@ for (const changed of ['wrong-directory', 'wrong-node', 'unhealthy', 'old-genera
     await assert.rejects(f.invoke()); assert.equal(f.calls.length, 1)
   })
 }
+
+
+test('preview recovery checks health at the original data directory and restored OS peer', options, async t => {
+  const f = await fixture(t), observed = []
+  f.context.release.version = 'v2026.12.4.1'; f.current.data_dir = f.data
+  assert.deepEqual(await f.invoke({ readiness: async (...args) => {
+    observed.push(args)
+    return { ready: true, health: 'degraded' }
+  } }), { state: 'started' })
+  assert.deepEqual(observed, [[19100, f.data, { expectedServer: f.current.mm }]])
+})

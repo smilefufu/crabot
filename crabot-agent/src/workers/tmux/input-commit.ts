@@ -29,6 +29,7 @@ export interface InputCommitDriver {
 export interface InputCommitOptions {
   settleTimeoutMs?: number
   intervalMs?: number
+  retryVisibleSubmission?: boolean
   beforeSideEffect?: (phase: 'paste' | 'enter') => void
   onDiagnostic?: (entry: InputCommitDiagnostic) => void | Promise<void>
 }
@@ -99,7 +100,7 @@ export async function commitInput(
   if (accepted(snapshot)) return { disposition: 'accepted', snapshot }
 
   currentProbe = probe(snapshot, 'after_paste')
-  if (currentProbe === 'pending') {
+  if (currentProbe === 'pending' && opts.retryVisibleSubmission !== false) {
     opts.beforeSideEffect?.('enter')
     await submit(driver, 2)
     snapshot = await waitUntil(

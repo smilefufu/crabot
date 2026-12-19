@@ -5,13 +5,18 @@ const { homedir } = require('node:os')
 const { randomUUID } = require('node:crypto')
 const fail = message => { throw Object.assign(new Error(message), { code: 'CRABOT_MAC_APP_BINDING' }) }
 const bindingFile = home => path.join(home, 'Library/Application Support/Crabot/desktop-binding.json')
+// A bundle path alone can require protection. It does not identify a selected installation.
+function macAppPathForCore(coreRoot) {
+  const app = path.resolve(coreRoot, '../../..')
+  return app.endsWith('.app') && path.join(app, 'Contents/Resources/core') === path.resolve(coreRoot) ? app : null
+}
 function macAppForCore(coreRoot) {
   const file = path.join(coreRoot, 'desktop-host.json')
   if (!fs.existsSync(file)) return null
   const host = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (host.schema_version !== 1 || host.platform !== 'darwin') return null
-  const app = path.resolve(coreRoot, '../../..')
-  if (!app.endsWith('.app') || path.join(app, 'Contents/Resources/core') !== path.resolve(coreRoot)) fail('App内核心位置不兼容，请重新获取完整App。')
+  const app = macAppPathForCore(coreRoot)
+  if (!app) fail('App内核心位置不兼容，请重新获取完整App。')
   return fs.realpathSync(app)
 }
 function readMacAppBinding({ home = homedir() } = {}) {
@@ -57,4 +62,4 @@ function applyMacAppEnvironment(coreRoot, { home = homedir(), env = process.env 
   env.CRABOT_PORT_OFFSET = '0'; env.CRABOT_PRODUCT_REQUIRED = '1'
   return value
 }
-module.exports = { bindingFile, macAppForCore, readMacAppBinding, writeMacAppBinding, applyMacAppEnvironment }
+module.exports = { bindingFile, macAppPathForCore, macAppForCore, readMacAppBinding, writeMacAppBinding, applyMacAppEnvironment }

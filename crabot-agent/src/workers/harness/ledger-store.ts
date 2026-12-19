@@ -1,11 +1,13 @@
 import { promises as fs, type BigIntStats } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { canonicalizeJson, sha256CanonicalJson } from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex'
 import { assertConversationRequestBinding } from './request-binding.js'
 import type { Incarnation, LedgerWorker, LegacyArchivedIncarnation, ManagerKey, WorkerLedger, RequestAwareWorkerLedgerFile } from './ledger-types'
 
+type Presence = NonNullable<LedgerWorker['external_presences']>[number]
 const FILE_SUFFIX = '.json'
 const LEDGER_CACHE_BYTES = 64 * 1024 * 1024
 interface CachedLedger {
@@ -50,15 +52,20 @@ export function filenameToManagerKey(filename: string): ManagerKey | undefined {
   }
 }
 
-async function writeJsonAtomic(path: string, data: unknown, privateFile = false): Promise<void> {
+async function writeJsonAtomic(path: string, data: unknown, privateFile = false, confirmPublication = false): Promise<void> {
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}${FILE_SUFFIX}`)
+  const directory = confirmPublication && process.platform !== 'win32' ? await fs.open(dirname(path), 'r') : undefined
   try {
+    // Detect unsupported directory barriers while the original capacity proof is still in place.
+    await directory?.sync()
     if (privateFile) {
       const handle = await fs.open(tmpPath, 'wx', 0o600)
       try { await handle.writeFile(JSON.stringify(data, null, 2)); await handle.sync() } finally { await handle.close() }
     } else await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8')
     await fs.rename(tmpPath, path)
+    await directory?.sync()
   } catch (error) { await fs.rm(tmpPath, { force: true }).catch(() => undefined); throw error }
+  finally { await directory?.close() }
 }
 
 export function isWorkerRetirable(worker: LedgerWorker | undefined, cutoff: number): worker is LedgerWorker {
@@ -67,6 +74,7 @@ export function isWorkerRetirable(worker: LedgerWorker | undefined, cutoff: numb
     && worker.task.status === 'closed'
     && Date.parse(worker.updated_at) < cutoff
     && !worker.incarnations.some(item => item.state !== 'exited')
+    && worker.external_presences === undefined
     && !worker.recovery_notices?.some(item => item.status === 'pending'),
   )
 }
@@ -136,11 +144,31 @@ export class LedgerStore {
     return this.mutateWorker(key, workerId, mutator, false)
   }
 
+  /** Same ledger and publication barrier as capacity_wait. Ordinary updates cannot lose a concurrent claim. */
+  async replaceExternalPresence(key: ManagerKey, workerId: string, original: Presence | undefined, next?: Presence): Promise<void> {
+    const id = original?.incarnation_id ?? next?.incarnation_id
+    await this.mutateWorker(key, workerId, worker => {
+      const entries = worker?.external_presences ?? []
+      const index = entries.findIndex(entry => entry.incarnation_id === id)
+      if (!worker || !id || !isDeepStrictEqual(entries[index], original) || (next && (worker.task.status === 'closed'
+        || worker.capacity_wait || next.incarnation_id !== id || original && original.impl !== next.impl))) {
+        throw new Error('[LedgerStore] External Worker presence changed')
+      }
+      const updated = [...entries]
+      if (next) updated[index < 0 ? entries.length : index] = next
+      else updated.splice(index, 1)
+      if (updated.length) worker.external_presences = updated
+      else delete worker.external_presences
+      return worker
+    }, false, true)
+  }
+
   private async mutateWorker(
     key: ManagerKey,
     workerId: string,
     mutator: (prev: LedgerWorker | undefined) => LedgerWorker | undefined,
     importingLegacy: boolean,
+    changingPresence = false,
   ): Promise<LedgerWorker | undefined> {
     await this.init()
     return this.getWorkerMutex(workerId).run(async () => this.getMutex(key).run(async () => {
@@ -150,11 +178,16 @@ export class LedgerStore {
       const prev = index >= 0 ? ledger.workers[index] : undefined
       const workspaceBefore = prev?.workspace_id
       const statusBefore = prev?.task.status
+      const capacityBefore = prev?.capacity_wait
+      const presenceBefore = structuredClone(prev?.external_presences)
       const previousRequest = canonicalizeJson(prev?.origin.request ?? null)
       const proposed = mutator(prev)
       const next = proposed?.origin.request ? structuredClone(proposed) : proposed
       if (!next) return undefined
       if (statusBefore === 'closed' && next.task.status !== 'closed') throw new Error(`[LedgerStore] closed Worker cannot reopen: ${workerId}`)
+      if (!changingPresence && !isDeepStrictEqual(presenceBefore, next.external_presences)) {
+        throw new Error('[LedgerStore] External Worker presence cannot be overwritten')
+      }
       assertWorkerLegacyShape(next)
       if (prev && previousRequest !== canonicalizeJson(next.origin.request ?? null)) throw new Error(`[LedgerStore] request binding is immutable; historical Workers cannot acquire it: ${workerId}`)
       if (prev?.legacy_source) {
@@ -188,7 +221,7 @@ export class LedgerStore {
       }
       if (index >= 0) ledger.workers[index] = next
       else ledger.workers.push(next)
-      await this.writeLedgerFile(key, ledger)
+      await this.writeLedgerFile(key, ledger, Boolean(capacityBefore || next.capacity_wait || changingPresence))
       this.workerIndex.set(workerId, key)
       return next
     }))
@@ -370,6 +403,11 @@ export class LedgerStore {
 
   /** Pure validation for the fixed offline job; never initializes a store or runs read-time writes. */
   static parseWorkspaceRelocationLedger(key: ManagerKey, raw: string) {
+    return LedgerStore.parseCurrentLedger(key, raw)
+  }
+
+  /** Read the current on-disk format without migrating records or updating an index. */
+  static parseCurrentLedger(key: ManagerKey, raw: string) {
     if (!isManagerKey(key)) throw new Error('[LedgerStore] invalid workspace relocation Manager')
     const decoded = new LedgerStore('').decodeLedgerFile(key, raw, true)
     if (decoded.archivedAmbiguousLegacy) throw new Error('[LedgerStore] workspace relocation ledger still requires format migration')
@@ -388,7 +426,7 @@ export class LedgerStore {
     }
   }
 
-  private async writeLedgerFile(key: ManagerKey, ledger: WorkerLedger): Promise<void> {
+  private async writeLedgerFile(key: ManagerKey, ledger: WorkerLedger, confirmPublication = false): Promise<void> {
     const filePath = this.pathFor(key)
     const aware = this.requestAwareLedgers.has(key) || ledger.workers.some(worker => worker.origin.request !== undefined)
     if (aware && !this.requestAwareLedgers.has(key)) {
@@ -403,7 +441,8 @@ export class LedgerStore {
       }
     }
     const physical: WorkerLedger | RequestAwareWorkerLedgerFile = aware ? { schema_version: 1, ledger } : ledger
-    await writeJsonAtomic(filePath, physical, aware)
+    const occupied = ledger.workers.some(worker => worker.external_presences !== undefined)
+    await writeJsonAtomic(filePath, physical, aware || occupied || confirmPublication, confirmPublication || occupied)
     if (aware) this.requestAwareLedgers.add(key)
   }
 
@@ -575,6 +614,7 @@ function isTerminalTaskStatus(status: LedgerWorker['task']['status']): boolean {
 function assertWorkerLegacyShape(worker: LedgerWorker): void {
   const hasLegacyIncarnation = worker.incarnations.some((incarnation) => incarnation.impl === 'legacy')
   if (worker.legacy_source || hasLegacyIncarnation) assertLegacyWorker(worker)
+  if (Object.prototype.hasOwnProperty.call(worker, 'capacity_wait')) assertCapacityWait(worker)
   assertRecoveryNotices(worker)
   assertManagedWorktrees(worker)
 }
@@ -606,6 +646,19 @@ function assertManagedWorktrees(worker: LedgerWorker): void {
       throw new Error(`[LedgerStore] managed_worktrees entry has invalid last_notified_fingerprint for ${worker.worker_id}`)
     }
   }
+}
+
+function assertCapacityWait(worker: LedgerWorker): void {
+  const record = worker.capacity_wait
+  const invalid = () => new Error(`[LedgerStore] Invalid Worker capacity wait: ${worker.worker_id}`)
+  const uuid = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+  const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+  if (!record || !worker.origin.request || worker.origin.trigger_type !== 'message' || worker.task.status !== 'queued' || worker.incarnations.length
+    || !uuid(record.incarnation_id) || !['codex', 'claude-code'].includes(record.impl) || !digest(record.request_sha256)) throw invalid()
+  const hasInitial = Object.prototype.hasOwnProperty.call(record, 'initial')
+  if (Object.keys(record).sort().join(',') !== (hasInitial ? 'impl,incarnation_id,initial,request_sha256' : 'impl,incarnation_id,request_sha256')) throw invalid()
+  if (hasInitial && (!record.initial || Object.keys(record.initial).sort().join(',') !== 'delivery_id,sha256'
+    || !uuid(record.initial.delivery_id) || !digest(record.initial.sha256))) throw invalid()
 }
 
 function assertRecoveryNotices(worker: LedgerWorker): void {

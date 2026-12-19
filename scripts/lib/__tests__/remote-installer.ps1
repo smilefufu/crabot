@@ -46,22 +46,31 @@ public static class CrabotInstallerSharingLock {
     Remove-Item -LiteralPath (Join-Path $payload 'core-release.json')
     $script:IncompleteArchive = Join-Path $temporary 'incomplete.zip'
     Compress-Archive -LiteralPath $payload -DestinationPath $script:IncompleteArchive -CompressionLevel Fastest
+    Remove-Item -LiteralPath (Join-Path $payload '.product-runtime') -Recurse -Force
+    Set-Content -LiteralPath (Join-Path $payload 'core-files.json') -Value '{}' -Encoding ASCII
+    $script:IndexOnlyArchive = Join-Path $temporary 'index-only.zip'
+    Compress-Archive -LiteralPath $payload -DestinationPath $script:IndexOnlyArchive -CompressionLevel Fastest
     $env:CRABOT_TEST_BUNDLED_ENTRY = Join-Path $temporary 'bundled-entry'
     function Invoke-WebRequest {
         param($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec)
-        $archive = if ($script:Mode -eq 'missing-metadata') { $script:IncompleteArchive } else { $script:GoodArchive }
+        $archive = switch ($script:Mode) {
+            missing-metadata { $script:IncompleteArchive }
+            index-only { $script:IndexOnlyArchive }
+            default { $script:GoodArchive }
+        }
         if ($Uri.EndsWith('.sha256')) {
             $hash = if ($script:Mode -eq 'bad-checksum') { '0' * 64 } else { (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() }
             Set-Content -LiteralPath $OutFile -Value $hash -Encoding ASCII
         } else { Copy-Item -LiteralPath $archive -Destination $OutFile }
     }
-    foreach ($script:Mode in @('complete', 'missing-metadata', 'bad-checksum')) {
+    foreach ($script:Mode in @('complete', 'missing-metadata', 'index-only', 'bad-checksum')) {
         Remove-Item -LiteralPath $env:CRABOT_TEST_BUNDLED_ENTRY -Force -ErrorAction SilentlyContinue
         $failure = $null
         try { Install-Crabot } catch { $failure = $_ }
         $expected = switch ($script:Mode) {
             complete { 'Bundled CLI installation failed \(exit code 47\)' }
             missing-metadata { 'Bundled release metadata is missing' }
+            index-only { 'Bundled release metadata is missing' }
             bad-checksum { 'checksum verification failed' }
         }
         if (-not $failure -or $failure.Exception.Message -notmatch $expected) { throw "Unexpected $script:Mode result: $failure" }

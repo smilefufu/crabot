@@ -1,5 +1,5 @@
 import { systemError } from './system-registry.mjs'
-const usage = () => { throw systemError('用法：crabot system status | user add <user> [--autostart | --no-autostart] | user remove <user> | start/stop/restart --all [--yes] | recover <job-id> [--continue | --cancel] [--yes]', 'CRABOT_SYSTEM_ARGUMENTS') }
+const usage = () => { throw systemError('用法：crabot system status | user add <user> [--autostart | --no-autostart] | user remove/recover <user> | start/stop/restart --all [--yes] | recover <job-id> [--continue | --cancel] [--yes]', 'CRABOT_SYSTEM_ARGUMENTS') }
 export function parseSystemArguments(args) {
   const [action, ...rest] = args
   if (action === 'status' && rest.length === 0) return { action }
@@ -17,7 +17,7 @@ export function parseSystemArguments(args) {
   }
   if (action === 'user') {
     const [operation, user, ...flags] = rest
-    if (!['add', 'remove'].includes(operation) || !user || user.startsWith('-') || new Set(flags).size !== flags.length
+    if (!['add', 'remove', 'recover'].includes(operation) || !user || user.startsWith('-') || new Set(flags).size !== flags.length
       || flags.some(value => operation !== 'add' || !['--autostart', '--no-autostart'].includes(value)) || flags.length > 1) usage()
     return { action, operation, user, autostart: flags.length ? flags[0] === '--autostart' : undefined }
   }

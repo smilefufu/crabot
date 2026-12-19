@@ -1,5 +1,17 @@
 import type { WorkspaceRelocationIncarnation, WorkerProcessIdentity } from 'crabot-shared'
 import type { ModelFormat } from 'crabot-shared'
+
+export type WorkerContractState = 'running' | 'idle' | 'exited'
+export type WorkerTerminalView =
+  | { kind: 'live_terminal'; text: string; captured_at: string }
+  | { kind: 'final_terminal'; text: string; captured_at: string }
+  | { kind: 'headless_text'; text: string; captured_at?: string }
+  | { kind: 'unavailable'; unavailable_reason: string }
+
+export interface PersonalInputResult {
+  readonly control_state: 'running' | 'waiting_text' | 'waiting_action' | 'exited'
+  readonly disposition: 'accepted' | 'not_pasted' | 'pending_in_ui'
+}
 import type { ToolDefinition, LLMAdapter } from '../engine/index.js'
 import type { LLMThinkingConfig } from '../engine/llm-adapter-types.js'
 import type { Resolvable } from '../engine/types.js'
@@ -145,6 +157,8 @@ export interface WorkerImplementationStatus {
   verification_stale?: boolean
   /** 运行时真实失败置位（脱敏原因）；存在时阻断派活，成功执行自动清除。 */
   degraded?: string
+  /** 可信部署模式的执行限制；存在时 ready=false，不是安装／连接故障。 */
+  execution_restriction?: string
   ready: boolean
   capabilities: AdapterCapabilities
   connection_capabilities: WorkerConnectionCapability[]
@@ -153,13 +167,12 @@ export interface WorkerImplementationStatus {
   /** 必须脱敏；不得包含 endpoint credential、Authorization、assertion、terminal bytes 或本地 secret 路径。 */
   detail?: string
 }
-export type WorkerContractState = 'running' | 'idle' | 'exited'
 export type CliControlState =
   | { readonly kind: 'running' }
   | { readonly kind: 'waiting_text' }
   | { readonly kind: 'waiting_action'; readonly reason: string }
   | { readonly kind: 'exited'; readonly reason?: IncarnationEndReason }
-export type InitialInputDisposition = 'accepted' | 'not_pasted' | 'pending_in_ui'
+export type InitialInputDisposition = PersonalInputResult['disposition']
 export type IncarnationEndReason =
   | 'completed' | 'failed' | 'killed' | 'superseded' | 'crashed' | 'pre_migration'
 
@@ -235,6 +248,7 @@ export interface ForkOptions {
   readonly incarnation_id?: IncarnationId
   readonly establishment_deadline_at: string
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   /** Present only for builtin; CLI implementations discover their workspace instruction file natively. */
@@ -346,6 +360,7 @@ export interface SpawnSpec {
    * 只能来自 activation registry admission 的 translator 输出。
    */
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   readonly goal?: string
@@ -363,6 +378,8 @@ export interface SpawnSpec {
   readonly principal_permissions?: ResolvedPermissions
   /** builtin 专用注入(外部 CLI adapter 忽略) */
   readonly builtin?: {
+    /** Trusted assembly only; not persisted or supplied by model arguments. */
+    readonly assertExecutionProtectionReady?: () => Promise<void>
     readonly resolvedPermissions?: ResolvedPermissions
     readonly requestCliAuthorization?: import('../engine/types.js').EngineOptions['requestCliAuthorization']
     readonly prepareTools?: import('../engine/types.js').EngineOptions['prepareTools']
@@ -390,6 +407,7 @@ export interface ResumeOptions {
   readonly workspace?: Workspace
   readonly workspace_git?: WorkerWorkspaceGitContext
   readonly connection_env?: Record<string, string>
+  readonly connection_mode?: WorkerConnectionConfig['mode']
   /** Exact-incarnation Crabot CLI credential; never persisted with provider connection state. */
   readonly execution_env?: Record<string, string>
   readonly incarnation_id?: IncarnationId
@@ -434,9 +452,7 @@ export interface IncarnationRef {
  * 3. 后续再接新信号(比如 cc 拿到真实终态、或带上本轮耗时)是加一个具名字段,所有调用点
  *    不动。
  */
-export interface InitialInputResult {
-  readonly control_state: CliControlState['kind']
-  readonly disposition: InitialInputDisposition
+export interface InitialInputResult extends PersonalInputResult {
   readonly report?: StateChangeReport
 }
 
@@ -483,12 +499,6 @@ export interface StateChangeReport {
   /** cc Notification 的解析载荷；harness 映射为 manager-facing detail。 */
   readonly notification?: { readonly type: string; readonly message?: string; readonly title?: string }
 }
-
-export type WorkerTerminalView =
-  | { kind: 'live_terminal'; text: string; captured_at: string }
-  | { kind: 'final_terminal'; text: string; captured_at: string }
-  | { kind: 'headless_text'; text: string; captured_at?: string }
-  | { kind: 'unavailable'; unavailable_reason: string }
 
 export interface DetectResult {
   installed: boolean
@@ -574,8 +584,8 @@ export interface WorkerAdapter {
    */
   connectionCapabilities?(): WorkerConnectionCapability[]
   /** 无副作用的 workspace/capability 前置检查；handoff 在触碰源化身前调用。 */
-  preflightProvision?(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>): Promise<void>
-  provision(ws: Workspace, caps: CapabilityBundle): Promise<void>
+  preflightProvision?(ws: Workspace, caps: CapabilityBundle, connectionEnv?: Record<string, string>, connectionMode?: WorkerConnectionConfig['mode']): Promise<void>
+  provision(ws: Workspace, caps: CapabilityBundle, connectionMode?: WorkerConnectionConfig['mode'], prev?: IncarnationRef): Promise<void>
   spawn(spec: SpawnSpec): Promise<IncarnationHandle>
   resume(prev: IncarnationRef, wakeInput: string, opts?: ResumeOptions): Promise<IncarnationHandle>
   fork(prev: IncarnationRef, forkInput: string, opts: ForkOptions): Promise<IncarnationHandle>

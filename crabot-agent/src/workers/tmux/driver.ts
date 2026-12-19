@@ -11,8 +11,15 @@ import { promisify } from 'node:util'
 import * as fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { buildChildEnv, CORE_AGENT_RUNTIME_BEARER_ENV, scrubChildEnv } from '../../core/runtime-env.js'
+import { assertHostExecutionAllowed } from '../../engine/execution-protection.js'
 import os from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import type { WorkerProcessIdentity } from 'crabot-shared'
+import { isTerminalControlKey } from 'crabot-shared/dist/terminal-control-key.js'
+import { CODEX_ADMIN_PROVIDER_KEY_ENV } from 'crabot-shared'
+import { currentWorkerLaunch } from '../harness/personal-worker-presence.js'
+import { originalExecutionRestriction } from '../execution-policy.js'
+import type { IncarnationHandle, WorkerImplId } from '../types.js'
 import { buildScrubbedChildEnv } from '../connections/secret-env.js'
 import {
   appendTmuxControlDiagnostic,
@@ -28,20 +35,22 @@ const execFileAsync = promisify(execFile)
 
 /** tmux client commands must never hold a Manager tool open indefinitely. */
 export const DEFAULT_TMUX_COMMAND_TIMEOUT_MS = 15_000
+const CARRIER_CHANGED = 'crabot-worker-unverified-' + randomUUID()
+// tmux replaces tabs with underscores outside UTF-8 locales. No valid identity field contains a pipe.
+const CARRIER_FORMAT = '#{session_name}|#{session_id}|#{pane_id}|#{pane_pid}|#{pane_dead}|#{pid}'
 
 function normalizedPaneTerm(value: string | undefined): string {
   const term = value?.trim()
   return term && term.toLowerCase() !== 'dumb' ? term : 'xterm-256color'
 }
 
-export interface TmuxSessionSpec {
+export type TmuxSessionSpec = {
   name: string // 约定 crabot-w-<worker_id>-<seq>
   cwd: string
-  command: string // 在 pane 内执行的命令行
   env?: Record<string, string>
   /** Durable lifecycle log for the control monitor; raw pane output is never persisted here. */
   control_log_path?: string
-}
+} & ({ command: string; argv?: never } | { argv: readonly string[]; command?: never })
 
 export interface PaneSnapshot {
   text: string
@@ -69,25 +78,54 @@ export type TmuxSession = TmuxControlEndpoint & {
   enableRemainOnExit?: () => Promise<void>
 }
 
+interface PrivateStart {
+  command: string[]
+  handoff(original: TmuxProcessCarrier, env: Record<string, string>, verify: () => Promise<WorkerProcessIdentity>): Promise<void>
+  close(): Promise<void>
+}
+
+const PRIVATE_WORKER_KEYS = [CODEX_ADMIN_PROVIDER_KEY_ENV, 'ANTHROPIC_AUTH_TOKEN', 'CRABOT_TOKEN', 'CRABOT_COMPUTER_USE_TOKEN']
+export function privateWorkerStart(env: Record<string, string>): boolean {
+  return !!currentWorkerLaunch() && PRIVATE_WORKER_KEYS.some(key => key in env)
+}
+
+type OriginalTerminal = (name: string) => Promise<TmuxProcessCarrier | null | undefined>
+
 export class TmuxDriver {
+  private readonly original?: OriginalTerminal
   private readonly tmuxBin: string
   private readonly commandTimeoutMs: number
+  private readonly privateScope?: { socketPath: string; libraryPath: string }
 
-  constructor(opts?: { tmuxBin?: string; commandTimeoutMs?: number }) {
+  constructor(opts?: {
+    original?: OriginalTerminal
+    tmuxBin?: string
+    commandTimeoutMs?: number
+    privateScope?: { socketPath: string; libraryPath: string }
+  }) {
+    this.original = opts?.original
     this.tmuxBin = opts?.tmuxBin ?? 'tmux'
     this.commandTimeoutMs = opts?.commandTimeoutMs ?? DEFAULT_TMUX_COMMAND_TIMEOUT_MS
+    this.privateScope = opts?.privateScope
     if (!Number.isFinite(this.commandTimeoutMs) || this.commandTimeoutMs <= 0) {
       throw new Error('TmuxDriver commandTimeoutMs must be a positive finite number')
     }
   }
 
+  static originalRestriction(terminal: TmuxDriver, impl: WorkerImplId, handle: IncarnationHandle) {
+    return originalExecutionRestriction(impl, async () => {
+      if (handle.impl !== impl || !handle.incarnation_id) return false
+      const name = `crabot-w-${handle.worker_id}-${handle.seq}`
+      // The original owner checks the live server, pane, PID, start time and account.
+      const verified = await terminal.original?.(name)
+      return verified?.session_name === name
+    })
+  }
+
   async available(): Promise<boolean> {
     try {
-      await execFileAsync(this.tmuxBin, ['-V'], {
-        env: buildChildEnv(),
-        timeout: this.commandTimeoutMs,
-        killSignal: 'SIGKILL',
-      })
+      assertHostExecutionAllowed()
+      await this.run(['-V'])
       return true
     } catch {
       return false
@@ -95,11 +133,11 @@ export class TmuxDriver {
   }
 
   async newSession(spec: TmuxSessionSpec): Promise<TmuxSession> {
+    assertHostExecutionAllowed()
     const controlEndpoint = await createTmuxControlEndpoint()
 
-    // P6-B 安全（两层）：
-    // ① credential 类值经 `-e` 会摊进 tmux argv（同机 ps 可读）→ 一律走 0600 wrapper；
-    // ② pane 基础环境继承自 tmux server（宿主 shell 的 ANTHROPIC_API_KEY 等会原样进 pane
+    // Registered personal tools receive model, task or desktop credentials only after the pane is verified.
+    // pane 基础环境继承自 tmux server（宿主 shell 的 ANTHROPIC_API_KEY 等会原样进 pane
     //    并发往第三方 endpoint，§6.5 要求显式 scrub）→ wrapper 用 `env -i` 从 scrub 后的
     //    allowlist 基础重建（buildScrubbedChildEnv）再叠加本次连接注入。
     const envEntries = Object.entries(scrubChildEnv(spec.env ?? {}))
@@ -107,42 +145,66 @@ export class TmuxDriver {
       ...buildScrubbedChildEnv(),
       ...Object.fromEntries(envEntries),
     }
+    if (this.privateScope) {
+      delete merged.TMUX
+      delete merged.TMUX_PANE
+      delete merged.LD_LIBRARY_PATH
+    }
     // `env -i` drops tmux's own pane TERM. A detached Module Manager commonly
     // has TERM=dumb, which makes Codex stop for an interactive confirmation.
     merged.TERM = normalizedPaneTerm(merged.TERM ?? process.env.TERM)
-    const wrapperDir = await fs.mkdtemp(join(os.tmpdir(), 'crabot-tmux-env-'))
-    await fs.chmod(wrapperDir, 0o700)
-    const wrapperPath = join(wrapperDir, 'env.sh')
-    // ① `env -i` 在 tmux 命令行（argv 只有 wrapper 路径，无任何值）；② export 行只在
-    // wrapper 文件里（0600），连 env 进程 argv 的瞬时窗口都没有（R12）；③ pane 自删除
-    //（newSession 返回即删会赶在 exec 之前——竞态实证）。
-    const lines = Object.entries(merged).map(([key, value]) => `export ${key}=${shQuote(value)}`)
-    await fs.writeFile(
-      wrapperPath,
-      `#!/bin/sh
+    const opening = currentWorkerLaunch()
+    const envArgs: string[] = ['-e', CORE_AGENT_RUNTIME_BEARER_ENV + '=']
+    const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
+    let wrapperDir: string | undefined, start: PrivateStart | undefined, sessionCreated = false
+    try {
+      let command: string[]
+      if (opening && privateWorkerStart(merged)) {
+        if (!spec.argv) throw this.invalidCarrier()
+        delete merged.NODE_OPTIONS
+        const startup = require('../../../../scripts/lib/personal-worker-start.cjs')
+        const original: PrivateStart = await startup.prepare(join(dirname(controlEndpoint.socket_path), 'start.sock'), spec.argv)
+        start = original
+        command = original.command
+      } else {
+        wrapperDir = await fs.mkdtemp(join(os.tmpdir(), 'crabot-tmux-env-'))
+        await fs.chmod(wrapperDir, 0o700)
+        const wrapperPath = join(wrapperDir, 'env.sh')
+        // ① `env -i` 在 tmux 命令行（argv 只有 wrapper 路径，无任何值）；② export 行只在
+        // wrapper 文件里（0600），连 env 进程 argv 的瞬时窗口都没有（R12）；③ pane 自删除
+        //（newSession 返回即删会赶在 exec 之前——竞态实证）。
+        const lines = Object.entries(merged).map(([key, value]) => `export ${key}=${shQuote(value)}`)
+        const paneCommand = spec.argv ? spec.argv.map(shQuote).join(' ') : spec.command
+        await fs.writeFile(
+          wrapperPath,
+          `#!/bin/sh
 rm -f -- "$0"
 rmdir -- "$(dirname "$0")" 2>/dev/null
 ${lines.join('\n')}
-exec ${spec.command}
+exec ${paneCommand}
 `,
-      // 内层 exec：pane 的最终进程是真实命令本身（pane_current_command/liveness 依赖）
-      { mode: 0o600 },
-    )
-    const command = `env -i sh ${shQuote(wrapperPath)}`
-
-    const envArgs: string[] = ['-e', `${CORE_AGENT_RUNTIME_BEARER_ENV}=`]
-    const pipeCmd = controlMonitorPipeCommand(controlEndpoint, spec.control_log_path)
-    let sessionCreated = false
-    try {
-      await this.run([
+          // 内层 exec：pane 的最终进程是真实命令本身（pane_current_command/liveness 依赖）
+          { mode: 0o600 },
+        )
+        // Multiple argv entries make scoped tmux start env directly. The script
+        // then execs the CLI in the original pane PID without a shell parent.
+        command = this.privateScope
+          ? ['/usr/bin/env', '-i', '/bin/sh', wrapperPath]
+          : [`env -i sh ${shQuote(wrapperPath)}`]
+      }
+      assertHostExecutionAllowed()
+      if (opening) await opening.dispatch()
+      const { stdout } = await this.run([
         'new-session',
+        ...(opening ? ['-P', '-F', CARRIER_FORMAT] : []),
         '-d',
         '-s',
         spec.name,
+        ...(this.privateScope ? ['-x', '80', '-y', '24'] : []),
         '-c',
         spec.cwd,
         ...envArgs,
-        command,
+        ...command,
         ';',
         'pipe-pane',
         '-o',
@@ -150,6 +212,15 @@ exec ${spec.command}
         spec.name,
         pipeCmd,
       ])
+      if (opening) {
+        const original = this.parseProcessCarrier(spec.name, stdout)
+        await opening.bindTmux(this, original)
+        if (start) {
+          await start.handoff(original, merged, () => opening.verifyRecipient(this, original))
+          await start.close()
+          start = undefined
+        }
+      }
       sessionCreated = true
       await appendTmuxControlDiagnostic(spec.control_log_path, 'pipe_attached', {
         session_name: spec.name,
@@ -159,6 +230,12 @@ exec ${spec.command}
         ...controlEndpoint,
         enableRemainOnExit: async () => {
           try {
+            const target = await this.original?.(spec.name)
+            if (target === null) return
+            if (target) {
+              await this.guarded(target, 'set-option -w -t ' + target.pane_id + ' remain-on-exit on')
+              return
+            }
             await this.run([
               'set-option',
               '-w',
@@ -179,8 +256,9 @@ exec ${spec.command}
       // 成功：wrapper 由 pane 自删除（rm -f $0），本进程不动它（newSession 返回时 pane
       // 可能尚未 exec，提前删目录会让 session 秒退——实测竞态）。
       // 失败：pane 永远不会起来，清掉孤儿 wrapper 目录。
-      if (wrapperDir && !sessionCreated) {
-        await fs.rm(wrapperDir, { recursive: true, force: true }).catch(() => {})
+      await start?.close()
+      if (!sessionCreated) {
+        if (wrapperDir) await fs.rm(wrapperDir, { recursive: true, force: true }).catch(() => {})
         await removeTmuxControlEndpoint(controlEndpoint)
       }
     }
@@ -199,41 +277,72 @@ exec ${spec.command}
    */
   async sendText(name: string, text: string): Promise<void> {
     await this.pasteText(name, text)
-    await this.run(['send-keys', '-t', name, 'Enter'])
+    assertHostExecutionAllowed()
+    await this.sendKeys(name, ['Enter'])
   }
 
   /** Paste exactly one buffer and deliberately do not commit it. */
   async pasteText(name: string, text: string): Promise<void> {
     if (text.length === 0) return
+    assertHostExecutionAllowed()
     const bufferName = `crabot-sendtext-${randomUUID()}`
-    await this.loadBufferFromStdin(bufferName, text)
-    await this.run(['paste-buffer', '-p', '-r', '-d', '-b', bufferName, '-t', name])
+    const target = await this.original?.(name)
+    if (target === null || target?.dead) throw this.invalidCarrier()
+    try {
+      await this.loadBufferFromStdin(bufferName, text, target)
+      if (target) return
+      assertHostExecutionAllowed()
+      await this.run(['paste-buffer', '-p', '-r', '-d', '-b', bufferName, '-t', name])
+    } catch (error) {
+      await this.run(['delete-buffer', '-b', bufferName]).catch(() => {})
+      throw error
+    }
   }
 
   /** Capture only the current viewport. */
   async capturePane(name: string): Promise<PaneSnapshot> {
+    const target = await this.original?.(name)
+    if (target === null) throw this.invalidCarrier()
+    const capture = async (args: string[], format?: string) => {
+      if (target) {
+        const command = [...args, '-t', target.pane_id, ...(format ? ["'" + format + "'"] : [])]
+        return this.guarded(target, command.join(' '))
+      }
+      return (await this.run([...args, '-t', name, ...(format ? [format] : [])])).stdout
+    }
     const [plain, styled, cursor] = await Promise.all([
-      this.run(['capture-pane', '-p', '-J', '-t', name]),
-      this.run(['capture-pane', '-p', '-e', '-t', name]).catch(() => undefined),
-      this.run(['display-message', '-p', '-t', name, '#{cursor_x},#{cursor_y}']).catch(() => undefined),
+      capture(['capture-pane', '-p', '-J']),
+      capture(['capture-pane', '-p', '-e']).catch(() => undefined),
+      capture(['display-message', '-p'], '#{cursor_x},#{cursor_y}').catch(() => undefined),
     ])
     // The pane can exit while capture-pane is in flight. Check after capture so
     // tmux's replacement dead-pane text never masquerades as a live viewport.
     const dead = !(await this.isAlive(name))
-    const coordinates = cursor?.stdout.trim().match(/^(\d+),(\d+)$/)
+    const coordinates = cursor?.trim().match(/^(\d+),(\d+)$/)
     return {
-      text: plain.stdout,
-      ...(styled ? { styled_text: styled.stdout } : {}),
+      text: plain,
+      ...(styled !== undefined ? { styled_text: styled } : {}),
       ...(coordinates ? { cursor: { x: Number(coordinates[1]), y: Number(coordinates[2]) } } : {}),
       dead,
     }
   }
 
   async sendKeys(name: string, keys: string[]): Promise<void> {
-    await this.run(['send-keys', '-t', name, ...keys])
+    const target = await this.original?.(name)
+    if (target === null || target?.dead) throw this.invalidCarrier()
+    if (target) {
+      // A supported raw key may itself be a command separator or quote in tmux's command language.
+      if (keys.some(key => !isTerminalControlKey(key))) throw this.invalidCarrier()
+      const quoted = keys.map(key => '"' + key.replace(/[^a-z0-9-]/gi, c => '\\' + c.charCodeAt(0).toString(8).padStart(3, '0')) + '"')
+      await this.guarded(target, 'send-keys -t ' + target.pane_id + ' -- ' + quoted.join(' '))
+      return
+    }
+    await this.run(['send-keys', '-t', name, ...(this.privateScope ? ['--'] : []), ...keys])
   }
 
   async isAlive(name: string): Promise<boolean> {
+    const target = await this.original?.(name)
+    if (target !== undefined) return !!target && !target.dead
     try {
       const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_dead}'])
       return stdout.trim() === '0'
@@ -243,6 +352,8 @@ exec ${spec.command}
   }
 
   private async hasSession(name: string): Promise<boolean> {
+    const target = await this.original?.(name)
+    if (target !== undefined) return target !== null
     try {
       await this.run(['has-session', '-t', name])
       return true
@@ -255,40 +366,62 @@ exec ${spec.command}
     return readTmuxControlState(endpoint)
   }
 
-  async paneCommand(name: string): Promise<string | null> {
+  // tmux can reuse both IDs after a server restart. Recheck inside the command that acts on
+  // the pane, including the server PID. Only validated IDs, generated buffer names and fixed commands enter it.
+  private guardedArgs(target: TmuxProcessCarrier, command: string): string[] {
+    const observed = '#{pid}.#{pane_pid}.#{session_name}.#{session_id}.#{pane_id}.#{pane_dead}'
+    const expected = [target.server_pid, target.pane_pid, target.session_name, target.session_id, target.pane_id, Number(target.dead)].join('.')
+    return ['-N', 'if-shell', '-F', '-t', target.pane_id, '#{==:' + observed + ',' + expected + '}',
+      command, 'display-message -p ' + CARRIER_CHANGED]
+  }
+
+  private async guarded(target: TmuxProcessCarrier, command: string): Promise<string> {
+    const { stdout } = await this.run(this.guardedArgs(target, command), true)
+    if (stdout.trim() === CARRIER_CHANGED) throw this.invalidCarrier()
+    return stdout
+  }
+
+  private async paneField(name: string, field: string): Promise<string | null> {
+    const target = await this.original?.(name)
+    if (target === null) return null
+    if (target) {
+      const result = await this.guarded(target, "display-message -p -t " + target.pane_id + " '#{" + field + "}'")
+      return result.trim() || null
+    }
     try {
-      // tmux 对不存在的 target 也会以 exit 0 返回空输出(不抛错),所以用是否有内容来判定,
-      // 而不是依赖 catch。
-      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_current_command}'])
-      const trimmed = stdout.trim()
-      return trimmed.length > 0 ? trimmed : null
+      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{' + field + '}'])
+      return stdout.trim() || null
     } catch {
       return null
     }
   }
 
+  async paneCommand(name: string): Promise<string | null> {
+    return this.paneField(name, 'pane_current_command')
+  }
+
   async panePipe(name: string): Promise<string | null> {
-    try {
-      const { stdout } = await this.run(['display-message', '-p', '-t', name, '#{pane_pipe}'])
-      const trimmed = stdout.trim()
-      return trimmed.length > 0 ? trimmed : null
-    } catch {
-      return null
-    }
+    return this.paneField(name, 'pane_pipe')
   }
 
   /** No prefix selection, full-server enumeration or terminal contents. Not stop/ownership proof. */
   async readProcessCarrier(name: string): Promise<TmuxProcessCarrier> {
-    const invalid = () => Object.assign(new Error('执行器tmux载体无法唯一核验，已保留维护保护。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
-    if (!/^crabot-w-[A-Za-z0-9_-]+$/.test(name)) throw invalid()
-    const format = '#{session_name}\t#{session_id}\t#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{pid}'
-    const { stdout } = await this.run(['list-panes', '-s', '-t', '=' + name, '-F', format])
+    if (!/^crabot-w-[A-Za-z0-9_-]+$/.test(name)) throw this.invalidCarrier()
+    const { stdout } = await this.run(['list-panes', '-s', '-t', '=' + name, '-F', CARRIER_FORMAT])
+    return this.parseProcessCarrier(name, stdout)
+  }
+
+  private invalidCarrier(): Error {
+    return Object.assign(new Error('执行器tmux载体无法唯一核验，已保留维护保护。'), { code: 'WORKER_CARRIER_UNVERIFIED' })
+  }
+
+  private parseProcessCarrier(name: string, stdout: string): TmuxProcessCarrier {
     const lines = stdout.replace(/\r?\n$/, '').split(/\r?\n/)
-    if (lines.length !== 1) throw invalid()
-    const fields = lines[0].split('\t')
+    if (lines.length !== 1) throw this.invalidCarrier()
+    const fields = lines[0].split('|')
     const pid = (value: string) => /^[1-9][0-9]*$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) <= 2147483647
     if (fields.length !== 6 || fields[0] !== name || !/^\$[0-9]+$/.test(fields[1]) || !/^%[0-9]+$/.test(fields[2])
-      || !pid(fields[3]) || !['0', '1'].includes(fields[4]) || !pid(fields[5])) throw invalid()
+      || !pid(fields[3]) || !['0', '1'].includes(fields[4]) || !pid(fields[5])) throw this.invalidCarrier()
     return Object.freeze({ session_name: name, session_id: fields[1], pane_id: fields[2], pane_pid: Number(fields[3]),
       dead: fields[4] === '1', server_pid: Number(fields[5]) })
   }
@@ -314,6 +447,12 @@ exec ${spec.command}
   }
 
   async killSession(name: string): Promise<void> {
+    const target = await this.original?.(name)
+    if (target === null) return
+    if (target) {
+      await this.guarded(target, 'kill-pane -t ' + target.pane_id)
+      return
+    }
     try {
       await this.run(['kill-session', '-t', name])
     } catch {
@@ -322,17 +461,43 @@ exec ${spec.command}
   }
 
   private run(args: string[], cLocale = false): Promise<{ stdout: string; stderr: string }> {
-    return execFileAsync(this.tmuxBin, args, {
-      env: cLocale ? { ...buildChildEnv(), LC_ALL: 'C', LANG: 'C' } : buildChildEnv(),
+    const env = this.clientEnv(args[0] === '-N' && !!this.original)
+    return execFileAsync(this.tmuxBin, this.clientArgs(args), {
+      env: cLocale ? { ...env, LC_ALL: 'C', LANG: 'C' } : env,
       timeout: this.commandTimeoutMs,
       killSignal: 'SIGKILL',
     })
   }
 
+  private clientArgs(args: string[]): string[] {
+    return this.privateScope ? ['-f', '/dev/null', '-S', this.privateScope.socketPath, ...args] : args
+  }
+
+  private clientEnv(registered = false): Record<string, string> {
+    if (registered || currentWorkerLaunch()) {
+      // The first client can create a long-lived tmux server. Do not inherit the caller's execution environment.
+      const env: Record<string, string> = {}
+      for (const key of ['PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'TMUX_TMPDIR']) {
+        const value = process.env[key]
+        if (value !== undefined) env[key] = value
+      }
+      if (this.privateScope) env.LD_LIBRARY_PATH = this.privateScope.libraryPath
+      return env
+    }
+    return this.privateScope
+      ? buildChildEnv({ LD_LIBRARY_PATH: this.privateScope.libraryPath, TMUX: undefined, TMUX_PANE: undefined })
+      : buildChildEnv()
+  }
+
   /** `tmux load-buffer -b <name> -` 从 stdin 灌入内容,不把文本经过 shell 参数或临时文件。 */
-  private loadBufferFromStdin(bufferName: string, content: string): Promise<void> {
+  private loadBufferFromStdin(bufferName: string, content: string, target?: TmuxProcessCarrier): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn(this.tmuxBin, ['load-buffer', '-b', bufferName, '-'], { env: buildChildEnv() })
+      const args = target ? this.guardedArgs(target,
+        'load-buffer -b ' + bufferName + ' - ; paste-buffer -p -r -d -b ' + bufferName + ' -t ' + target.pane_id,
+      ) : ['load-buffer', '-b', bufferName, '-']
+      const child = spawn(this.tmuxBin, this.clientArgs(args), { env: this.clientEnv(!!target) })
+      let refused = false
+      if (target) child.stdout.on('data', () => { refused = true })
       let stderr = ''
       let settled = false
       let timer: ReturnType<typeof setTimeout>
@@ -352,8 +517,10 @@ exec ${spec.command}
         stderr += chunk.toString('utf-8')
       })
       child.on('error', (error) => finish(error))
+      child.stdin.on('error', (error) => finish(error))
       child.on('close', (code) => {
-        if (code === 0) finish()
+        if (refused) finish(this.invalidCarrier())
+        else if (code === 0) finish()
         else finish(new Error(`tmux load-buffer exited with code ${code}: ${stderr}`))
       })
       try {

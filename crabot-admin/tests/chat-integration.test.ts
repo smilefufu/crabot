@@ -4,7 +4,7 @@
  * 测试 WebSocket 连接、消息发送和 chat_callback 处理
  */
 
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import http from 'node:http'
 import * as fs from 'node:fs/promises'
 import { WebSocket } from 'ws'
@@ -48,6 +48,10 @@ describe('Admin Master Chat 集成测试', () => {
 
     // 启动模块
     await adminModule.start()
+    vi.spyOn(adminModule['rpcClient'], 'callModuleManagerSensitive').mockImplementation(async method => {
+      if (method !== 'verify_admin_chat_execution_ready') throw new Error(`Unexpected Module Manager RPC: ${method}`)
+      return { ready: true }
+    })
 
     // 获取 JWT Token
     const loginResponse = await fetch(`http://localhost:${webPort}/api/auth/login`, {
@@ -64,6 +68,7 @@ describe('Admin Master Chat 集成测试', () => {
     if (adminModule) {
       await adminModule.stop()
     }
+    vi.restoreAllMocks()
     if (dataDir) {
       await fs.rm(dataDir, { recursive: true, force: true })
     }

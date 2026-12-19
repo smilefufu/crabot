@@ -5,6 +5,7 @@ import { getWebClient } from '../services/api'
 import { useServerScope } from '../services/server-state'
 import { ProviderDrawerCreate } from './Providers/ProviderDrawerCreate'
 import { Modal } from '../components/Common/Modal'
+import { ExecutionProtectionNotice } from '../components/Layout/ExecutionProtectionNotice'
 import { Button } from '../components/Common/Button'
 import { Select } from '../components/Common/Select'
 import { CrabotLogo } from '../components/Common/CrabotLogo'
@@ -59,6 +60,7 @@ export function DesktopWelcome() {
     } finally { setSaving(false) }
   }, [client, providerId, chosen, saving, mustCheck, navigate])
   return <main className="desktop-welcome">
+    <ExecutionProtectionNotice />
     <section className="desktop-welcome-card">
       <div className="model-setup-brand"><CrabotLogo /><span><strong>CRABOT</strong><small>你的 AI 伙伴</small></span></div>
       <h1>{selectingModel ? '选择开始使用的模型' : '给伙伴接入一个模型服务'}</h1>

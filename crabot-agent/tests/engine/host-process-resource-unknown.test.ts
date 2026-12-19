@@ -2,10 +2,10 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { afterEach, expect, it, vi } from 'vitest'
 const calls = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }))
-vi.mock('node:child_process', () => calls)
+vi.mock('node:child_process', async importOriginal => ({ ...await importOriginal<typeof import('node:child_process')>(), ...calls }))
 vi.mock('../../src/core/runtime-env', () => ({ buildChildEnv: () => ({}) }))
 vi.mock('../../src/core/data-paths', () => ({ getDataRootDir: () => '/fixture/data' }))
-vi.mock('crabot-shared', () => ({ assertWorkspaceExecutionAllowed: () => {} }))
+vi.mock('crabot-shared', async importOriginal => ({ ...await importOriginal<typeof import('crabot-shared')>(), assertWorkspaceExecutionAllowed: () => {} }))
 import * as resources from '../../src/engine/tool-resource-scope'
 import { runHostProcess } from '../../src/engine/host-process'
 

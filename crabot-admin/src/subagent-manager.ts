@@ -85,14 +85,26 @@ const BUILTIN_OVERRIDABLE_FIELDS = [
   'system_only',
 ] as const
 
-function runtimeSubAgentEntries(entries: Map<string, SubAgentRegistryEntry>): unknown[] {
+// Frozen defaults used only to verify an unfinished configuration transaction from the previous release.
+const preGitRetirementMcp = new Map<string, string[]>([
+  ['builtin-code-planner', ['lsp', 'git']],
+  ['builtin-code-writer', ['lsp', 'git']],
+  ['builtin-research-collector', ['scrapling', 'lsp', 'git']],
+  ['builtin-goal-auditor', ['git']],
+  ['builtin-task-reviewer', ['lsp', 'git']],
+  ['builtin-spec-reviewer', ['git']],
+  ['builtin-code-quality-reviewer', ['lsp', 'git']],
+])
+
+function runtimeSubAgentEntries(entries: Map<string, SubAgentRegistryEntry>, savedGitMcpOverrides?: WeakSet<string[]>): unknown[] {
   return Array.from(entries.values()).filter((entry) => entry.enabled).map((entry) => JSON.parse(JSON.stringify({
     id: entry.id, name: entry.name, description: entry.description, when_to_use: entry.when_to_use,
     role: entry.role, workflow: entry.workflow, deliverables: entry.deliverables,
     verification: entry.verification,
     provider_id: entry.provider_id, model_id: entry.model_id, model_role: entry.model_role,
     builtin_capabilities: { ...entry.builtin_capabilities, crab_memory: false, crab_messaging: false },
-    allowed_mcp_server_ids: entry.allowed_mcp_server_ids,
+    allowed_mcp_server_ids: savedGitMcpOverrides && entry.is_builtin && !savedGitMcpOverrides.has(entry.allowed_mcp_server_ids)
+      ? preGitRetirementMcp.get(entry.id) ?? entry.allowed_mcp_server_ids : entry.allowed_mcp_server_ids,
     allowed_skill_ids: entry.allowed_skill_ids, max_turns: entry.max_turns, hook_preset: entry.hook_preset,
     system_only: entry.system_only,
   }))).sort((a: any, b: any) => a.id.localeCompare(b.id))
@@ -131,6 +143,9 @@ export class SubAgentManager {
   private mutationTail: Promise<void> = Promise.resolve()
   private needsLegacyRewrite = false
   private legacyBackupPath: string | null = null
+  // An unrelated edit copies the original array. Keep explicit saved grants/restrictions even if
+  // they now equal the new default. A newly edited array still follows normal sparse persistence.
+  private readonly savedGitMcpOverrides = new WeakSet<string[]>()
 
   constructor(dataDir: string, getBuiltinDefaults: () => SubAgentRegistryEntry[] = () => []) {
     this.filePath = path.join(dataDir, 'subagents.json')
@@ -185,8 +200,8 @@ export class SubAgentManager {
     }, apply, allowRuntimeNoop)
   }
 
-  runtimeSemanticEntries(): unknown[] {
-    return runtimeSubAgentEntries(this.entries)
+  runtimeSemanticEntries(beforeGitRetirement = false): unknown[] {
+    return runtimeSubAgentEntries(this.entries, beforeGitRetirement ? this.savedGitMcpOverrides : undefined)
   }
 
   semanticMigrationState(): { storage_version: number; legacy_rewrite_pending: boolean } {
@@ -249,6 +264,9 @@ export class SubAgentManager {
           this.entries.set(id, stored as unknown as SubAgentRegistryEntry)
           continue
         }
+        if (preGitRetirementMcp.has(id) && Array.isArray(stored.allowed_mcp_server_ids)) {
+          this.savedGitMcpOverrides.add(stored.allowed_mcp_server_ids)
+        }
         const merged = {
           ...codeDefault,
           ...stored,
@@ -304,7 +322,7 @@ export class SubAgentManager {
     for (const k of BUILTIN_OVERRIDABLE_FIELDS) {
       const v = (entry as unknown as Record<string, unknown>)[k]
       const d = (codeDefault as unknown as Record<string, unknown>)[k]
-      if (!isDeepEqual(v, d)) {
+      if (!isDeepEqual(v, d) || (k === 'allowed_mcp_server_ids' && this.savedGitMcpOverrides.has(entry.allowed_mcp_server_ids))) {
         out[k] = v
       }
     }
@@ -343,6 +361,9 @@ export class SubAgentManager {
     return this.serial(async () => {
       const exists = this.entries.has(entry.id)
       if (exists && onConflict === 'skip') return 'skipped'
+      if (entry.is_builtin && preGitRetirementMcp.has(entry.id) && Array.isArray(entry.allowed_mcp_server_ids)) {
+        this.savedGitMcpOverrides.add(entry.allowed_mcp_server_ids)
+      }
       const next = new Map(this.entries)
       next.set(entry.id, entry)
       if (exists && canonicalizeJson(this.runtimeSemanticEntries()) === canonicalizeJson(runtimeSubAgentEntries(next))) {

@@ -2,8 +2,12 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { promises as fs } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { McpConnector } from '../../src/agent/mcp-connector.js'
 import type { MCPServerConfig } from '../../src/types.js'
+
+const fixtureTransport = async (config: MCPServerConfig) =>
+  new StdioClientTransport({ command: config.command!, args: config.args, env: config.env })
 
 const STDIO_MCP_SCRIPT = `
 import fs from 'node:fs';
@@ -78,7 +82,7 @@ describe('Guard 3A: McpConnector.reconnectOne 真实多进程 stdio 单服务原
     const cfgA: MCPServerConfig = { name: 'healthy-a', transport: 'stdio', command: process.execPath, args: [scriptPath, 'A', envFileA] }
     const cfgB: MCPServerConfig = { name: 'target-b', transport: 'stdio', command: process.execPath, args: [scriptPath, 'B', envFileB] }
 
-    connector = await McpConnector.prepare([cfgA, cfgB])
+    connector = await McpConnector.prepare([cfgA, cfgB], fixtureTransport)
     const toolA1 = connector.getAllTools().find((t) => t.name === 'mcp__healthy-a__probe')!
     const toolB1 = connector.getAllTools().find((t) => t.name === 'mcp__target-b__probe')!
     const resA1 = JSON.parse((await toolA1.call({})).output)
@@ -115,7 +119,7 @@ describe('Guard 3A: McpConnector.reconnectOne 真实多进程 stdio 单服务原
 
     const cfgA: MCPServerConfig = { name: 'healthy-a', transport: 'stdio', command: process.execPath, args: [scriptPath, 'A', envFileA] }
     const cfgBGood: MCPServerConfig = { name: 'target-b', transport: 'stdio', command: process.execPath, args: [scriptPath, 'B'] }
-    connector = await McpConnector.prepare([cfgA, cfgBGood])
+    connector = await McpConnector.prepare([cfgA, cfgBGood], fixtureTransport)
 
     const resAInitial = JSON.parse((await connector.getAllTools().find((t) => t.name === 'mcp__healthy-a__probe')!.call({})).output)
 

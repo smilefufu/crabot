@@ -179,14 +179,8 @@ registerInternalHandler('skill-dir-fence', async (input, _context) => {
 })
 
 // --- Built-in: git-write-fence ---
-// 拦截 subagent 通过 git MCP 发起的写操作（commit / branch / stash）。
-// 背景：lsp/git 等内置 MCP 现按 allowed_mcp_server_ids 开放给 subagent（如 code_writer / reviewer）；
-// git server 把只读（status/diff/log）和写（commit/branch/stash）捆在同一个 server，白名单粒度到 server 级，
-// 一旦开 git 就连写工具一起开。subagent 是受限执行体/审查体，提交归 main worker / CLI，不该自己 commit。
-// 该 fence 只在 subagent hook 装配里按 'git' ∈ allowed_mcp_server_ids 注入（见 defaults.createSubAgentHookRegistry），
-// 不影响 main worker 的 git 全权限。
-// 哪些工具被拦由 matcher 单点决定（见 defaults.createGitWriteFenceHook 的 mcp__git__(commit|branch|stash) 正则）：
-// 命中即调本 handler、即 block；handler 不再重复枚举工具名，避免两处清单漂移。
+// 内置 Git 服务退役后，明确获准使用同名自定义服务的 subagent 仍受原写入限制。
+// 具体工具名由 defaults.createGitWriteFenceHook 的 matcher 统一判断。
 registerInternalHandler('git-write-fence', async () => ({
   action: 'block',
   message:

@@ -105,6 +105,15 @@ export function createExecutionCapabilitiesTool(deps: ToolFaceDeps): ToolDefinit
           memory_scopes: permissions?.memory_scopes ?? null, explanations: TOOL_ENTRY_EXPLANATIONS, memory_enforcement: 'unverified',
         })
         const entries = entriesFor(principal)
+        const eligible = args.worker_id ? [] : entries.filter(entry =>
+          entry.impl !== 'builtin' && entry.ready === true && entry.admission.status === 'allowed')
+        if (eligible.length && await deps.harness.personalExternalWorkersFull().catch(() => false)) {
+          for (const entry of eligible) {
+            entry.observation = { ...entry.observation, constraints: [
+              ...entry.observation.constraints, '本实例三个外部工具名额已满。指定外部工具或必须用它时请等待，已登记工作仍沿用原工具。',
+            ] }
+          }
+        }
         const result: ExecutionCapabilities = {
           schema_version: 1,
           ...(request ? { request } : {}),

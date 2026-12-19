@@ -172,6 +172,7 @@ export interface ManagerRegistryDeps {
   /** Once true, no new wake may create or enqueue work for a Manager episode. */
   readonly isClosing?: () => boolean
   readonly assertExecutionAdmission?: () => void
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   /** 仅用于计算当前事项期限，不缓存或注入任务板正文。 */
   readonly readCurrentWorkboard: (key: ManagerKey) => Promise<ManagerWorkboard>
   /** 人类消息渲染的时区(见 `ManagerLoopDeps.timezone`);不注入则退回 `resolveTimezone(undefined)`。 */
@@ -275,6 +276,7 @@ export interface ManagerRegistryDeps {
   readonly traceWriter?: import('./trace-types.js').ManagerTraceWriter
   /** P6-A §3.2：episode 消费后结算未 claim 的 Admin Chat request IDs。 */
   readonly onAdminChatWakeConsumed?: (key: ManagerKey, requestIds: string[]) => void
+  readonly onAdminChatWakeProtectionBlocked?: (key: ManagerKey, requestIds: string[]) => Promise<void>
   /** 仅在任务板系统输入实际被成功 episode 消费后结算其持久化 notice。 */
   readonly onWorkboardAdminUpdateConsumed?: (key: ManagerKey, noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
   /** Stable system prompt profile material. */
@@ -473,6 +475,7 @@ export class ManagerRegistry {
 
     const currentSchedulePermissions = new WeakMap<WakeEvent, ResolvedPermissions | undefined>()
     const loopDeps: ManagerLoopDeps = {
+      assertExecutionProtectionReady: this.deps.assertExecutionProtectionReady,
       key,
       voiceOutput: this.deps.voiceOutputFor?.(key),
       onSuccessfulVoiceReply: target => {
@@ -558,6 +561,9 @@ export class ManagerRegistry {
       traceWriter: this.deps.traceWriter,
       onAdminChatWakeConsumed: this.deps.onAdminChatWakeConsumed
         ? (ids) => this.deps.onAdminChatWakeConsumed!(key, ids)
+        : undefined,
+      onAdminChatWakeProtectionBlocked: this.deps.onAdminChatWakeProtectionBlocked
+        ? (ids) => this.deps.onAdminChatWakeProtectionBlocked!(key, ids)
         : undefined,
       onWorkboardAdminUpdateConsumed: this.deps.onWorkboardAdminUpdateConsumed
         ? (revisions) => this.deps.onWorkboardAdminUpdateConsumed!(key, revisions)
@@ -684,6 +690,9 @@ export class ManagerRegistry {
       // 进入当前 Manager mailbox」同样涵盖人类消息。
       const loop = this.getOrCreate(key)
       await loop.prepareHumanWake({ ...envelope, wake: event })
+      if (correlation?.admin_chat_request_ids?.length && this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
+        await this.assertWakeProtection()
+      }
       if (this.isEpisodeActive(key) && loop.acceptsWakeDuringEpisode(event)) {
         // 同步入队(check 与 push 之间无 await,与 routeWorkerEvent 同构原子):
         // 提交延后到当前 episode 收尾临界区,由 settle hook 拿真实处理结果。
@@ -975,7 +984,7 @@ export class ManagerRegistry {
       this.activeEpisodes.set(key, (this.activeEpisodes.get(key) ?? 0) + 1)
       let result: EpisodeResult | undefined
       const completion = loop.wakeUpPrepared(async () => {
-        this.assertWakeAdmission()
+        await this.assertWakeProtection()
         if (this.deps.beforeWake) await this.deps.beforeWake(key, admittedEnvelope)
         this.assertWakeAdmission()
         const refreshed = await this.authorizeSchedule({
@@ -983,6 +992,7 @@ export class ManagerRegistry {
           creatorFriendId: p.creatorFriendId,
           isBuiltin: p.isBuiltin,
         })
+        await this.assertWakeProtection()
         return {
           ...admittedEnvelope,
           wake: { ...admittedEnvelope.wake, principalPermissions: refreshed },
@@ -1245,10 +1255,11 @@ export class ManagerRegistry {
     let loop!: ManagerLoop
     try {
       if (!recovery && (this.pendingResumes.has(key) || this.resumeTasks.has(key))) await this.resumeBeforeWake(key, envelope)
-      this.assertWakeAdmission()
+      await this.assertWakeProtection()
       if (this.deps.beforeWake) await this.deps.beforeWake(key, envelope)
       this.assertWakeAdmission()
       if (shouldAdmit && !await shouldAdmit()) return undefined
+      await this.assertWakeProtection()
       if (admissionGuard && !admissionGuard()) return undefined
       loop = this.getOrCreate(key)
       this.activeEpisodes.set(key, (this.activeEpisodes.get(key) ?? 0) + 1)
@@ -1579,6 +1590,12 @@ export class ManagerRegistry {
   private assertWakeAdmission(): void {
     if (this.disposed || this.deps.isClosing?.()) throw new Error('AGENT_SHUTTING_DOWN')
     this.deps.assertExecutionAdmission?.()
+  }
+
+  private async assertWakeProtection(): Promise<void> {
+    this.assertWakeAdmission()
+    await this.deps.assertExecutionProtectionReady?.()
+    this.assertWakeAdmission()
   }
 
   private hasWakePreparation(key: ManagerKey): boolean {

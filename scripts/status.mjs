@@ -37,9 +37,10 @@ const ENDPOINTS = {
 }
 
 // 受管实例以真实运行身份判定；模块 RPC 可达性单独报告，不能把暂时不可达当成停机。
-let modules = null, running = false, privateControl = false
+let modules = null, running = false, privateControl = false, observedState
 try {
   const instance = inspectInstance(DATA_DIR)
+  observedState = instance.state
   if (instance.state === 'legacy') {
     // Read-only compatibility; this is not an ownership proof and cannot authorize takeover/stop.
     modules = await probeMmModules(19000 + OFFSET)
@@ -112,11 +113,16 @@ if (running && modules) {
     const pidStr = m.pid ? `pid ${m.pid}` : ''
     console.log(`  ${(m.id ?? m.module_id ?? '?').padEnd(17)} ${status.padEnd(10)} ${pidStr}`)
   }
-  console.log()
+} else if (running) {
+  console.log('  ' + c.dim('Modules: instance is running; module status is temporarily unavailable'))
+} else if (observedState === 'stopped') {
+  console.log('  ' + c.dim('Modules: instance not running'))
+} else if (observedState === 'starting') {
+  console.log('  实例正在启动。请稍后运行 crabot status。')
 } else {
-  console.log('  ' + c.dim(running ? 'Modules: instance is running; module status is temporarily unavailable' : 'Modules: instance not running'))
-  console.log()
+  console.log('  无法核验实例是否在运行。请保留运行记录，从原安装重试 crabot status。')
 }
+console.log()
 if (hasLogs) {
   console.log('  ' + c.bold('Logs'))
   console.log('  ' + '─'.repeat(54))

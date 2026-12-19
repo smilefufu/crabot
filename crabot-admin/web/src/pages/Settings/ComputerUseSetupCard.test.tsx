@@ -14,6 +14,17 @@ beforeEach(() => { vi.clearAllMocks(); vi.mocked(computerUseService.status).mock
 afterEach(() => { vi.useRealTimers() })
 const show = () => render(<MemoryRouter><ComputerUseSetupCard /></MemoryRouter>)
 describe('guided desktop setup UI', () => {
+  it('explains a missing instance desktop and blocks host setup even with an active GUI session', async () => {
+    vi.mocked(computerUseService.status).mockResolvedValue({ ...status, host: { ...status.host, platform: 'linux' },
+      reason: 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED', app_path: undefined })
+    show()
+    expect(await screen.findByText('已启用 · 缺少受管桌面')).toBeTruthy()
+    expect(screen.getByText(/请管理员在「执行保护」中检查本实例状态/)).toBeTruthy()
+    expect(screen.queryByText(/运行 CRABOT 的电脑/)).toBeNull()
+    expect((screen.getByRole('button', { name: '设置桌面控制' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((screen.getByRole('button', { name: '重新检查' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(computerUseService.start).not.toHaveBeenCalled()
+  })
   it('explains a failed native check even when an old report has no reason field', async () => {
     vi.mocked(computerUseService.status).mockResolvedValue({ ...status, permissions: { accessibility: 'granted', screen_recording: 'granted' },
       runtime: { state: 'ready', checks: [{ name: 'ax_capability', status: 'fail' }] } })

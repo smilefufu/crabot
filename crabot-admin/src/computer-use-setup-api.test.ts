@@ -46,6 +46,14 @@ describe('desktop setup human API boundary', () => {
     expect((await call('POST', token(), { action: 'reveal_app' })).status).toBe(200)
     expect(setup.reveal).toHaveBeenCalledTimes(1)
   })
+  it('returns a conflict with the fixed reason for a required managed desktop', async () => {
+    const { call, setup } = await fixture()
+    const reason = 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED'
+    setup.start.mockRejectedValue(new Error(reason))
+    setup.reveal.mockRejectedValue(new Error(reason))
+    await expect(call('POST')).resolves.toEqual({ status: 409, body: { error: reason } })
+    await expect(call('POST', token(), { action: 'reveal_app' })).resolves.toEqual({ status: 409, body: { error: reason } })
+  })
   it('does not accept caller-supplied paths, tools, prompts or foreign cancellation', async () => {
     const { call, setup } = await fixture()
     for (const body of [{ root: '/foreign' }, { action: 'grant' }, { prompt: true }, { tool: 'click' }]) {

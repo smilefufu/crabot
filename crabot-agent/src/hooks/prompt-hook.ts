@@ -10,6 +10,7 @@ const SYSTEM_PROMPT =
   'Do not include any text outside the JSON object.'
 
 export interface RunPromptHookParams {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly prompt: string
   readonly input: HookInput
   readonly adapter: LLMAdapter
@@ -25,6 +26,7 @@ export async function runPromptHook(params: RunPromptHookParams): Promise<HookRe
   const messages = [createUserMessage(resolvedPrompt)]
 
   const response = await callNonStreaming(adapter, {
+    assertExecutionProtectionReady: params.assertExecutionProtectionReady,
     messages,
     systemPrompt: SYSTEM_PROMPT,
     tools: [],

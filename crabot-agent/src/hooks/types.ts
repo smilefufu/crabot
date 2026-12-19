@@ -49,6 +49,7 @@ export type ContentReviewer = (params: {
 }) => Promise<ReviewResult>
 
 export interface InternalHandlerContext {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly workingDirectory: string
   readonly lspManager?: LspManagerLike
   /** 当前消息发起人是否 master（master 短路免审核） */
@@ -74,6 +75,7 @@ export type InternalHandler = (
 ) => Promise<HookResult>
 
 export interface HookExecutorContext {
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly workingDirectory: string
   readonly lspManager?: LspManagerLike
   readonly adapter?: import('../engine/llm-adapter-types.js').LLMAdapter

@@ -1,5 +1,5 @@
 import { verifyWorkspaceRecoveryAdmin } from './workspace-recovery-auth.js'
-import { assertWorkspaceExecutionAllowed, workspaceMaintenancePending } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, isExecutionProtectionStatus, workspaceMaintenancePending } from 'crabot-shared'
 import { createWorkspaceFinalizationWeb } from './workspace-finalization-web.js'
 import { createWorkspaceRecoveryFinalizationWeb } from './workspace-recovery-finalization-web.js'
 import { createWorkspaceInterruptedFinalizationWeb } from './workspace-interrupted-finalization-web.js'
@@ -13,6 +13,9 @@ import { resolveManagedMcpConfig } from './managed-mcp-runtime.js'
 import type { ConversationRequestSource } from 'crabot-shared'
 import type { VerifyMemoryAccessResult, VerifyMemoryRequestAccessResult } from 'crabot-shared'
 import { adminWebTransport } from './admin-web-transport.js'
+import { ManagedDesktopWeb } from './managed-desktop-web.js'
+import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable,
+  type VerifyAdminChatExecutionReadyParams, type VerifyAdminChatExecutionReadyResult } from 'crabot-shared'
 import { parseChatMultipartMetadata } from 'crabot-client'
 import { correlateHttpRequest } from './http-diagnostics.js'
 import { DesktopSessions, type DesktopClaims } from './desktop-session.js'
@@ -36,6 +39,7 @@ import { createReadStream, createWriteStream } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
+import { isDeepStrictEqual } from 'node:util'
 import yaml from 'js-yaml'
 import { buildBackupOverview } from './openclaw-import/build-overview.js'
 import { runImport, type ImportSelections } from './openclaw-import/run-import.js'
@@ -82,6 +86,8 @@ import { canonicalizeJson,
   type MaskedMCPServerView,
   type MaskedSkillDetailView,
   type MaskedSkillView,
+  type AgentMcpCallStatusResult,
+  type McpCallStatusResult,
   type McpRestartResult,
   type ReconnectMcpServerParams,
   type ReconnectMcpServerResult,
@@ -92,7 +98,7 @@ import { canonicalizeJson,
   proxyManager,
   ProxyManager,
   type ProxyConfig,
-  type RpcHandlerContext,
+  type RpcHandlerContext, type ResolvedModule,
   type MemoryDataRpcMethod,
   RpcError,
   RpcCallError,
@@ -308,6 +314,7 @@ import { SubAgentManager, resolveSubAgentModel } from './subagent-manager.js'
 import { getPresetVendors, initVendorRegistry } from './vendor-registry.js'
 import { Cron } from 'croner'
 import { ScheduleEngine } from './schedule-engine.js'
+import { renderScheduleInstruction } from './schedule-instruction.js'
 import {
   collectDialogObjectChannelSessions,
   extractChannelIdentityFromPrivateSession,
@@ -535,6 +542,18 @@ function normalizeSceneProfileTextField(
  */
 const CRABOT_HOME = process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..')
 
+// Mirror Core's protected startup selection. Management must work even when the sandbox cannot report ready.
+function usesFixedModuleEnvironment(moduleId: string): boolean {
+  if (moduleId === 'crabot-agent') return true
+  if (moduleId !== 'admin-web') return false
+  const root = path.resolve(__dirname, '../..')
+  const installation = require('../../scripts/lib/cli-location.cjs').assertSelectedCli(root)
+  if (require('../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(installation)) return true
+  if (installation) return installation.scope === 'user' || installation.scope === 'desktop'
+  if (process.platform === 'darwin') return Boolean(require('../../scripts/lib/mac-app-binding.cjs').macAppPathForCore(root))
+  return process.platform === 'linux' && Boolean(require('../../scripts/lib/ubuntu-app-binding.cjs').ubuntuAppForCore(root))
+}
+
 /**
  * admin-web 伪 channel 的 id（spec 2026-06-10-master-chat-redesign §4）：manager 的
  * `send_message` 与 worker 的结果回报都经它路由回聊天界面。任务状态卡的归属判据。
@@ -754,6 +773,7 @@ export class AdminModule extends ModuleBase {
   private cutoverRetryStopped = false
   private webServer: NetServer | null = null
   private closeWebTransport?: () => void
+  private managedDesktopWeb?: ManagedDesktopWeb
   private voiceFingerprint?: string
   private voiceGateway!: VoiceGateway
   private jwtSecret: string = ''
@@ -880,6 +900,7 @@ export class AdminModule extends ModuleBase {
       execution: async () => WorkspaceExecutionInventorySchema.parse(await this.callAgentRpc('get_workspace_execution_admin', {})) })
     this.configMutationCoordinator = new CoreAgentConfigMutationCoordinator(this.adminConfig.data_dir, {
       readSemanticSnapshot: () => this.readCoreAgentSemanticSnapshot(),
+      readBeforeGitRetirement: () => this.readCoreAgentSemanticSnapshot(true),
       // Initial/upgrade seeding may commit multiple serialized source changes before Admin has
       // registered. Deferring network publication must not block the next local startup mutation;
       // the latest revision is published explicitly after activation.
@@ -1409,6 +1430,14 @@ export class AdminModule extends ModuleBase {
       this.jwtSecret,
       token => this.verifyHumanToken(token),
       this.mediaStore!,
+      async () => {
+        const result = await this.rpcClient.callModuleManagerSensitive<VerifyAdminChatExecutionReadyParams, VerifyAdminChatExecutionReadyResult>(
+          'verify_admin_chat_execution_ready', {}, this.config.moduleId, { timeoutMs: 4000 },
+        )
+        if (!result || Object.keys(result).join(',') !== 'ready' || result.ready !== true) {
+          throw new RpcError('SERVICE_UNAVAILABLE', 'Admin Chat execution readiness could not be verified')
+        }
+      },
     )
     this.chatManager.setOnChatSessionReady(() => {
       void (async () => {
@@ -1443,10 +1472,8 @@ export class AdminModule extends ModuleBase {
         console.error('[Admin] worker implementation bootstrap failed (will retry on next start):',
           error instanceof Error ? error.message : String(error))
       }
-      const allSchedules = Array.from(this.schedules.values())
-      this.scheduleEngine.startAll(allSchedules)
-      console.log(`[Admin] ScheduleEngine started with ${allSchedules.filter(s => s.enabled).length} active schedules`)
       this.cutoverActivated = true
+      this.startSchedules()
     }
 
     // 启动 Web 服务器
@@ -1507,7 +1534,6 @@ export class AdminModule extends ModuleBase {
     // 停止 waiting_human 超时扫描器
     if (this.waitingHumanScanTimer) clearInterval(this.waitingHumanScanTimer)
 
-    // 停止调度引擎
     this.scheduleEngine.stop()
 
     // 保存数据
@@ -1522,6 +1548,7 @@ export class AdminModule extends ModuleBase {
     }
 
     // 停止 Web 服务器
+    this.managedDesktopWeb?.close()
     this.voiceGateway.close()
     this.closeWebTransport?.()
     if (this.webServer) {
@@ -1670,6 +1697,14 @@ export class AdminModule extends ModuleBase {
     let tls
     try { tls = await loadVoiceTls(this.adminConfig.data_dir); this.voiceFingerprint = tls.fingerprint }
     catch { console.warn('[Admin] Direct voice WSS is unavailable; HTTP/WS remain available') }
+    const managedDesktop = new ManagedDesktopWeb(async bearer => !!await this.verifyHumanToken(bearer), request => {
+      if (!this.cutoverActivated && request.operation !== 'status' && request.operation !== 'stop') {
+        throw new RpcError('NOT_READY', 'Execution is unavailable')
+      }
+      const timeoutMs = request.operation === 'stop' ? 60_000 : request.operation === 'open_view' ? 15_000 : 5_000
+      return this.rpcClient.callModuleManagerSensitive('managed_desktop', request, this.config.moduleId, { timeoutMs })
+    })
+    this.managedDesktopWeb = managedDesktop
     const transport = adminWebTransport(tls, (req, res) => {
       this.handleWebRequest(req, res).catch((error) => {
         console.error('[Admin] Web request error:', error)
@@ -1679,6 +1714,7 @@ export class AdminModule extends ModuleBase {
     }, (req, socket, head) => {
       const handleAsync = async (): Promise<void> => {
         if (!this.cutoverActivated) { socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy(); return }
+        if (await managedDesktop.upgrade(req, socket, head)) return
         if (await this.voiceGateway.upgrade(req, socket, head)) return
         if (this.chatManager) await this.chatManager.handleUpgrade(req, socket, head)
         else { socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n'); socket.destroy() }
@@ -1697,6 +1733,7 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleWebRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (await this.managedDesktopWeb?.http(req, res)) return
     // 设置 CORS 头
     res.setHeader('Access-Control-Allow-Origin', '*')
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
@@ -1712,6 +1749,10 @@ export class AdminModule extends ModuleBase {
     const url = new URL(req.url ?? '/', `http://localhost:${this.adminConfig.web_port}`)
     const pathname = url.pathname
     const workspaceRequest = pathname === '/api/workspaces' || pathname.startsWith('/api/workspaces/')
+    const executionProtectionRequest = pathname === '/api/execution-protection/status'
+    const mcpCallStatusRequest = pathname === '/api/mcp-servers/runtime/call-status'
+    const humanExecutionRequest = executionProtectionRequest || mcpCallStatusRequest
+    if (humanExecutionRequest) res.setHeader('Cache-Control', 'no-store')
     if (pathname.startsWith('/api/')) correlateHttpRequest(req, res)
     if (pathname === '/api/workspaces/relocation/recover' || /^\/api\/workspaces\/relocation\/jobs\/[^/]+\/recovery$/.test(pathname)) res.setHeader('Cache-Control', 'no-store')
     let agentCliAuth: AgentCliWebAuth | undefined
@@ -1741,7 +1782,7 @@ export class AdminModule extends ModuleBase {
 
       const basicPayload = verifyJwt(token, this.jwtSecret)
       if (basicPayload?.sub === 'agent-cli') {
-        if (workspaceRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        if (workspaceRequest || humanExecutionRequest) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
         try {
           agentCliAuth = await this.authorizeAgentCliRequest(basicPayload, req.method, pathname)
         } catch (error) {
@@ -1771,13 +1812,15 @@ export class AdminModule extends ModuleBase {
         }
         return
         }
-        if ((pathname.startsWith('/api/chat/') || workspaceRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
+        if ((pathname.startsWith('/api/chat/') || workspaceRequest || humanExecutionRequest) && (payload.sub !== 'admin' || payload.agent_cli)) {
           sendJson(res, 403, { error: 'Human Admin credential required' })
           return
         }
       }
     }
 
+    if (executionProtectionRequest) return this.handleExecutionProtectionStatusHttp(req, res, url)
+    if (mcpCallStatusRequest) return this.handleMcpCallStatusHttp(req, res, url)
     const route = () => this.routeWebRequest(req, res, url, agentCliAuth, onboardingHuman)
     if (requiresWorkspaceWebAdmission(req.method, pathname)) return this.withWorkspaceWebAccess(res, route)
     return route()
@@ -3443,6 +3486,63 @@ export class AdminModule extends ModuleBase {
       res.writeHead(500)
       res.end(JSON.stringify({ error: 'Internal server error' }))
     }
+  }
+
+  private async handleExecutionProtectionStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '执行保护状态仅支持读取。' })
+      return
+    }
+    if (url.search) {
+      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '执行保护状态读取无需查询参数。' })
+      return
+    }
+    const status = await this.readExecutionProtectionStatus()
+    if (status) {
+      sendJson(res, 200, status)
+      return
+    }
+    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前执行保护状态暂无法核验。' })
+  }
+
+  private async readExecutionProtectionStatus() {
+    try {
+      const status = await this.rpcClient.callModuleManagerSensitive('get_execution_protection_status', {}, this.config.moduleId, { timeoutMs: 4000 })
+      return isExecutionProtectionStatus(status) ? status : undefined
+    } catch { return undefined }
+  }
+
+  private async handleMcpCallStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    if (req.method !== 'GET') {
+      res.setHeader('Allow', 'GET')
+      sendJson(res, 405, { code: 'METHOD_NOT_ALLOWED', message: '工具调用状态仅支持读取。' })
+      return
+    }
+    if (url.search) {
+      sendJson(res, 400, { code: 'INVALID_PARAMS', message: '工具调用状态读取无需查询参数。' })
+      return
+    }
+    try {
+      const port = await this.ensureAgentPort()
+      if (!port) throw new Error('Unavailable')
+      const result = await this.rpcClient.callSensitive<Record<string, never>, AgentMcpCallStatusResult>(
+        port, 'get_mcp_call_admission_status', {}, this.config.moduleId, { timeoutMs: 4000 })
+      const revision = (await this.configMutationCoordinator.current())?.revision
+      if (result && typeof result === 'object' && Object.keys(result).sort().join(',') === 'config_revision,paused_server_names'
+        && Number.isSafeInteger(result.config_revision) && result.config_revision >= 0 && result.config_revision === revision
+        && Array.isArray(result.paused_server_names) && result.paused_server_names.length <= 32
+        && result.paused_server_names.every(name => typeof name === 'string' && name.length > 0 && name.length <= 128
+          && name.trim() === name && !/[\u0000-\u001f\u007f]/u.test(name))) {
+        const paused = new Set(result.paused_server_names)
+        const response: McpCallStatusResult = {
+          paused_server_ids: this.mcpServerManager.list().filter(entry => entry.enabled && paused.has(entry.name)).map(entry => entry.id),
+        }
+        sendJson(res, 200, response)
+        return
+      }
+    } catch { this.agentPort = 0 }
+    sendJson(res, 503, { code: 'SERVICE_UNAVAILABLE', message: '当前工具调用状态暂无法核验。' })
   }
 
   private async handleWorkspaceRelocationStatusHttp(req: IncomingMessage, res: ServerResponse, url: URL, intentId?: string): Promise<void> {
@@ -5243,16 +5343,44 @@ export class AdminModule extends ModuleBase {
     if (!this.cutoverActivated) throw Object.assign(new Error('Core Agent cutover is incomplete'), { code: 'ADMIN_CORE_AGENT_CUTOVER_INCOMPLETE' })
   }
 
+  private ordinaryChannelDecision<T extends ChannelMessageRef>(channel: ModuleId, message: T) {
+    const { platform_user_id: sender, platform_display_name: name } = message.sender
+    const friend = this.resolveFriendByChannelIdentity(channel, sender)
+    const body = normalizeSlash(message.content.text ?? '')
+    const control = (perform: () => Promise<boolean>) => ({ state: 'control', perform }) as const
+    if (CLAIM_COMMANDS.has(body)) {
+      if (message.session.type !== 'private') return { state: 'ignored' } as const
+      if (friend) return control(() => this.replyClaimHint(channel, message.session.session_id, sender, ALREADY_CLAIMED_HINT_TEXT))
+      return control(async () => {
+        await this.handleUpsertPendingMessage({ channel_id: channel, platform_user_id: sender, platform_display_name: name,
+          content_preview: body, intent: CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply', raw_message: message })
+        return true
+      })
+    }
+    if (friend?.permission === 'master') {
+      if (body.startsWith(GOAL_SHOW_PREFIX)) return control(() => this.handleGoalShowSlash(channel, message, body))
+      if (body.startsWith(GOAL_CLEAR_PREFIX)) return control(() => this.handleGoalClearSlash(channel, message, body))
+      if (body === GOAL_LIST_EXACT) return control(() => this.handleGoalListSlash(channel, message))
+      if (body === GOAL_SHOW_BARE || body === GOAL_CLEAR_BARE) return control(() => this.handleGoalSlashMissingId(channel, message, body))
+    }
+    if (friend) return { state: 'authorized', message: { ...message, sender: { ...message.sender, friend_id: friend.id } }, friend } as const
+    if (message.session.type === 'private') return this.isChannelClaimed(channel)
+      ? { state: 'ignored' } as const : control(() => this.replyClaimHint(channel, message.session.session_id, sender, UNCLAIMED_HINT_TEXT))
+    const now = generateTimestamp()
+    const guest: Friend = {
+      id: `guest:${channel}:${sender}` as FriendId, display_name: name || sender, permission: 'normal',
+      channel_identities: [{ channel_id: channel, platform_user_id: sender, platform_display_name: name || sender }],
+      created_at: now, updated_at: now,
+    }
+    return { state: 'authorized', message, friend: guest } as const
+  }
+
+
   private async handleChannelMessage(channelId: ModuleId, message: ChannelMessageRef, crabDisplayName?: string, crabSelfHandle?: string): Promise<void> {
     if (!this.cutoverActivated) {
       console.warn(`[Admin] dropping channel message during management-only cutover: channel=${channelId}, sender=${message.sender.platform_user_id}`)
       return
     }
-    const { platform_user_id, platform_display_name } = message.sender
-    const friend = this.resolveFriendByChannelIdentity(channelId, platform_user_id)
-
-    console.log(`[Admin] 📩 handleChannelMessage: channel=${channelId}, sender=${platform_user_id} (${platform_display_name}), friend=${friend ? friend.id : 'NOT_FOUND'}, sessionType=${message.session.type}`)
-
     // 群聊：master 不在场直接丢弃
     if (message.session.type !== 'private') {
       const masterInGroup = await this.checkMasterInSession(channelId, message.session.session_id)
@@ -5280,91 +5408,11 @@ export class AdminModule extends ModuleBase {
       return
     }
 
-    // 认主类指令在 admin 层完整处理：不放行到 agent，避免 agent 看到指令字面后鹦鹉学舌。
-    // 已知 friend 发命令属于无意义/误触，回固定话术；未知发信人按现有 pending 队列流程。
-    // 用 normalizeSlash 而非裸 trim：IM/复制粘贴常在 slash 词尾带零宽字符，
-    // 裸 trim 去不掉，会让 "/认主" 精确匹配失败、漏到 dispatcher 触发无谓 LLM 调用。
-    const body = normalizeSlash(message.content.text ?? '')
-    if (CLAIM_COMMANDS.has(body)) {
-      if (message.session.type !== 'private') {
-        // 群聊里发命令现在没有特别语义，直接静默丢弃
-        console.log(`[Admin] ⚠️ Claim command in group session dropped: ${body} from ${platform_user_id} on ${channelId}`)
-        return
-      }
-      if (friend) {
-        console.log(`[Admin] ⚠️ Claim command from known friend ${friend.id} (${platform_user_id}) intercepted; replying with already-claimed hint`)
-        await this.replyClaimHint(channelId, message.session.session_id, platform_user_id, ALREADY_CLAIMED_HINT_TEXT)
-        return
-      }
-      const intent: 'pair' | 'apply' = CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply'
-      await this.handleUpsertPendingMessage({
-        channel_id: channelId,
-        platform_user_id,
-        platform_display_name,
-        content_preview: body,
-        intent,
-        raw_message: message,
-      })
-      console.log(`[Admin] Upserted pending message (${intent}) for unknown sender: ${platform_user_id} (${platform_display_name})`)
-      return
+    const decision = this.ordinaryChannelDecision(channelId, message)
+    if (decision.state === 'control') await decision.perform()
+    else if (decision.state === 'authorized') {
+      await this.publishMessageAuthorizedEvent(channelId, decision.message, decision.friend, crabDisplayName, crabSelfHandle)
     }
-
-    // === Goal slash 拦截（master 触发，私聊 + 群聊均支持） ===
-    // 仅已认主 master friend 可触发；其他人发同样字面视为普通消息走 dispatcher（默认下面的 publish 路径）
-    // 群聊里 slash 不拦截会被 attentionScheduler buffer 后 join 成普通文本，导致 dispatcher 无法确定性匹配
-    if (friend?.permission === 'master') {
-      if (body.startsWith(GOAL_SHOW_PREFIX)) {
-        await this.handleGoalShowSlash(channelId, message, body)
-        return
-      }
-      if (body.startsWith(GOAL_CLEAR_PREFIX)) {
-        await this.handleGoalClearSlash(channelId, message, body)
-        return
-      }
-      if (body === GOAL_LIST_EXACT) {
-        await this.handleGoalListSlash(channelId, message)
-        return
-      }
-      if (body === GOAL_SHOW_BARE || body === GOAL_CLEAR_BARE) {
-        await this.handleGoalSlashMissingId(channelId, message, body)
-        return
-      }
-    }
-
-    if (friend) {
-      // 已知 Friend：填充 friend_id，发出授权事件
-      const authorizedMessage: ChannelMessageRef = {
-        ...message,
-        sender: {
-          ...message.sender,
-          friend_id: friend.id,
-        },
-      }
-      await this.publishMessageAuthorizedEvent(channelId, authorizedMessage, friend, crabDisplayName, crabSelfHandle)
-      return
-    }
-
-    // 未知发信人
-    if (message.session.type !== 'private') {
-      const guestFriend: Friend = {
-        id: `guest:${channelId}:${platform_user_id}` as FriendId,
-        display_name: platform_display_name || platform_user_id,
-        permission: 'normal',
-        channel_identities: [{ channel_id: channelId, platform_user_id, platform_display_name: platform_display_name || platform_user_id }],
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      }
-      await this.publishMessageAuthorizedEvent(channelId, message, guestFriend, crabDisplayName, crabSelfHandle)
-      return
-    }
-
-    // 已认主 channel 上的陌生人静默丢弃，未认主 channel 才回引导话术
-    if (this.isChannelClaimed(channelId)) {
-      console.log(`[Admin] ⚠️ Private message from unknown sender dropped (channel already claimed): ${platform_user_id}, text="${(message.content.text ?? '').slice(0, 30)}"`)
-      return
-    }
-    console.log(`[Admin] ⚠️ Unknown private sender ${platform_user_id} on unclaimed channel; replying with onboarding hint`)
-    await this.replyClaimHint(channelId, message.session.session_id, platform_user_id, UNCLAIMED_HINT_TEXT)
   }
 
   private isChannelClaimed(channelId: ModuleId): boolean {
@@ -5386,11 +5434,11 @@ export class AdminModule extends ModuleBase {
     sessionId: string,
     platformUserId: string,
     text: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const key = `${channelId}:${platformUserId}`
     const now = Date.now()
     const last = this.claimHintReplies.get(key) ?? 0
-    if (now - last < AdminModule.CLAIM_HINT_TTL_MS) return
+    if (now - last < AdminModule.CLAIM_HINT_TTL_MS) return true
     this.evictStaleClaimHintEntries(now)
     this.claimHintReplies.set(key, now)
 
@@ -5398,9 +5446,9 @@ export class AdminModule extends ModuleBase {
       const modules = await this.rpcClient.resolve({ module_id: channelId }, this.config.moduleId)
       if (modules.length === 0) {
         console.warn(`[Admin] replyClaimHint: channel module ${channelId} not resolvable`)
-        return
+        return false
       }
-      await this.rpcClient.call(
+      const result = await this.rpcClient.call<unknown, { platform_message_id?: string; sent_at?: string }>(
         modules[0].port,
         'send_message',
         {
@@ -5409,8 +5457,10 @@ export class AdminModule extends ModuleBase {
         },
         this.config.moduleId,
       )
+      return Boolean(result?.platform_message_id && result.sent_at)
     } catch (err) {
       console.warn(`[Admin] replyClaimHint failed for ${channelId}/${platformUserId}:`, err)
+      return false
     }
   }
 
@@ -5690,9 +5740,10 @@ export class AdminModule extends ModuleBase {
       if (platformSessionId && expectedType) {
         try {
           const sessions = await this.listChannelSessions(channelId as ModuleId)
-          const match = sessions.find(
+          const matches = sessions.filter(
             (s) => s.platform_session_id === platformSessionId && s.type === expectedType,
           )
+          const match = matches[0]
           if (match) {
             return {
               session_id: match.id,
@@ -6023,7 +6074,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const input = body.slice(GOAL_SHOW_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
@@ -6046,7 +6097,7 @@ export class AdminModule extends ModuleBase {
           : formatGoalShowNoGoal(input, r.task)
       }
     }
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6057,7 +6108,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const input = body.slice(GOAL_CLEAR_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
@@ -6088,7 +6139,7 @@ export class AdminModule extends ModuleBase {
         }
       }
     }
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6098,13 +6149,13 @@ export class AdminModule extends ModuleBase {
   private async handleGoalListSlash(
     channelId: ModuleId,
     message: ChannelMessageRef,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
     const text = formatGoalListResponse(activeTasks)
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /** `/目标` 或 `/清除目标`（漏 id）的引导话术 */
@@ -6112,14 +6163,14 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     message: ChannelMessageRef,
     body: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const command = body === GOAL_SHOW_BARE ? '/目标' : '/清除目标'
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
     const text = formatMissingIdResponse(command, activeTasks)
-    await this.sendSlashResponse(channelId, message.session.session_id, text)
+    return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
@@ -6155,7 +6206,7 @@ export class AdminModule extends ModuleBase {
     channelId: ModuleId,
     sessionId: string,
     text: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const modules = await this.rpcClient.resolve(
         { module_id: channelId },
@@ -6163,16 +6214,18 @@ export class AdminModule extends ModuleBase {
       )
       if (modules.length === 0) {
         console.warn(`[Admin] sendSlashResponse: channel module ${channelId} not resolvable`)
-        return
+        return false
       }
-      await this.rpcClient.call(
+      const result = await this.rpcClient.call<unknown, { platform_message_id?: string; sent_at?: string }>(
         modules[0].port,
         'send_message',
         { session_id: sessionId, content: { type: 'text', text } },
         this.config.moduleId,
       )
+      return Boolean(result?.platform_message_id && result.sent_at)
     } catch (err) {
       console.warn(`[Admin] sendSlashResponse failed for ${channelId}:`, err)
+      return false
     }
   }
 
@@ -7061,6 +7114,10 @@ export class AdminModule extends ModuleBase {
     }
   }
 
+  private startSchedules(): void {
+    this.scheduleEngine.startAll(Array.from(this.schedules.values()))
+  }
+
   /**
    * ScheduleEngine 到点时调用的回调
    * 替换模板变量 → RPC 调 Agent `trigger_schedule` → 更新 Schedule 状态
@@ -7084,29 +7141,6 @@ export class AdminModule extends ModuleBase {
     const now = new Date()
     const triggerId = generateId()
 
-    // 替换模板变量
-    const replaceVars = (text: string): string =>
-      text
-        .replace(/\{\{date\}\}/g, now.toISOString().slice(0, 10))
-        .replace(/\{\{time\}\}/g, now.toTimeString().slice(0, 8))
-        .replace(/\{\{datetime\}\}/g, now.toISOString())
-        .replace(/\{\{schedule_name\}\}/g, schedule.name)
-        .replace(/\{\{watermark\}\}/g, schedule.watermark ?? schedule.created_at)
-
-    const renderTemplateValue = (value: unknown): unknown => {
-      if (typeof value === 'string') return replaceVars(value)
-      if (Array.isArray(value)) return value.map(renderTemplateValue)
-      if (value && typeof value === 'object') {
-        return Object.fromEntries(
-          Object.entries(value as Record<string, unknown>).map(([key, nestedValue]) => [
-            key,
-            renderTemplateValue(nestedValue),
-          ]),
-        )
-      }
-      return value
-    }
-
     const template = schedule.task_template
     const targetSession = schedule.target_session ?? {
       channel_id: 'admin-web' as ModuleId,
@@ -7127,14 +7161,12 @@ export class AdminModule extends ModuleBase {
       const builtinDailyReflection = schedule.is_builtin === true
         && template?.type === 'daily_reflection'
       const retiredMemoryCurate = template?.type === 'memory_curate'
+      const instruction = renderScheduleInstruction(schedule, now)
       const payload = {
         schedule_id: schedule.id,
         trigger_id: triggerId,
         schedule_name: schedule.name,
-        ...(template ? {
-          title: replaceVars(template.title),
-          description: replaceVars(template.description ?? ''),
-        } : {}),
+        ...(instruction ? { title: instruction.title, description: instruction.description } : {}),
         target_session: targetSession,
         ...(schedule.creator_friend_id ? { creator_friend_id: schedule.creator_friend_id } : {}),
         ...(schedule.is_builtin ? { is_builtin: schedule.is_builtin } : {}),
@@ -7142,15 +7174,10 @@ export class AdminModule extends ModuleBase {
           task_type: template!.type,
         } : {}),
         ...(builtinDailyReflection ? { reflection_window: buildDailyReflectionWindow(schedule.watermark ?? schedule.created_at, now) } : {}),
-        ...(directMaintenance ? {
-          priority: template!.priority,
-          input: renderTemplateValue(template!.input) as Record<string, unknown> | undefined,
-          tags: template!.tags,
-        } : {}),
-        ...(!directMaintenance && template ? {
-          priority: template.priority,
-          input: renderTemplateValue(template.input) as Record<string, unknown> | undefined,
-          tags: template.tags,
+        ...(instruction ? {
+          priority: instruction.priority,
+          input: instruction.input,
+          tags: instruction.tags,
         } : {}),
         ...(schedule.script ? {
           script: {
@@ -8666,7 +8693,7 @@ export class AdminModule extends ModuleBase {
     // Open ingress before arming timers: an already-due one-shot must never fire into
     // the management-only gate and be lost.
     this.cutoverActivated = true
-    this.scheduleEngine.startAll(Array.from(this.schedules.values()))
+    this.startSchedules()
     this.cutoverRecoveryReason = null
   }
 
@@ -9039,6 +9066,7 @@ export class AdminModule extends ModuleBase {
   private desktopSetup(): ComputerUseSetup {
     if (!this.computerUseSetup) {
       const helper = require(path.join(CRABOT_HOME, 'scripts/lib/computer-use-setup.cjs'))
+      const { assertHostExecutionAllowed } = require(path.join(CRABOT_HOME, 'scripts/lib/system-host-execution.cjs'))
       this.computerUseSetup = new ComputerUseSetup({
         configuration: () => {
           const entry = this.mcpServerManager.list().find(server => server.name === 'computer-use')
@@ -9046,6 +9074,12 @@ export class AdminModule extends ModuleBase {
           return { enabled: entry?.enabled === true, standard,
             root: standard ? path.resolve(path.dirname(entry!.args![0]), '../../..') : CRABOT_HOME,
             key: crypto.createHash('sha256').update(JSON.stringify(entry ? { id: entry.id, enabled: entry.enabled, transport: entry.transport, command: entry.command, args: entry.args, env: entry.env } : null)).digest('hex') }
+        },
+        hostSetupAllowed: () => {
+          try {
+            assertHostExecutionAllowed(CRABOT_HOME)
+            return true
+          } catch { return false }
         },
         host: () => helper.describeHost(),
         runtime: async () => {
@@ -9097,7 +9131,9 @@ export class AdminModule extends ModuleBase {
         body.action === 'reveal_app' ? await setup.reveal() : await setup.start())
     } catch (error) {
       const reason = error instanceof Error && /^COMPUTER_USE_[A-Z_]+$/.test(error.message) ? error.message : 'COMPUTER_USE_SETUP_FAILED'
-      sendJson(res, reason === 'COMPUTER_USE_SETUP_CHANGED' || ['COMPUTER_USE_DISABLED', 'COMPUTER_USE_CUSTOM_BACKEND', 'COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED', 'COMPUTER_USE_PLATFORM_UNSUPPORTED'].includes(reason) ? 409 : 503, { error: reason })
+      const conflict = ['COMPUTER_USE_SETUP_CHANGED', 'COMPUTER_USE_DISABLED', 'COMPUTER_USE_CUSTOM_BACKEND',
+        'COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED', 'COMPUTER_USE_PLATFORM_UNSUPPORTED', 'COMPUTER_USE_MANAGED_DESKTOP_REQUIRED']
+      sendJson(res, conflict.includes(reason) ? 409 : 503, { error: reason })
     }
   }
 
@@ -10019,8 +10055,7 @@ export class AdminModule extends ModuleBase {
     id: string
   ): Promise<void> {
     try {
-      await this.channelManager.deleteInstance(id)
-      this.publishAdminEvent('admin.channel_instance_deleted', { instance_id: id })
+      await this.handleDeleteChannelInstance({ instance_id: id })
       res.writeHead(204)
       res.end()
     } catch (error) {
@@ -10394,7 +10429,7 @@ export class AdminModule extends ModuleBase {
     })
   }
 
-  private readCoreAgentSemanticSnapshot(): unknown {
+  private readCoreAgentSemanticSnapshot(beforeGitRetirement = false): unknown {
     const core = this.agentManager.getSemanticCoreConfig()
     const global = this.modelProviderManager.getGlobalConfig()
     const providers = this.modelProviderManager.listProviders()
@@ -10432,8 +10467,10 @@ export class AdminModule extends ModuleBase {
         observability_retention_days: global.observability_retention_days ?? 7,
       },
       providers,
-      mcp_servers: this.mcpServerManager.runtimeSemanticEntries(),
-      subagents: this.subAgentManager.runtimeSemanticEntries(),
+      // Keep new fingerprints distinct even if hiding Git happens to reproduce an old before/after value.
+      ...(beforeGitRetirement ? {} : { builtin_git_mcp_retired: true }),
+      mcp_servers: this.mcpServerManager.runtimeSemanticEntries(beforeGitRetirement),
+      subagents: this.subAgentManager.runtimeSemanticEntries(beforeGitRetirement),
       subagent_storage: this.subAgentManager.semanticMigrationState(),
       skills: this.skillManager.runtimeSemanticEntries(),
       skill_storage: this.skillManager.semanticMigrationState(),
@@ -10571,10 +10608,9 @@ export class AdminModule extends ModuleBase {
   private async handleStartModuleAdmin(params: {
     module_id: string
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
-    if (params.module_id !== 'crabot-agent') await this.channelManager.ensureInstanceDefinition(params.module_id)
-    const mergedConfig = params.module_id === 'crabot-agent'
-      ? undefined
-      : await this.resolveModuleStartEnv(params.module_id)
+    const fixed = usesFixedModuleEnvironment(params.module_id)
+    if (!fixed) await this.channelManager.ensureInstanceDefinition(params.module_id)
+    const mergedConfig = fixed ? undefined : await this.resolveModuleStartEnv(params.module_id)
 
     return this.rpcClient.callModuleManager('start_module', {
       module_id: params.module_id,
@@ -10596,10 +10632,9 @@ export class AdminModule extends ModuleBase {
     module_id: string
     force?: boolean
   }): Promise<{ status: 'accepted'; tracking_id: string }> {
-    if (params.module_id !== 'crabot-agent') await this.channelManager.ensureInstanceDefinition(params.module_id)
-    const env = params.module_id === 'crabot-agent'
-      ? undefined
-      : await this.resolveModuleStartEnv(params.module_id)
+    const fixed = usesFixedModuleEnvironment(params.module_id)
+    if (!fixed) await this.channelManager.ensureInstanceDefinition(params.module_id)
+    const env = fixed ? undefined : await this.resolveModuleStartEnv(params.module_id)
     return this.rpcClient.callModuleManager('restart_module', {
       module_id: params.module_id,
       force: params.force,
@@ -11109,10 +11144,7 @@ export class AdminModule extends ModuleBase {
   // Chat RPC 方法
   // ============================================================================
 
-  private async handleConsumeAdminChatAssertion(params: {
-    assertion: string
-    expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string }
-  }): Promise<{ consumed: true; expires_at: string }> {
+  private async handleConsumeAdminChatAssertion(params: Parameters<ChatManager['consumeAdminChatAssertion']>[0]): Promise<{ consumed: true; expires_at: string }> {
     if (!this.chatManager) throw new Error('chat not ready')
     return this.chatManager.consumeAdminChatAssertion(params)
   }
@@ -11325,6 +11357,14 @@ export class AdminModule extends ModuleBase {
       )
       sendJson(res, 200, result)
     } catch (err) {
+      if (isExecutionProtectionUnavailable(err)) {
+        sendJson(res, 503, { code: EXECUTION_PROTECTION_UNAVAILABLE, error: EXECUTION_PROTECTION_RETRY_MESSAGE })
+        return
+      }
+      if (err instanceof RpcError && err.code === 'FORBIDDEN') {
+        sendJson(res, 403, { code: 'FORBIDDEN', error: err.message })
+        return
+      }
       const conflict = (err as { code?: string })?.code === 'ADMIN_CHAT_REQUEST_CONFLICT'
       sendJson(res, conflict ? 409 : 400, { error: err instanceof Error ? err.message : 'invalid multipart request' })
     }
@@ -11702,6 +11742,8 @@ export class AdminModule extends ModuleBase {
       // 校验 mode/provider format 与当前发布的 translator capability；Agent 不可用 503。
       const nextImpls = body.config!.implementations as Record<string, { enabled?: boolean; connection?: { mode: string; provider_id?: string } }>
       const current = await this.workerImplementationStore.load()
+      const installation = require('../../scripts/lib/cli-location.cjs').assertSelectedCli(path.resolve(__dirname, '../..'))
+      const systemMode = require('../../scripts/lib/system-host-execution.cjs').requiresManagedSystemExecution(installation)
       const transitions: Array<{ impl: 'claude-code' | 'codex'; enabled: boolean; connection?: { mode: string; provider_id?: string; model_id?: string } }> = []
       // P6-C：把 default 指向非 builtin CLI 同样需要 Agent 校验（ready/translator）。
       const nextDefault = (body.config!.default_impl ?? current.default_impl) as string
@@ -11719,7 +11761,8 @@ export class AdminModule extends ModuleBase {
           transitions.push({ impl, enabled: true, connection: next.connection as never })
         }
       }
-      if (transitions.length > 0) {
+      // system 不会启用外部执行器；旧配置在下面的 CAS 写入时逐项核对。
+      if (!systemMode && transitions.length > 0) {
         let statuses: Array<{ impl: string; installed: boolean; version?: string; connection_capabilities?: Array<{ mode: string; provider_formats?: string[] }> }>
         try {
           const result = await this.callAgentRpc<Record<string, never>, { items: never[] }>('list_worker_implementation_status', {})
@@ -11739,7 +11782,9 @@ export class AdminModule extends ModuleBase {
           const cap = caps.find((c) => c.mode === mode)
           if (!status?.installed || !cap) {
             sendJson(res, 400, {
-              error: `${transition.impl} has no translator for ${mode}`,
+              error: cap
+                ? `${transition.impl} 执行器尚未就绪。请查看执行器状态。若已启用沙盒，请在「全局设置」的「执行保护」中查看诊断，并请管理员核对当前 Crabot 版本是否支持此执行器。处理后重试。`
+                : `${transition.impl} has no translator for ${mode}`,
               code: 'ADMIN_WORKER_CONNECTION_UNSUPPORTED',
             })
             return
@@ -11760,11 +11805,16 @@ export class AdminModule extends ModuleBase {
           }
         }
       }
-      const updated = await this.workerImplementationStore.update(body.expected_revision, (current) => ({
-        revision: current.revision, // store 会 +1
-        default_impl: body.config!.default_impl ?? current.default_impl,
-        implementations: body.config!.implementations,
-      }) as never)
+      const updated = await this.workerImplementationStore.update(body.expected_revision, (current) => {
+        const defaultImpl = body.config!.default_impl ?? current.default_impl
+        if (systemMode && (['claude-code', 'codex'] as const).some(impl =>
+          (defaultImpl === impl && defaultImpl !== current.default_impl)
+          || !isDeepStrictEqual(nextImpls?.[impl], current.implementations[impl]),
+        )) {
+          throw new Error('系统部署只支持内置 Worker。外部执行器配置只读。')
+        }
+        return { revision: current.revision, default_impl: defaultImpl, implementations: body.config!.implementations } as never
+      })
       sendJson(res, 200, { config: updated })
     } catch (error) {
       const code = (error as { code?: unknown }).code
@@ -13334,6 +13384,7 @@ export class AdminModule extends ModuleBase {
     if (!trimmed) throw new RpcError('INVALID_PARAMS', 'MCP ref 必填')
     const direct = this.mcpServerManager.get(trimmed)
     if (direct) return direct
+    if (this.mcpServerManager.hasRetiredId(trimmed)) throw new RpcError('NOT_FOUND', `MCP Server not found: ${trimmed}`)
     const all = this.mcpServerManager.list()
     const exact = all.filter((s) => s.name === trimmed)
     if (exact.length === 1) return exact[0]

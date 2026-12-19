@@ -9,6 +9,8 @@ import { defineTool } from '../src/engine/tool-framework.js'
 import { UnifiedAgent } from '../src/unified-agent.js'
 import { makeAgentConfig, useTmpDataDir } from './inbound/harness.js'
 import { BUILTIN_WORKER_PERMISSIONS } from '../src/workers/builtin/runtime.js'
+import { REQUIRED_MAINLINE_WORKER_SKILL_NAMES } from '../src/workers/capability-policy.js'
+import * as protection from '../src/engine/execution-protection.js'
 
 const children: ChildProcess[] = []
 const directories: string[] = []
@@ -18,6 +20,26 @@ afterEach(async () => {
 })
 
 describe('computer-use trusted owner', () => {
+  it('withholds the host desktop before starting or publishing credentials', async () => {
+    const gate = vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => {
+      throw Object.assign(new Error('execution protection denied'), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
+    })
+    const remember = vi.fn()
+    const retire = vi.fn(async () => {})
+    const owner = new ComputerUseOwner(remember, () => '/unused', retire)
+    const product = { name: 'computer-use', command: 'node', args: ['/product/crabot-mcp-tools/dist/computer-use/main.js', '--crabot-standard'] }
+    try {
+      await expect(owner.prepare([product])).resolves.toEqual([])
+      expect(owner.status.reason).toBe('COMPUTER_USE_HOST_REQUIRED')
+      expect(owner.connected).toBe(false)
+      expect(retire).not.toHaveBeenCalled()
+      expect(remember).not.toHaveBeenCalled()
+    } finally {
+      gate.mockRestore()
+      await owner.close()
+    }
+  })
+
   it('recognizes only the product launcher and keeps model arguments out of credentials', async () => {
     const product = { name: 'computer-use', command: 'node', args: ['/product/crabot-mcp-tools/dist/computer-use/main.js', '--crabot-standard'] }
     expect(isStandardComputerUse(product)).toBe(true)
@@ -78,9 +100,12 @@ describe('computer-use trusted owner', () => {
     principal.tool_access.desktop = true
     const snapshot = structuredClone(principal)
     try {
-      agent.agentConfig = { ...agent.agentConfig, mcp_servers: [product], skills: [
-        { id: 'builtin-skill-tmp-page', name: 'tmp-page', skill_dir: data.root },
-      ], tmp_page_base_url: 'https://crabot.example' }
+      agent.agentConfig = {
+        ...agent.agentConfig,
+        mcp_servers: [product],
+        skills: REQUIRED_MAINLINE_WORKER_SKILL_NAMES.map(name => ({ id: 'builtin-skill-' + name, name, skill_dir: data.root })),
+        tmp_page_base_url: 'https://crabot.example',
+      }
       const connected = vi.spyOn(agent.computerUseOwner, 'connected', 'get').mockReturnValue(true)
       expect(agent.computerUseOwner.available).toBe(false)
       for (const impl of ['builtin', 'claude-code', 'codex']) {

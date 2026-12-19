@@ -184,6 +184,8 @@ afterEach(async () => {
     harness.stopRecoveryNoticeDelivery()
     harness.stopLivenessSweep()
     await Promise.all([...(harness as any).stateChangeTails.values()])
+    // Stop settlement can precede notification persistence; drain it before deleting fixture data.
+    for (const mutex of (harness as any).controlNotificationMutexes.values()) await mutex.run(async () => {})
   }
   await fs.rm(dataDir, { recursive: true, force: true })
 })

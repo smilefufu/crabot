@@ -5,11 +5,13 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WorkspaceGitInspector } from '../../../src/workers/harness/workspace-git-inspector.js'
+import * as protection from '../../../src/engine/execution-protection.js'
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
   return { ...actual, execFile: vi.fn(actual.execFile) }
 })
+
 const realExecFile = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).execFile
 const exec = promisify(realExecFile)
 const inspector = new WorkspaceGitInspector()
@@ -49,6 +51,15 @@ afterEach(async () => {
 })
 
 describe('WorkspaceGitInspector real Git', () => {
+  it('reports unqualified host inspection as unavailable without spawning Git', async () => {
+    vi.mocked(execFile).mockClear()
+    vi.spyOn(protection, 'assertHostExecutionAllowed').mockImplementation(() => { throw new Error('host execution unavailable') })
+    const state = await inspector.inspect(workspace)
+    expect(state).toMatchObject({ comparison: 'unavailable', comparison_reason: 'access_denied', current: { state: { status: 'error' } } })
+    await expect(inspector.projectIdentity(workspace)).rejects.toThrow('access_denied')
+    expect(execFile).not.toHaveBeenCalled()
+  })
+
   it('distinguishes absent, unborn and newly initialized repositories without writing files', async () => {
     const absent = await inspector.inspect(workspace)
     expect(absent.current.state).toEqual({ status: 'not_repository' })
@@ -270,5 +281,40 @@ describe('WorkspaceGitInspector real Git', () => {
     expect(await inspector.inspect(workspace, baseline)).toMatchObject({
       comparison: 'unavailable', comparison_reason: 'inspection_failed', current: { state: { status: 'repository' } },
     })
+  })
+})
+
+describe('task-only Git observation', () => {
+  it('checks files and new commits in one read-only inspection without changing the index', async () => {
+    await init()
+    const head = await commit()
+    const second = await commit('b.txt', 'version 2')
+    await fs.writeFile(path.join(workspace, 'a.txt'), 'dirty')
+    const index = path.join(workspace, '.git/index')
+    const before = await fs.readFile(index)
+    const result = await inspector.inspectTask(workspace, { head })
+    expect(result.current.state).toMatchObject({ status: 'repository', head: second, dirty: true, changes: [{ path: 'a.txt' }] })
+    expect(result.commits).toEqual([second])
+    expect(result.comparison).toBe('advanced')
+    expect(result.baseline).toBeUndefined()
+    expect(await fs.readFile(index)).toEqual(before)
+  })
+
+  it('does not widen scope to a parent or follow a replaced Git directory', async () => {
+    expect((await inspector.inspectTask(workspace, {})).current.state.status).toBe('error')
+    await init()
+    const nested = path.join(workspace, 'nested')
+    await fs.mkdir(nested)
+    expect((await inspector.inspectTask(nested, {})).current.state.status).toBe('error')
+    await fs.symlink(path.join(workspace, '.git'), path.join(nested, '.git'), 'junction')
+    expect((await inspector.inspectTask(nested, {})).current.state.status).toBe('error')
+  })
+
+  it('refuses an executable filter before the status scan', async () => {
+    await init()
+    await commit()
+    await git('config', 'filter.custom.clean', 'exit 1')
+    const result = await inspector.inspectTask(workspace, {})
+    expect(result.current.state).toMatchObject({ status: 'error', reason_code: 'unsafe_repository' })
   })
 })

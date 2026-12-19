@@ -182,7 +182,9 @@ jobs:
           for mod in crabot-client crabot-shared crabot-core crabot-agent \
                      crabot-mcp-tools; do
             if [ -d "$mod" ]; then
-              rsync -aH "${COMMON_EXCLUDES[@]}" \
+              module_excludes=()
+              if [ "$mod" = crabot-mcp-tools ]; then module_excludes+=(--exclude='/dist/git'); fi
+              rsync -aH "${COMMON_EXCLUDES[@]}" "${module_excludes[@]}" \
                     --exclude='/src/' --exclude='/test*/' \
                     "$mod/" "/tmp/${DIRNAME}/$mod/"
             fi
@@ -259,6 +261,8 @@ jobs:
           $NativeDir = Join-Path $TempDir 'crabot-native/build/Release'
           New-Item -ItemType Directory -Force -Path $NativeDir | Out-Null
           Copy-Item 'crabot-native/build/Release/crabot-native.node', 'crabot-native/build/Release/crabot-hidden-console.exe' $NativeDir
+          New-Item -ItemType Directory -Force -Path (Join-Path $TempDir 'bin') | Out-Null
+          Copy-Item 'crabot-native/build/Release/crabot.exe' (Join-Path $TempDir 'bin/crabot.exe')
           # 清理 scripts/lib/__tests__ 等 dev-only 测试目录；scripts/lib/node_modules 是运行时依赖必须保留
           Get-ChildItem -Path "$TempDir\scripts" -Recurse -Directory -Filter '__tests__' -ErrorAction SilentlyContinue |
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
@@ -272,8 +276,14 @@ jobs:
               New-Item -ItemType Directory -Force -Path $dest | Out-Null
               # 构建留下的无效检查链接不是运行时文件，不能让它中断载荷复制。
               Get-ChildItem -LiteralPath $mod -Force |
-                Where-Object { $_.Name -ne 'node_modules_link_check' } |
+                Where-Object { $_.Name -ne 'node_modules_link_check' -and !($mod -eq 'crabot-mcp-tools' -and $_.Name -eq 'dist') } |
                 Copy-Item -Destination $dest -Recurse
+              if ($mod -eq 'crabot-mcp-tools') {
+                New-Item -ItemType Directory -Path "$dest\dist" | Out-Null
+                Get-ChildItem -LiteralPath "$mod\dist" -Force |
+                  Where-Object { $_.Name -ne 'git' } |
+                  Copy-Item -Destination "$dest\dist" -Recurse
+              }
               Remove-Item -Recurse -Force "$dest\src" -ErrorAction SilentlyContinue
               Remove-Item -Recurse -Force "$dest\test*" -ErrorAction SilentlyContinue
               Remove-Item -Recurse -Force "$dest\.venv" -ErrorAction SilentlyContinue

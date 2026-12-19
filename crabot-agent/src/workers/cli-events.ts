@@ -37,15 +37,17 @@ function shQuote(s: string): string {
 export const EVENTS_FILE_ENV = 'CRABOT_CLI_EVENTS_FILE'
 
 const POLL_INTERVAL_MS = 2000
+const MANAGED_EVENT_BYTES = 16 * 1024 * 1024
 
 export class CliEventChannel {
-  constructor(private filePath: string, private source?: string) {}
+  constructor(private filePath: string, private source?: string, private readonly openManagedFile?: () => Promise<fs.FileHandle>) {}
 
   /**
    * 返回当前文件末尾。调用方在启动一个新的 CLI 化身前记住该位置，再由 watch() 从这里
    * 接续，就不会把同 workspace 历史化身留下的 hook 当成本化身的新事件。
    */
   async endOffset(): Promise<number> {
+    if (this.openManagedFile) return await this.withEventFile(async (_file, size) => size) ?? 0
     try {
       return (await fs.stat(this.filePath)).size
     } catch (error) {
@@ -87,17 +89,55 @@ export class CliEventChannel {
   async readAll(): Promise<CliEvent[]> {
     let text: string
     try {
-      text = await fs.readFile(this.filePath, 'utf-8')
+      if (this.openManagedFile) {
+        const buffer = await this.readBytes(0)
+        text = buffer.subarray(0, buffer.lastIndexOf(0x0a) + 1).toString('utf8')
+      } else {
+        text = await fs.readFile(this.filePath, 'utf-8')
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
       throw error
     }
     const events: CliEvent[] = []
     for (const line of text.split('\n')) {
-      const event = parseLine(line, this.source)
+      const event = this.parseEvent(line)
       if (event) events.push(event)
     }
     return events
+  }
+
+  private parseEvent(line: string): CliEvent | null {
+    const event = parseLine(line, this.source)
+    if (this.openManagedFile && event && (event.raw !== null || (event.kind !== 'stop' && event.kind !== 'permission_request'))) return null
+    return event
+  }
+
+  private async withEventFile<T>(read: (file: fs.FileHandle, size: number) => Promise<T>): Promise<T | undefined> {
+    let file: fs.FileHandle
+    try {
+      file = await (this.openManagedFile?.() ?? fs.open(this.filePath, 'r'))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+      throw error
+    }
+    try {
+      const { size } = await file.stat()
+      if (this.openManagedFile && size > MANAGED_EVENT_BYTES) throw new Error('工作域 CLI 事件大小超出读取上限。')
+      return await read(file, size)
+    } finally {
+      await file.close()
+    }
+  }
+
+  private async readBytes(offset: number): Promise<Buffer> {
+    const bytes = await this.withEventFile(async (file, size) => {
+      if (size <= offset) return undefined
+      const buffer = Buffer.alloc(size - offset)
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, offset)
+      return buffer.subarray(0, bytesRead)
+    })
+    return bytes ?? Buffer.alloc(0)
   }
 
   /**
@@ -121,37 +161,23 @@ export class CliEventChannel {
     const base = path.basename(this.filePath)
 
     const runPump = async () => {
-      let stat
+      let buffer: Buffer
       try {
-        stat = await fs.stat(this.filePath)
+        buffer = await this.readBytes(offset)
       } catch {
-        return // 文件尚不存在,等下一次触发
+        return
       }
-      if (stat.size <= offset) return
+      // Decode only complete lines so an incomplete multibyte character cannot move the byte offset.
+      const end = buffer.lastIndexOf(0x0a) + 1
+      if (end === 0) return
+      const completeLines = buffer.subarray(0, end - 1).toString('utf8').split('\n')
 
-      const fd = await fs.open(this.filePath, 'r')
-      let completeLines: string[]
-      try {
-        const len = stat.size - offset
-        const buffer = Buffer.alloc(len)
-        await fd.read(buffer, 0, len, offset)
-        const text = buffer.toString('utf-8')
-        const lines = text.split('\n')
-        // 最后一段要么是空串(文本以 \n 结尾),要么是尚未写完的半行——
-        // 两种情况都不当作"完整行"处理,offset 也不为它推进。
-        completeLines = lines.slice(0, -1)
-      } finally {
-        await fd.close()
-      }
-
-      let consumedBytes = 0
       for (const line of completeLines) {
-        consumedBytes += Buffer.byteLength(line, 'utf-8') + 1 // +1 for '\n'
         if (stopped) break
-        const event = parseLine(line, this.source)
+        const event = this.parseEvent(line)
         if (event) await onEvent(event)
       }
-      offset += consumedBytes
+      offset += end
     }
 
     const pump = (): Promise<void> => {
@@ -162,7 +188,7 @@ export class CliEventChannel {
     }
 
     const trySetupWatcher = () => {
-      if (watcher || stopped) return
+      if (this.openManagedFile || watcher || stopped) return
       try {
         const w = fsWatch(dir, (_eventType, filename) => {
           if (stopped) return

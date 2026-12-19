@@ -1,0 +1,240 @@
+"""Build-only Docker archive assembler. No daemon, root, network or package scripts."""
+import argparse
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import shlex
+import subprocess
+import tarfile
+
+
+PREFIX = 'opt/crabot-runtime'
+LINUX_ARCHES = {'aarch64': ('arm64', 'arm64'), 'x86_64': ('x64', 'amd64')}
+DEBIAN_ARCHES = {'arm64': ('aarch64-linux-gnu', 183), 'amd64': ('x86_64-linux-gnu', 62)}
+X11_PROGRAMS = ('usr/bin/Xvfb', 'usr/bin/xkbcomp')
+TIGERVNC_PROGRAMS = ('usr/bin/X0tigervnc', 'usr/bin/tigervncpasswd')
+TIGERVNC_PREFIX = PREFIX + '/tigervnc'
+
+
+def checksum(file):
+    h = hashlib.sha256()
+    with file.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def safe_name(name):
+    if not isinstance(name, str) or not name or str(PurePosixPath(name)) != name or name.startswith('/') or '..' in name.split('/') or '\\' in name or '\0' in name:
+        raise ValueError('unsafe image material path')
+    return name
+
+
+def add(tar, name, *, data=None, file=None, mode=0o644, link=None, directory=False):
+    info = tarfile.TarInfo(safe_name(name))
+    info.mode, info.uid, info.gid, info.mtime = mode, 0, 0, 0
+    if link is not None:
+        info.type, info.linkname = tarfile.SYMTYPE, link
+    elif directory:
+        info.type = tarfile.DIRTYPE
+    elif file is not None:
+        info.size = file.stat().st_size
+        with file.open('rb') as stream:
+            tar.addfile(info, stream)
+        return
+    else:
+        info.size = len(data)
+    tar.addfile(info, io.BytesIO(data) if data is not None else None)
+
+
+def add_runtime_launcher(tar, alias, target):
+    command = shlex.quote('/' + PREFIX + '/' + target)
+    add(tar, alias, data=f'#!/bin/sh\nexec {command} "$@"\n'.encode(), mode=0o755)
+
+
+def open_debian_package(directory, record, package, purpose):
+    archive = directory / PurePosixPath(record['source']).name
+    with archive.open('rb') as src:
+        data = src.read(record['bytes'] + 1)
+    if len(data) != record['bytes'] or hashlib.sha256(data).hexdigest() != record['sha256']:
+        raise ValueError(f'fixed {purpose} package checksum failed: {package}')
+    # This is a host tool, even when the builder runs under bundled Python.
+    unpacked = subprocess.run(['/usr/bin/dpkg-deb', '--fsys-tarfile', '-'], input=data,
+                              capture_output=True, timeout=30, check=True,
+                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}).stdout
+    return tarfile.open(fileobj=io.BytesIO(unpacked), mode='r:')
+
+
+def display_files(directory, architecture):
+    packages = json.loads(Path(__file__).with_name('display-packages.json').read_bytes())['packages'][architecture]
+    triplet, machine = DEBIAN_ARCHES[architecture]
+    entries = {}
+    total = 0
+    for package, record in sorted(packages.items()):
+        component = record.get('component', 'x11')
+        if component not in ('x11', 'tigervnc'):
+            raise ValueError(f'invalid display package component: {package}')
+        tigervnc = component == 'tigervnc'
+        programs = TIGERVNC_PROGRAMS if tigervnc else X11_PROGRAMS
+        notice = 'usr/share/doc/' + package + '/copyright'
+        with open_debian_package(directory, record, package, 'display') as deb:
+            for member in deb:
+                name = member.name.removeprefix('./')
+                path = PurePosixPath(name)
+                library = path.parent == PurePosixPath('usr/lib') / triplet and '.so' in path.name
+                x11_data = not tigervnc and name.startswith(('usr/share/X11/xkb/', 'usr/share/X11/locale/'))
+                if member.isdir() or not (library or name in programs or name == notice or x11_data):
+                    continue
+                safe_name(name)
+                if tigervnc and name != notice:
+                    location = '/lib/' if library else '/bin/'
+                    name = TIGERVNC_PREFIX + location + path.name
+                if name in entries:
+                    raise ValueError(f'duplicate display material: {name}')
+                if member.issym() and name != notice and PurePosixPath(member.linkname).name == member.linkname:
+                    entries[name] = {'link': safe_name(member.linkname), 'mode': 0o777}
+                elif member.isfile():
+                    total += member.size
+                    if total > 32 * 1024**2 or member.mode & 0o7022:
+                        raise ValueError(f'invalid display material size or mode: {name}')
+                    entries[name] = {'data': deb.extractfile(member).read(),
+                                     'mode': 0o755 if member.mode & 0o111 else 0o644}
+                else:
+                    raise ValueError(f'invalid display material type: {name}')
+        if notice not in entries:
+            raise ValueError(f'missing display package license: {package}')
+    for name, entry in entries.items():
+        if 'link' in entry and 'data' not in entries.get(str(PurePosixPath(name).with_name(entry['link'])), {}):
+            raise ValueError(f'missing display link target: {name}')
+    executables = (*X11_PROGRAMS, *(TIGERVNC_PREFIX + '/bin/' + PurePosixPath(name).name for name in TIGERVNC_PROGRAMS))
+    for executable in executables:
+        entry = entries.get(executable, {})
+        header = entry.get('data', b'')[:20]
+        if (len(header) != 20 or not header.startswith(b'\x7fELF\x02\x01')
+                or int.from_bytes(header[18:20], 'little') != machine or entry.get('mode') != 0o755):
+            raise ValueError(f'invalid native display executable: {executable}')
+    if 'usr/share/X11/xkb/rules/evdev' not in entries:
+        raise ValueError('missing XKB rules')
+    return entries
+
+
+def build(core, base_archive, output, display_packages):
+    host = os.uname()
+    if host.sysname != 'Linux' or host.machine not in LINUX_ARCHES:
+        raise ValueError('work image requires a native supported Linux architecture')
+    core_arch, image_arch = LINUX_ARCHES[host.machine]
+    fixed = json.loads(Path(__file__).with_name('image-assets.json').read_bytes())[image_arch]['python']
+    base_id = fixed['id'].removeprefix('sha256:')
+    if output.exists() or checksum(base_archive) != fixed['sha256']:
+        raise ValueError('output exists or fixed Python base archive does not match')
+    release = json.loads((core / 'core-release.json').read_bytes())
+    index_bytes = (core / 'core-files.json').read_bytes()
+    if release['platform'] != 'linux' or release['arch'] != core_arch or hashlib.sha256(index_bytes).hexdigest() != release['inventory_sha256']:
+        raise ValueError('Core inventory or architecture mismatch')
+    index = json.loads(index_bytes)['files']
+    runtime = json.loads((core / 'product-runtime.json').read_bytes())
+    # The image contains the inventoried program payload, not a second host installation.
+    files = {name: value for name, value in index.items()
+             if not name.startswith(('.execution-runtime/', '.execution-images/')) and name != 'execution-profile.json'}
+    for name, value in files.items():
+        file = core / safe_name(name)
+        if value['type'] == 'file':
+            if file.is_symlink() or file.stat().st_size != value['size'] or checksum(file) != value['sha256'] or file.stat().st_mode & 0o777 != value['mode']:
+                raise ValueError('Core file changed during image preparation')
+        elif value['type'] == 'link':
+            if not file.is_symlink() or os.readlink(file) != value['target'] or not file.resolve().is_relative_to(core):
+                raise ValueError('Core link changed or escaped during image preparation')
+        else:
+            raise ValueError('unsupported Core entry')
+    native_payload = display_files(display_packages, image_arch)
+    layer = output.with_suffix('.layer.tar')
+    with layer.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
+        directories = {'opt', PREFIX, PREFIX + '/bin', 'usr', 'usr/bin'}
+        payload_paths = [PREFIX + '/' + name for name in files]
+        payload_paths.extend(native_payload)
+        for name in payload_paths:
+            directory = PurePosixPath(name).parent
+            while str(directory) != '.':
+                directories.add(str(directory))
+                directory = directory.parent
+        for directory in sorted(directories, key=lambda p: (len(p.split('/')), p)):
+            add(tar, directory, directory=True, mode=0o755)
+        for name, value in sorted(files.items()):
+            add(tar, PREFIX + '/' + name, **({'file': core / name, 'mode': value['mode']} if value['type'] == 'file' else {'link': value['target']}))
+        for name, entry in sorted(native_payload.items()):
+            add(tar, name, **entry)
+        for name, target in runtime['executables'].items():
+            safe_name(target)
+            if name not in ('node', 'python', 'uv', 'bash', 'git', 'rg') or target not in files or PREFIX + '/bin/' + name in directories or 'bin/' + name in files:
+                raise ValueError('invalid or conflicting runtime command')
+            alias = PREFIX + '/bin/' + name
+            if name in ('git', 'python'):
+                # These bundled wrappers locate support files relative to their invoked path.
+                add_runtime_launcher(tar, alias, target)
+            else:
+                add(tar, alias, link='../' + target, mode=0o777)
+        if 'bridge' in files or PREFIX + '/bridge' in directories:
+            raise ValueError('bridge path conflict')
+        add(tar, PREFIX + '/bridge', link='crabot-core/dist', mode=0o777)
+        add_runtime_launcher(tar, 'usr/bin/python3', runtime['executables']['python'])
+    layer_sha = checksum(layer)
+    with tarfile.open(base_archive, 'r:') as source:
+        members = source.getmembers()
+        if len(members) > 256 or len({m.name for m in members}) != len(members) or any(not m.isfile() or m.size > 1024 ** 3 for m in members):
+            raise ValueError('invalid fixed base archive')
+        for member in members:
+            safe_name(member.name)
+        manifest = json.load(source.extractfile('manifest.json'))
+        if len(manifest) != 1 or manifest[0]['Config'] != base_id + '.json':
+            raise ValueError('fixed base image ID mismatch')
+        config_bytes = source.extractfile(manifest[0]['Config']).read()
+        if hashlib.sha256(config_bytes).hexdigest() != base_id:
+            raise ValueError('base image config changed')
+        config = json.loads(config_bytes)
+        if config['os'] != 'linux' or config['architecture'] != image_arch or config['rootfs']['type'] != 'layers' or len(config['rootfs']['diff_ids']) != len(manifest[0]['Layers']):
+            raise ValueError('base image architecture/layers mismatch')
+        for name, expected in zip(manifest[0]['Layers'], config['rootfs']['diff_ids']):
+            h = hashlib.sha256()
+            with source.extractfile(safe_name(name)) as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    h.update(block)
+            if 'sha256:' + h.hexdigest() != expected:
+                raise ValueError('base image layer changed')
+        config = copy.deepcopy(config)
+        config['rootfs']['diff_ids'].append('sha256:' + layer_sha)
+        config.setdefault('history', []).append({'created_by': 'Crabot sealed workload payload v1'})
+        config['config'].update({'User': '65534:65534', 'WorkingDir': '/workspace', 'Entrypoint': None, 'Cmd': ['/bin/sleep', 'infinity']})
+        config['config']['Env'] = [v for v in config['config'].get('Env', []) if not v.startswith('PATH=')] + ['PATH=/' + PREFIX + '/bin:/usr/local/bin:/usr/bin:/bin']
+        config['config']['Labels'] = {**config['config'].get('Labels', {}), 'org.crabot.workload.core': release['inventory_sha256']}
+        config_bytes = (json.dumps(config, separators=(',', ':'), sort_keys=True) + '\n').encode()
+        image_id = hashlib.sha256(config_bytes).hexdigest()
+        manifest = [{'Config': image_id + '.json', 'RepoTags': [], 'Layers': manifest[0]['Layers'] + [layer_sha + '/layer.tar']}]
+        with output.open('xb') as stream, tarfile.open(fileobj=stream, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            for name in manifest[0]['Layers'][:-1]:
+                member = source.getmember(name)
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = member.size, 0o644
+                with source.extractfile(member) as body:
+                    tar.addfile(info, body)
+            add(tar, layer_sha + '/layer.tar', file=layer)
+            add(tar, image_id + '.json', data=config_bytes)
+            add(tar, 'manifest.json', data=(json.dumps(manifest, separators=(',', ':')) + '\n').encode())
+    # Only the exact completed intermediate created by this assembler is retired.
+    layer.unlink()
+    return {'id': 'sha256:' + image_id, 'bytes': output.stat().st_size, 'sha256': checksum(output),
+            'source_core_id': release['inventory_sha256']}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--core', type=Path, required=True)
+    parser.add_argument('--base', type=Path, required=True)
+    parser.add_argument('--display-packages', type=Path, required=True)
+    parser.add_argument('--out', type=Path, required=True)
+    args = parser.parse_args()
+    result = build(args.core.resolve(strict=True), args.base.resolve(strict=True), args.out.absolute(),
+                   args.display_packages.resolve(strict=True))
+    print(json.dumps(result, separators=(',', ':')))

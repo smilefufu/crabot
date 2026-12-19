@@ -253,7 +253,7 @@ const ALLOWED_RECORD_KEYS = new Set([
 
 const WINDOWS_JOB_PROOF_KEYS = ['owner_pid', 'owner_process_start_identity', 'windows_job_bound'] as const
 
-function isRuntimeRecord(value: unknown): value is ModuleRuntimeRecord {
+export function isModuleRuntimeRecord(value: unknown): value is ModuleRuntimeRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   if (Object.keys(value).some(key => !ALLOWED_RECORD_KEYS.has(key))) return false
   const record = value as Partial<ModuleRuntimeRecord>
@@ -389,7 +389,7 @@ export class ModuleRuntimeRegistry {
       } catch (error) {
         throw new Error(`Cannot read module runtime record ${filePath}: ${String(error)}`)
       }
-      if (!isRuntimeRecord(parsed) || `${parsed.runtime_id}.json` !== entry.name) {
+      if (!isModuleRuntimeRecord(parsed) || `${parsed.runtime_id}.json` !== entry.name) {
         throw new Error(`Invalid module runtime record: ${filePath}`)
       }
       records.push(parsed)

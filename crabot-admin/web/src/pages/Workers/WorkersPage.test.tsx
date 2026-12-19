@@ -1,8 +1,16 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react'
+import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react'
 import { WorkersPage } from './index'
 import { workerManagementService } from '../../services/worker-management'
+import { MemoryRouter } from 'react-router-dom'
+import type { ExecutionProtectionStatus } from 'crabot-shared'
+import { ExecutionProtectionNoticeProvider } from '../../components/Layout/ExecutionProtectionNotice'
+import { serverQueries } from '../../services/server-state'
 
+const readProtection = vi.hoisted(() => vi.fn())
+vi.mock('../../services/api', () => ({ getWebClient: () => ({ request: readProtection }) }))
+vi.mock('../../contexts/AuthContext', () => ({ useAuth: () => ({ isAuthenticated: true, isTemp: false }) }))
+vi.mock('../../contexts/ToastContext', () => ({ useToast: () => ({ warning: () => 'warning', dismiss: () => {} }) }))
 vi.mock('../../services/worker-management', () => ({
   workerManagementService: {
     getAll: vi.fn(),
@@ -48,6 +56,26 @@ const readyStatus = {
 
 describe('WorkersPage（P6-B §13）', () => {
   beforeEach(() => { vi.clearAllMocks() })
+
+  it.each([true, false])('prioritizes the deployment restriction and offers no executor setup workaround, enabled=%s', async enabled => {
+    const reason = '本版本 system mode 只支持内置 Worker，不提供外部执行器。'
+    svc.getAll.mockResolvedValue(mergedResult({
+      ...baseConfig,
+      implementations: { ...baseConfig.implementations, codex: { enabled }, 'claude-code': { enabled } },
+    }, ['codex', 'claude-code'].map(impl => ({ ...readyStatus, impl, installed: false, ready: false, execution_restriction: reason }))))
+    render(<WorkersPage />)
+    await waitFor(() => screen.getByText('Codex'))
+    expect(screen.getAllByText('当前不可用')).toHaveLength(2)
+    expect(screen.getAllByText(reason)).toHaveLength(2)
+    expect(screen.queryByText('未安装')).toBeNull()
+    expect(screen.queryByRole('button', { name: '安装最新版本' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '验证' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '配置连接' })).toBeNull()
+    expect(screen.queryByRole('checkbox', { name: '启用' })).toBeNull()
+    expect(screen.getAllByRole('radio', { name: '默认派用' })).toHaveLength(1)
+    expect(svc.startInstall).not.toHaveBeenCalled()
+    expect(svc.startVerify).not.toHaveBeenCalled()
+  })
 
   it('以状态表展示固定实现和 activation registry 状态', async () => {
     svc.getAll.mockResolvedValue(mergedResult(baseConfig, [readyStatus]))
@@ -195,6 +223,17 @@ describe('WorkersPage（P6-B §13）', () => {
     expect(within(codexRow!).getByText('未验证')).toBeTruthy()
   })
 
+  it('概览统计已就绪的执行器类型', async () => {
+    const ids = ['builtin', 'claude-code', 'codex'] as const
+    svc.getAll.mockResolvedValue(mergedResult({
+      ...baseConfig,
+      implementations: { builtin: { enabled: true }, 'claude-code': { enabled: true }, codex: { enabled: true } },
+    }, ids.map(impl => ({ ...readyStatus, impl }))))
+    render(<WorkersPage />)
+    const summary = await screen.findByLabelText('Worker 配置概览')
+    expect(within(summary).getByText('可派用类型').nextElementSibling).toHaveTextContent('3 种')
+  })
+
   it('派用偏好只在点击保存后提交', async () => {
     const enabled = {
       ...baseConfig,
@@ -217,6 +256,41 @@ describe('WorkersPage（P6-B §13）', () => {
     expect(config.implementations.codex.preference).toBe('优先用于代码审查')
   })
 
+  it('keeps an offline Agent’s saved external default read-only once the current installation is verified as system', async () => {
+    let finish!: (status: ExecutionProtectionStatus) => void
+    readProtection.mockReturnValue(new Promise<ExecutionProtectionStatus>(resolve => { finish = resolve }))
+    svc.getAll.mockResolvedValue({
+      config: { ...baseConfig, default_impl: 'codex', implementations: { ...baseConfig.implementations, codex: { enabled: true } } },
+      agent_status: 'unavailable', statuses: [], unavailable_reason: 'Agent offline',
+    })
+    const view = render(<MemoryRouter><ExecutionProtectionNoticeProvider><WorkersPage /></ExecutionProtectionNoticeProvider></MemoryRouter>)
+    try {
+      await screen.findByRole('alert')
+      const card = screen.getByRole('heading', { name: 'Codex' }).closest('article')!
+      fireEvent.click(within(card).getByRole('button', { name: '配置连接' }))
+      expect(screen.getByRole('dialog')).toBeVisible()
+      await act(async () => finish({
+        deployment_mode: 'system', state: 'not_ready', reason_codes: ['BACKEND_UNAVAILABLE'],
+        core_version: '1.0.0', observed_at: '2026-12-03T03:00:00.000Z',
+      }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      expect(screen.getAllByText('当前不可用')).toHaveLength(2)
+      expect(within(card).getByText(/只支持内置/)).toBeVisible()
+      expect(screen.getByText('Codex（已保存，当前不可用）')).toBeVisible()
+      expect(screen.queryByRole('button', { name: '配置连接' })).toBeNull()
+      expect(screen.queryByRole('button', { name: '验证' })).toBeNull()
+      expect(screen.queryByRole('textbox', { name: '派用偏好' })).toBeNull()
+      expect(screen.getAllByRole('radio', { name: '默认派用' })).toHaveLength(1)
+      expect(readProtection).toHaveBeenCalledTimes(1)
+      expect(svc.putConfig).not.toHaveBeenCalled()
+      expect(svc.startVerify).not.toHaveBeenCalled()
+      expect(svc.startInstall).not.toHaveBeenCalled()
+    } finally {
+      view.unmount()
+      serverQueries.clear()
+    }
+  })
+
   it('Agent 不可用时保留期望配置但不伪造状态', async () => {
     svc.getAll.mockResolvedValue({
       config: baseConfig,
@@ -224,9 +298,20 @@ describe('WorkersPage（P6-B §13）', () => {
       statuses: [],
       unavailable_reason: 'RPC temporarily unavailable',
     })
-    render(<WorkersPage />)
-    await waitFor(() => screen.getByRole('alert'))
-    expect(screen.getByRole('alert')).toHaveTextContent('Agent 不可用')
-    expect(screen.getAllByText('状态未知')).toHaveLength(3)
+    readProtection.mockResolvedValue({
+      deployment_mode: 'unverified', state: 'unknown', reason_codes: [], core_version: null, observed_at: '2026-12-03T03:00:00.000Z',
+    } satisfies ExecutionProtectionStatus)
+    const view = render(<MemoryRouter><ExecutionProtectionNoticeProvider><WorkersPage /></ExecutionProtectionNoticeProvider></MemoryRouter>)
+    try {
+      await screen.findByRole('alert')
+      expect(screen.getByRole('alert')).toHaveTextContent('Agent 不可用')
+      expect(screen.getAllByText('状态未知')).toHaveLength(3)
+      const summary = screen.getByLabelText('Worker 配置概览')
+      expect(within(summary).getByText('可派用类型').nextElementSibling).toHaveTextContent('待核实')
+      expect(screen.getAllByRole('button', { name: '配置连接' })).toHaveLength(2)
+    } finally {
+      view.unmount()
+      serverQueries.clear()
+    }
   })
 })

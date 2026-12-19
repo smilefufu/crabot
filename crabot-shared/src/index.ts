@@ -1,4 +1,13 @@
 export type { ConversationRequestSource } from './conversation-request-source.js'
+export type { VerifyExecutionReadyParams, VerifyExecutionReadyResult } from './execution-safety.js'
+export { parseAgentMcpRequest, parseAgentMcpResult, decodeAgentMcpBytes, type AgentMcpRequest, type AgentMcpResult, type AgentMcpOutputChunk } from './agent-mcp.js'
+export { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, parseAgentScheduleScriptRequest, type AgentScheduleScriptDomain,
+  type AgentScheduleScriptOutcome, type AgentScheduleScriptRequest, type AgentScheduleScriptResult } from './agent-schedule-script.js'
+export { isAgentBuiltinShellDomain, isExecutionTaskWorkspaceBinding, parseAgentBuiltinShellRequest,
+  type AgentBuiltinShellDomain, type AgentBuiltinShellOutput, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
+  type ExecutionTaskWorkspaceBinding } from './agent-builtin-shell.js'
+export { BUILTIN_FILE_INPUT_BYTES, BUILTIN_FILE_OUTPUT_BYTES, WORKSPACE_GIT_OUTPUT_BYTES, parseAgentBuiltinFileRequest, parseWorkspaceGitInput,
+  BUILTIN_FILE_DOMAIN_CALLS, type AgentBuiltinFileOutput, type AgentBuiltinFileRequest, type AgentBuiltinFileResult } from './agent-builtin-file.js'
 // crabot-shared/src/index.ts
 export type { ExecutionObservation, ExecutionResources } from './execution-observation.js'
 export { MEMORY_DATA_RPC_METHODS, type MemoryAccessContext, type MemoryRequestContext, type VerifyMemoryAccessParams, type VerifyMemoryAccessResult, type VerifyMemoryRequestAccessResult, type MemoryDataRpcMethod } from './memory-access.js'
@@ -91,6 +100,8 @@ export {
   type UndoExecutionResult,
   type ConfirmationSideEffect,
   type ConfirmationRequiredResult,
+  type AgentMcpCallStatusResult,
+  type McpCallStatusResult,
   type McpRestartResult,
   type ReconnectMcpServerParams,
   type ReconnectMcpServerResult,
@@ -152,6 +163,8 @@ export { testAudioService } from './audio-client.js'
 
 export { parseVoiceConnection, voiceTerminalEntry, voiceSetupStatus } from './voice-connection.js'
 export * from './computer-use.js'
+export * from './execution-protection-status.js'
+export * from './managed-desktop.js'
 
 export { parseWorkspaceRelocationJobQuery } from './workspace-job-query.js'
 export type { WorkspaceRecord, WorkspaceUsage, WorkspaceExecution, WorkspaceExecutionInventory, WorkspaceSummary, WorkspaceMaintenanceStatus, WorkspaceListResult,
@@ -200,3 +213,5 @@ export type { WorkspaceInterruptedExecutionAuthorityParams, WorkspaceInterrupted
 export { RuntimeRpcPeer, RuntimeRpcError, getProcessRpcPeer, type RuntimeRpcCall } from './runtime-rpc.js'
 
 export { mountChannel, type ChannelService, type ChannelPluginContext } from './channel-plugin.js'
+
+export const CODEX_ADMIN_PROVIDER_KEY_ENV = 'CRABOT_WORKER_ADMIN_PROVIDER_KEY'

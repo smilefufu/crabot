@@ -1,7 +1,7 @@
 // Recovery consumes root intent and fresh UID observations. It never interprets
 // a missing reply as permission to replay a migration or an issued restart.
 import { systemConversionRecoveryOptions, executeSystemConversionRecovery } from './system-conversion-recovery.mjs'
-import { executeSystemUpgrade } from './system-upgrade.mjs'
+import { advanceSystemUpgradePlatform, executeSystemUpgrade, hasSystemUpgradeSnapshots } from './system-upgrade.mjs'
 import { systemError } from './system-registry.mjs'
 
 const unknown = (row, error) => {
@@ -21,7 +21,8 @@ export function systemRecoveryOptions(plan, prior, selected) {
     const rows = prior?.results ?? []
     if (rows.some(row => ['stop_dispatched', 'snapshot_dispatched', 'migration_dispatched', 'start_dispatched'].some(key => typeof row[key] !== 'boolean'))) throw systemError('根派发记录不兼容，不能猜测恢复阶段。', 'CRABOT_SYSTEM_RECOVERY_UNKNOWN')
     if (rows.some(row => row.migration_dispatched || row.migrated)) throw systemError('根记录已派发迁移但当前选择为原版；不能自动恢复或降级。', 'CRABOT_SYSTEM_RECOVERY_UNKNOWN')
-    return { cancel: true, continue: !rows.some(row => row.stop_dispatched || row.snapshot_dispatched || row.start_dispatched) }
+    return { cancel: true, continue: !rows.some(row => row.stop_dispatched || row.snapshot_dispatched || row.start_dispatched)
+      || plan.execution_handoff !== undefined && hasSystemUpgradeSnapshots(plan, prior?.results) }
   }
   if (selected === plan.target.id) return { continue: true, cancel: false }
   throw systemError('共享核心不属于原作业，未恢复。', 'CRABOT_SYSTEM_INSTANCE_CHANGED')
@@ -30,10 +31,12 @@ export function systemRecoveryOptions(plan, prior, selected) {
 export async function executeSystemRecovery(plan, prior, { mode, operations }) {
   if (!['continue', 'cancel'].includes(mode)) throw systemError('请选择继续或取消本次恢复。')
   if (plan.kind === 'conversion') return executeSystemConversionRecovery(plan, prior, { mode, operations })
-  const selected = plan.kind === 'upgrade' ? await operations.selected() : undefined
+  let selected = plan.kind === 'upgrade' ? await operations.selected() : undefined
   const options = systemRecoveryOptions(plan, prior, selected)
   if (!options[mode]) throw systemError(mode === 'cancel' ? '共享核心已切换；取消不授权自动降级，请选择受保护的继续。' : '原版准备已有派发，请先取消准备并恢复原运行集合，再重新升级。')
-  if (plan.kind === 'upgrade' && mode === 'continue' && selected === plan.source.id) return executeSystemUpgrade(plan, operations)
+  const protectedUpgrade = plan.kind === 'upgrade' && plan.execution_handoff !== undefined
+  if (plan.kind === 'upgrade' && mode === 'continue' && selected === plan.source.id
+    && (!protectedUpgrade || !hasSystemUpgradeSnapshots(plan, prior?.results))) return executeSystemUpgrade(plan, operations)
   const items = plan.instances ?? plan.items, original = new Map((prior?.results ?? []).map(row => [row.uid, row]))
   const result = { schema_version: 1, id: plan.id, kind: plan.kind, action: plan.action, phase: 'running', recovery_mode: mode,
     results: items.map(item => ({ ...(plan.kind === 'upgrade' ? { originally_running: item.observation.state === 'running',
@@ -56,7 +59,25 @@ export async function executeSystemRecovery(plan, prior, { mode, operations }) {
     if (started.state !== 'started' && !(started.state === 'skipped' && started.observed_state === 'running')) throw systemError(version === 'source' ? '原版尚未恢复健康。' : '目标实例尚未恢复健康。')
     row.state = 'healthy'; row.started = true; row.generation = started.generation
   }
+  if (protectedUpgrade) {
+    result.platform_handoff = prior?.platform_handoff
+    result.platform_source = prior?.platform_source
+    result.stage = prior?.stage
+  }
   await save()
+  if (protectedUpgrade) {
+    try {
+      if (mode === 'continue') {
+        await advanceSystemUpgradePlatform(plan, result, operations, stage)
+        selected = plan.target.id
+      } else await operations.handoff.checkSource()
+    } catch (error) {
+      if (error.code === 'CRABOT_SYSTEM_JOURNAL_FAILED') throw error
+      result.phase = 'interrupted'; result.exit_code = 1
+      result.error = { code: error.code ?? 'CRABOT_SYSTEM_PLATFORM_HANDOFF_UNKNOWN', message: error.message }
+      await save(); return result
+    }
+  }
   for (const item of items) {
     const row = result.results.find(value => value.uid === item.entry.uid), previous = original.get(item.entry.uid)
     delete row.error; delete row.code; delete row.message

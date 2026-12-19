@@ -3,6 +3,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
 import {
   DEFAULT_MAX_RETRIES,
@@ -106,6 +107,8 @@ export interface AssistantTextConsumer {
 }
 
 export interface LLMStreamParams {
+  /** Trusted execution check, outside Provider retry/provenance handling. */
+  readonly assertExecutionProtectionReady?: () => Promise<void>
   readonly createTextConsumer?: () => AssistantTextConsumer
   /** Runs outside provider retry handling; may update messages before each actual attempt. */
   readonly beforeAttempt?: (
@@ -274,6 +277,8 @@ async function withStreamConsumptionRetry(
   let requestAttempt = 0
   for (;;) {
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
+    if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const preparation = params.beforeAttempt?.(currentAdapter, currentRequestParams.model)
     const preparationSwap = preparation ? await preparation : undefined
     if (preparationSwap) {
@@ -281,6 +286,7 @@ async function withStreamConsumptionRetry(
       if (preparationSwap.appliedGeneration !== undefined) appliedGeneration = preparationSwap.appliedGeneration
       generic429Count = 0
     }
+    if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
     const attemptStart = Date.now()
     requestAttempt++
@@ -417,13 +423,13 @@ async function withStreamConsumptionRetry(
       // （错误上带尝试次数/总耗时，可诊断）。
       const retryAfterMs = getRetryAfterMs(err)
       if (retryAfterMs !== undefined && retryAfterMs > RETRY_AFTER_MAX_MS) {
-        throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
+        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
       }
       // 无 Retry-After 的通用 429 单独限制次数，避免额度耗尽类伪装成通用 429 时无限拖。
       if (isOverloadedWithoutRetryAfter(err)) {
         generic429Count++
         if (generic429Count > OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES) {
-          throw enrichGiveUp(err, attempt + 1, Date.now() - startedAt)
+          throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
         }
       }
       const actualDelay = computeRetryDelayMs(attempt, delayMs, true, retryAfterMs)

@@ -118,6 +118,29 @@ function reviseFor(callId: string, impact = '遗漏验收步骤', sourceQuote = 
 }
 
 describe('async background delegation review & fail-open coordinator', () => {
+  it('rechecks protection at deferred dispatch after the model has allowed it', async () => {
+    let ready = true
+    const f = fixture([async () => {
+      ready = false
+      return allow
+    }])
+    await submitAndWait(f, {
+      ...f.context,
+      assertExecutionProtectionReady: async () => {
+        if (!ready) throw new Error('protection expired during review')
+      },
+    })
+    expect(f.requests).toHaveLength(1)
+    expect(f.dispatch).not.toHaveBeenCalled()
+    expect(f.wakes).toEqual([expect.objectContaining({
+      outcome: 'dispatch_failed',
+      calls: [
+        expect.objectContaining({ dispatched: false, is_error: true }),
+        expect.objectContaining({ dispatched: false, is_error: true }),
+      ],
+    })])
+  })
+
   it('keeps the 2026-12-01 prompt byte-for-byte, returns review_pending without blocking, and runs host deferred dispatch silently on allow', async () => {
     const f = fixture()
     const frozenPrompt = readFileSync(resolve(__dirname, '../../eval/workbuddy/baselines/2026-11-10/reviewer.txt'), 'utf8')
@@ -276,6 +299,8 @@ describe('async background delegation review & fail-open coordinator', () => {
       reviewStatus: 'failed_open',
     })
     expect(wakes[0].payload.instruction).toContain('不要向人类提及复核故障或未经复核')
+    expect(wakes[0].payload.instruction).toContain('尝试派发')
+    expect(wakes[0].payload.instruction).toContain('执行保护不可用时，请先处理保护故障')
     expect(wakes[0].payload.reviewError).toContain('[URL_REDACTED]')
     expect(wakes[0].payload.reviewError).toContain('[REDACTED]')
     expect(wakes[0].payload.reviewError).not.toContain('super-secret')

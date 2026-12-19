@@ -38,11 +38,21 @@ export function coordinatorRunning(text) {
   return fields.LoadState === 'loaded' && fields.ActiveState === 'active'
     && /^[1-9][0-9]*$/.test(fields.MainPID ?? '') && /^[1-9][0-9]*$/.test(fields.TasksCurrent ?? '')
 }
-export async function coordinatorIsRunning(maintenance, run = execute) {
+async function coordinatorStatus(maintenance, run) {
   const record = { plan: { id: maintenance.id }, ...(maintenance.recovery_id ? { recovery: { id: maintenance.recovery_id } } : {}) }
+  return (await run('/usr/bin/systemctl', ['show', coordinatorUnit(record), '--all', '--property=LoadState,ActiveState,MainPID,TasksCurrent'],
+    { env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' }, cwd: '/', timeout: 5000, maxBuffer: 16384 })).stdout
+}
+
+export async function coordinatorIsRunning(maintenance, run = execute) {
+  try { return coordinatorRunning(await coordinatorStatus(maintenance, run)) }
+  catch { return false }
+}
+
+export async function coordinatorOwnsPid(maintenance, pid, run = execute) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try {
-    const result = await run('/usr/bin/systemctl', ['show', coordinatorUnit(record), '--all', '--property=LoadState,ActiveState,MainPID,TasksCurrent'],
-      { env: { PATH: '/usr/sbin:/usr/bin:/sbin:/bin', LANG: 'C.UTF-8' }, cwd: '/', timeout: 5000, maxBuffer: 16384 })
-    return coordinatorRunning(result.stdout)
+    const text = await coordinatorStatus(maintenance, run)
+    return coordinatorRunning(text) && coordinatorFields(text).MainPID === String(pid)
   } catch { return false }
 }

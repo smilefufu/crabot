@@ -72,6 +72,12 @@ detect_platform() {
   esac
   case "${os}-${arch}" in
     darwin-x64|darwin-arm64|linux-x64) echo "${os}-${arch}" ;;
+    linux-arm64)
+      if [ "$FROM_SOURCE" != true ] && [ "$SOURCE_IS_LOCAL" = true ] && [ "$CRABOT_VERSION" = latest ] && [ -f "$SOURCE_DIR/core-release.json" ]; then
+        echo "${os}-${arch}"
+      else
+        error "Unsupported release platform: ${os}-${arch}; no native package is published."; return 1
+      fi ;;
     *) error "Unsupported release platform: ${os}-${arch}; no native package is published."; return 1 ;;
   esac
 }
@@ -345,13 +351,16 @@ configure_path() {
     return
   fi
   local bin_dir="$HOME/.local/bin" shell_rc
-  mkdir -p "$bin_dir"
   if [ -n "$BUNDLED_CORE_DIR" ]; then
     "$BUNDLED_CORE_DIR/.product-runtime/node/bin/node" --input-type=module - "$bin_dir" <<'JS'
 import fs from 'node:fs'
-const stat = fs.lstatSync(process.argv[2])
+const directory = process.argv[2]
+fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+const stat = fs.lstatSync(directory)
 if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022)) throw new Error('User command directory is not exclusively writable by this account; existing entries were preserved')
 JS
+  else
+    mkdir -p "$bin_dir"
   fi
   if { [ -e "$bin_dir/crabot" ] || [ -L "$bin_dir/crabot" ]; } && { [ ! -L "$bin_dir/crabot" ] || [ "$(readlink "$bin_dir/crabot")" != "$crabot_path" ]; }; then
     if [ -n "$BUNDLED_CORE_DIR" ]; then error "Preserving conflicting command: $bin_dir/crabot; installed command: $crabot_path"; return 1; fi
@@ -490,7 +499,7 @@ main() {
     else
       download_release "$platform"
       if [ -f "$CRABOT_RELEASE_ROOT/core-release.json" ]; then bundled_source="$CRABOT_RELEASE_ROOT"
-      elif [ -e "$CRABOT_RELEASE_ROOT/.product-runtime" ] || [ -e "$CRABOT_RELEASE_ROOT/product-runtime.json" ]; then
+      elif [ -e "$CRABOT_RELEASE_ROOT/.product-runtime" ] || [ -e "$CRABOT_RELEASE_ROOT/product-runtime.json" ] || [ -e "$CRABOT_RELEASE_ROOT/core-files.json" ]; then
         error "Bundled release metadata is missing; original installation preserved."; return 1
       fi
     fi

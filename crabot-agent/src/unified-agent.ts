@@ -11,11 +11,13 @@ import { WorkerRequestToolScope } from './workers/harness/request-tools.js'
 import { selectSubAgentSkills } from './agent/subagent-tool-filter.js'
 import { getInternalHandler } from './hooks/internal-handlers.js'
 import { VoiceInbox } from './manager/voice-inbox.js'
-import type { VoiceTurnAuthorizedPayload, VoiceTurnResult } from 'crabot-shared'
+import { getProcessRpcPeer, type AgentBuiltinFileRequest, type AgentBuiltinFileResult, type AgentMcpCallStatusResult, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 import { retireLegacyWorkerComputerUse } from './agent/computer-use-legacy.js'
 import { ComputerUseOwner, isStandardComputerUse } from './agent/computer-use-owner.js'
 import { executionObservation, requestObservation, persistObservation, observationFile, readObservation } from './permissions/execution-observation.js'
-import { assertExecutionPolicy, executionAdmission } from './workers/execution-policy.js'
+import { assertExecutionPolicy, executionAdmission, externalExecutionRestriction } from './workers/execution-policy.js'
+import { assertHostExecutionAllowed, ExecutionProtectionError, installedPersonalExecutionPlatform, isSelectedPersonalRelease, requiresManagedSystemExecution, requiresManagedWork } from './engine/execution-protection.js'
+import { EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE } from 'crabot-shared'
 import { authorizeTool, roleAuthorization, entryAuthorization, fileAuthorization, assertAuthorizedTools } from './permissions/tool-authorization.js'
 /**
  * UnifiedAgent - 合并 Flow + Agent 的统一智能体模块
@@ -30,7 +32,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId, type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type VerifyExecutionReadyParams,
+  type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId,
+  type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
 import { resolveSenderIdentity } from './utils/sender-identity.js'
 import type {
@@ -64,10 +68,14 @@ import { SessionLaneRegistry } from './orchestration/session-lane.js'
 import { AgentHandler, type SdkEnvConfig, adapterFromSdkEnv } from './agent/agent-handler.js'
 import { thinkingParam } from './engine/llm-adapter-types.js'
 import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn } from './engine/sub-agent-trace.js'
-import type { ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
+import type { PermissionDecision, ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
 import { filterToolsByPermission } from './engine/index.js'
 import { getConfiguredBuiltinTools, filterMcpToolsByConfig } from './engine/tools/index.js'
 import { McpConnector, filterMcpServersForWorker } from './agent/mcp-connector.js'
+import { createAgentMcpTransportFactory } from './agent/managed-mcp-rpc.js'
+import { createPersonalMcpTransport } from './agent/personal-mcp-transport.js'
+import { memoryPressure, PersonalTaskAdmission } from './workers/harness/personal-task-admission.js'
+import { createBuiltinMcpCatalogue } from './agent/builtin-mcp-catalog.js'
 import { createTmpPageTools } from './agent/tmp-page-tools.js'
 import { createWorkspaceGitTool } from './workers/workspace-git-capability.js'
 import { createDelegateTaskTool } from './agent/delegate-task-tool.js'
@@ -737,7 +745,8 @@ export class UnifiedAgent extends ModuleBase {
   private agentHandler?: AgentHandler
   private imageConnInfo?: ImageConnInfo
   private imageCapability: { available: boolean; reason?: string } = { available: false }
-  private mcpConnector: McpConnector = new McpConnector()
+  private mcpConnector: McpConnector
+  private readonly personalTasks?: PersonalTaskAdmission
   private readonly computerUseOwner = new ComputerUseOwner(value => this.registerSecret(value), () => path.join(getAgentDataDir(), 'computer-use'), async () => {
     const workers = await this.managerStack?.ledger.listAllWorkers() ?? []
     const legacy = (this.agentConfig?.mcp_servers ?? []).filter(server => server.name === 'computer-use'
@@ -890,7 +899,11 @@ export class UnifiedAgent extends ModuleBase {
   /** Per-worker serialization preserves background-shell exit order across async log rendering. */
   private readonly builtinBgDeliveryTails = new Map<string, Promise<void>>()
   /** One registry instance serializes Worker shells and builtin children across startup recovery. */
-  private readonly builtinBgRegistry = new BgEntityRegistry()
+  private readonly builtinBgRegistry = new BgEntityRegistry(undefined, () => requiresManagedWork() ? request =>
+    this.rpcClient.callModuleManagerSensitive('agent_builtin_shell', request, this.config.moduleId, {
+      authorizationBearer: ConfigLoader.getRuntimeBearer(),
+      timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
+    }) : undefined)
 
   /** fail-loud 兜底回复的按 key 冷却台账：`channel::session` → 上一条兜底回复发出的时刻。 */
   private readonly failLoudSentAt: Map<string, number> = new Map()
@@ -990,6 +1003,23 @@ export class UnifiedAgent extends ModuleBase {
     }
 
     super(moduleConfig)
+    const builtinMcpCatalogue = createBuiltinMcpCatalogue(path.resolve(__dirname, '../..'), getDataRootDir())
+    // A system Agent keeps its Core-only route, including after a lost connection or installation change.
+    const systemMcp = requiresManagedWork()
+    if (!systemMcp && installedPersonalExecutionPlatform()) {
+      this.personalTasks = new PersonalTaskAdmission(() => this.agentConfig?.max_concurrent_tasks ?? 5, memoryPressure, async workerId => {
+        const shells = await this.builtinBgRegistry.list({ owner_worker_id: workerId, type: 'shell' })
+        return shells.some(shell => !shell.owner.incarnation_id && !shell.owner.subagent_id
+          && (shell.status === 'running' || shell.exit_notification?.status === 'pending'))
+      })
+    }
+    const mcpTransport = systemMcp
+      ? createAgentMcpTransportFactory(request =>
+        this.rpcClient.callModuleManagerSensitive('agent_mcp', request, this.config.moduleId,
+          { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: request.operation === 'open' || request.operation === 'close' ? 95000 : 5000 }))
+      : createPersonalMcpTransport()
+    this.mcpConnector = new McpConnector(mcpTransport,
+      config => systemMcp || isSelectedPersonalRelease() ? builtinMcpCatalogue(config) : undefined)
 
     this.traceStore = new TraceStore(
       100,
@@ -1007,6 +1037,9 @@ export class UnifiedAgent extends ModuleBase {
       markerDir: path.join(getAgentDataDir(), 'schedule-script-active'),
       cwd: process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..'),
       deliver: (result) => this.deliverScheduleScriptResult(result),
+      managedScript: () => requiresManagedWork() ? (request, timeoutMs) =>
+        this.rpcClient.callModuleManagerSensitive('agent_schedule_script', request, this.config.moduleId,
+          { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs }) : undefined,
     })
     this.lspManager = createLSPManager()
     this.builtinSubagentRunner = new BuiltinSubagentRunner(
@@ -1242,6 +1275,24 @@ export class UnifiedAgent extends ModuleBase {
     return !!powerful?.apikey && !!powerful.model_id
   }
 
+  private async assertRuntimeExecutionProtection(): Promise<void> {
+    this.assertRuntimeExecutionAdmission()
+    await this.verifyRuntimeExecutionProtection()
+    this.assertRuntimeExecutionAdmission()
+  }
+
+  private async verifyRuntimeExecutionProtection(): Promise<void> {
+    try {
+      const proof = await this.rpcClient.callModuleManagerSensitive<VerifyExecutionReadyParams, VerifyExecutionReadyResult>(
+        'verify_execution_ready', {}, this.config.moduleId,
+        { authorizationBearer: ConfigLoader.getRuntimeBearer(), timeoutMs: 2000 },
+      )
+      if (!proof || typeof proof !== 'object' || Array.isArray(proof) || Object.keys(proof).join(',') !== 'ready' || proof.ready !== true) throw new Error('Unverified execution protection')
+    } catch (error) {
+      throw new ExecutionProtectionError(error)
+    }
+  }
+
   /**
 
    * 初始化智能体层
@@ -1389,6 +1440,7 @@ export class UnifiedAgent extends ModuleBase {
       },
       // P6-A §3.2：episode 消费（含沉默终态）即结算未 claim 的 request IDs。
       onAdminChatWakeConsumed: async (key, ids) => { await this.adminChatCorrelationStore().settleInbound(key, ids) },
+      onAdminChatWakeProtectionBlocked: (key, ids) => this.adminChatCorrelationStore().blockInboundExecution(key, ids),
       onWorkboardAdminUpdateConsumed: (key, revisions) => this.acknowledgeConsumedWorkboardNotices(key, revisions),
       // 人类消息渲染的时区（`formatChannelMessageLine` 的 ts 属性）。与 worker 侧
       // `buildBuiltinWorkerRuntime` 取同一个来源，避免 manager 与 worker 看到的时间对不上。
@@ -1552,6 +1604,9 @@ export class UnifiedAgent extends ModuleBase {
       },
       isRequestRetired: request => this.workspaceRetirements().request(request.manager_key, request.request_id, request.source_sha256),
       assertExecutionAdmission: () => this.assertRuntimeExecutionAdmission(),
+      personalTasks: this.personalTasks,
+      managedFileRpc: requiresManagedWork() ? request => this.callManagedFile(request) : undefined,
+      assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       isClosing: () => this.runtimeClosing,
       describeExecutionTools: (impl, principal) => {
         const permissions = narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, principal ?? null)
@@ -1662,6 +1717,13 @@ export class UnifiedAgent extends ModuleBase {
     return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration }
   }
 
+  private callManagedFile(request: AgentBuiltinFileRequest): Promise<AgentBuiltinFileResult> {
+    return this.rpcClient.callModuleManagerSensitive('agent_builtin_file', request, this.config.moduleId, {
+      authorizationBearer: ConfigLoader.getRuntimeBearer(),
+      timeoutMs: request.operation === 'read' ? 5000 : request.operation === 'start' ? 15000 : 95000,
+    }) as Promise<AgentBuiltinFileResult>
+  }
+
   private buildBuiltinWorkerRuntime(ctx: BuiltinRuntimeContext): SpawnSpec['builtin'] {
     if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
     // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
@@ -1675,6 +1737,7 @@ export class UnifiedAgent extends ModuleBase {
         ...(ctx.request_runtime && sources ? { request_runtime: { ...ctx.request_runtime, ceilings: sources } } : {}) }
     }
     return {
+      assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       prepareTools,
       getResolvedPermissions: () => ({ ...narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, current.principal_permissions ?? null), cli_access: workerCliExecutionPermissions(current.principal_permissions).cli_access }),
       adapter: adapterFromSdkEnv(sdkEnv),
@@ -1926,12 +1989,14 @@ export class UnifiedAgent extends ModuleBase {
     // 档位 = worker 固定档位 ∩ 派活人档位（见 `narrowWorkerPermissions`）。
     const fileSpecs: Record<string, [string, boolean]> = { Read: ['file_path', false], Write: ['file_path', true], Edit: ['file_path', true], Glob: ['path', false], Grep: ['path', false] }
     const internalNames = new Set(['Skill', 'Output', 'Kill', 'ListEntities'])
+    const managedFiles = requiresManagedWork()
     const external = new Set(externalTools)
     const fixedProduct = new Set([...tmpPageTools, ...imageTools])
     const effectiveTools = configFiltered.map(tool => {
       let authorization
-      if (builtinTools.includes(tool)) {
-        const file = fileSpecs[tool.name]
+      const builtin = builtinTools.includes(tool)
+      const file = builtin ? fileSpecs[tool.name] : undefined
+      if (builtin) {
         if (file) authorization = fileAuthorization('worker', () => principalPerms, () => workspaceRoot, file[0], file[1], ctx.managed_workspace)
         else if (tool.name === 'Bash') authorization = entryAuthorization('worker', 'shell', () => principalPerms)
         else if (internalNames.has(tool.name)) authorization = roleAuthorization('worker')
@@ -1941,9 +2006,9 @@ export class UnifiedAgent extends ModuleBase {
       else if (tool === workspaceGitTool) authorization = fileAuthorization('worker', () => principalPerms, () => workspaceRoot, 'workspace_root', false, ctx.managed_workspace)
       if (!authorization) throw new Error(`CAPABILITY_UNAVAILABLE: 未声明的 Worker 工具 ${tool.name}`)
       const policy = authorization
-      const actual = tool.name === 'Skill' ? { ...tool, call: (input: Record<string, unknown>, context: import('./engine/types.js').ToolCallContext) =>
+      let actual = tool.name === 'Skill' ? { ...tool, call: (input: Record<string, unknown>, context: import('./engine/types.js').ToolCallContext) =>
         createSkillTool({ availableSkills: this.resolveMainlineWorkerSkills({ ...ctx, principal_permissions: principalPerms ?? undefined }), getCwd: () => workspaceRoot }).call(input, context) } : tool
-      return authorizeTool(actual, { ...policy, check: async input => {
+      const check = async (input: Record<string, unknown>): Promise<PermissionDecision> => {
         if (!requestTools && ctx.resolve_permissions) principalPerms = await ctx.resolve_permissions()
         const decision = await policy.check(input)
         if (!decision.allowed) return decision
@@ -1959,7 +2024,24 @@ export class UnifiedAgent extends ModuleBase {
         const result = await gate({ event: 'PreToolUse', toolName: 'Bash', toolInput: input, workingDirectory: workspaceRoot },
           { workingDirectory: workspaceRoot, resolvedPermissions: principalPerms ?? undefined, senderIsMaster: false })
         return result.action === 'continue' ? { allowed: true } : { allowed: false, reason: result.message ?? 'CLI permission denied' }
-      } })
+      }
+      if (managedFiles && (file || tool === workspaceGitTool)) {
+        const incarnationId = ctx.incarnation_id ?? ctx.workspace_git?.incarnation_id
+        actual = {
+          ...tool,
+          traceMetadata: { ...tool.traceMetadata, managed_file_tool: true },
+          call: (input, context) => tool.call(input, {
+            ...context,
+            managedFile: {
+              worker_id: ctx.worker_id,
+              ...(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(incarnationId ?? '') ? { incarnation_id: incarnationId } : {}),
+              authorize: async () => (!context.authorizeManagedFileCall || await context.authorizeManagedFileCall()) && (await check(input)).allowed,
+              rpc: request => this.callManagedFile(request),
+            },
+          }),
+        }
+      }
+      return authorizeTool(actual, { ...policy, check })
     }).filter(tool => tool.authorization!.available())
     effectiveTools.push(authorizeTool(createGuidanceTool('worker', { computerUse: effectiveTools.some(tool => tool.traceMetadata?.computer_use_standard === true) }), roleAuthorization('worker')))
     assertAuthorizedTools(effectiveTools)
@@ -1974,6 +2056,8 @@ export class UnifiedAgent extends ModuleBase {
         toolContext,
         (requestTools ? requestTools.tools(false) : effectiveTools).filter((tool) => tool.name !== workspaceGitTool?.name && tool.name !== 'load_guidance' && tool.category !== 'desktop'),
         {
+          assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
+          personalTasks: this.personalTasks,
           prepareTools: async () => {
             if (ctx.resolve_permissions) principalPerms = await ctx.resolve_permissions()
             await requestTools?.refresh()
@@ -2074,14 +2158,18 @@ export class UnifiedAgent extends ModuleBase {
   }
 
   private attachBuiltinShellExitDispatcher(handler: AgentHandler): void {
-    handler.setBgShellJudge(createCostEffectiveBgShellJudge(() => {
+    const judge = createCostEffectiveBgShellJudge(() => {
       const connection = this.agentConfig?.model_config?.cost_effective
       if (!connection?.apikey || !connection.model_id) return undefined
       return {
         adapter: adapterFromSdkEnv(this.buildSdkEnv(connection)),
         model: connection.model_id,
       }
-    }))
+    })
+    handler.setBgShellJudge(async input => {
+      await this.assertRuntimeExecutionProtection()
+      return judge(input)
+    })
     handler.setWorkerGoalResolver(async (workerId) => {
       const matched = (await this.managerStack?.harness.listAllWorkers())?.find(
         (entry) => entry.worker.worker_id === workerId,
@@ -2193,6 +2281,15 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('get_worker_subagent_detail', this.handleGetWorkerSubagentDetail.bind(this))
     this.registerMethod('get_worker_subagent_trace', this.handleGetWorkerSubagentTrace.bind(this))
     this.registerMethod('reconnect_mcp_server', this.handleReconnectMcpServer.bind(this))
+    if (getProcessRpcPeer()) this.registerMethod('get_mcp_call_admission_status', (params: unknown): AgentMcpCallStatusResult => {
+      if (this.runtimeClosing || this.configStale || !this.configAuthenticated || this.configResourcesDetached) {
+        throw new RpcError('SERVICE_UNAVAILABLE', 'Tool call status unavailable')
+      }
+      if (!params || typeof params !== 'object' || Array.isArray(params) || Object.keys(params).length !== 0) {
+        throw new RpcError('INVALID_PARAMS', 'Tool call status accepts an empty request only')
+      }
+      return { config_revision: this.configRevision, paused_server_names: this.mcpConnector.getPausedCallServerNames() }
+    })
   }
 
   // ============================================================================
@@ -2351,11 +2448,15 @@ export class UnifiedAgent extends ModuleBase {
     const adminPort = await this.getAdminPort()
     const loaded = await ConfigLoader.pull(this.config.moduleId, this.rpcClient, `http://localhost:${adminPort}`)
     const prevRevision = this.configRevision
+    if (loaded.revision < prevRevision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置已更新，请重试。')
     const prevConnectedAt = this.mcpConnector.getServerStatuses().find((s) => s.name === serverName)?.last_connected_at
     const revisionAdvanced = loaded.revision > prevRevision
     if (revisionAdvanced) {
       await this.syncRuntimeConfigNow()
     }
+    const revision = this.configRevision
+    this.assertRuntimeExecutionAdmission()
+    if (revision < loaded.revision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置正在更新，请重试。')
     const target = (revisionAdvanced ? this.agentConfig?.mcp_servers : loaded.config.agent_config?.mcp_servers)
       ?.find((s) => s.name === serverName)
     if (!target) {
@@ -2373,6 +2474,8 @@ export class UnifiedAgent extends ModuleBase {
       }
     }
     const prepared = await this.computerUseOwner.prepare([target])
+    this.assertRuntimeExecutionAdmission()
+    if (this.configRevision !== revision) throw new RpcError('AGENT_RUNTIME_CONFIG_STALE', 'MCP 配置已更新，请重试。')
     const live = prepared[0] ? await this.mcpConnector.reconnectOne(prepared[0]) : undefined
     this.notifyRuntimeConfigApplied()
     return {
@@ -2484,7 +2587,7 @@ export class UnifiedAgent extends ModuleBase {
     const digest = candidate.model_config.cost_effective ?? candidate.model_config.powerful
     const nextWorkerSdk = worker ? this.buildSdkEnv(worker) : undefined
     const nextDigestSdk = digest ? this.buildSdkEnv(digest) : undefined
-    const nextMcp = await McpConnector.prepare(await this.computerUseOwner.prepare(candidate.mcp_servers ?? []))
+    const nextMcp = await this.mcpConnector.prepareReplacement(await this.computerUseOwner.prepare(candidate.mcp_servers ?? []))
     let nextImageConn: ImageConnInfo | undefined
     let nextImageCapability: { available: boolean; reason?: string } = { available: false }
     let coldHandler: AgentHandler | undefined
@@ -2667,30 +2770,31 @@ export class UnifiedAgent extends ModuleBase {
     await Promise.all(this.voiceDrains.values())
   }
 
+  private noteChannelIdentity(payload: { message: ChannelMessage; crab_display_name?: string; crab_self_handle?: string }): void {
+    const channel = payload.message.session.channel_id
+    if (payload.crab_display_name && channel) this.crabDisplayNames.set(channel, payload.crab_display_name)
+    if (payload.crab_self_handle && channel) this.crabSelfHandles.set(channel, payload.crab_self_handle)
+  }
+
+  private channelMessageNeedsImmediateAttention(message: ChannelMessage): boolean | Promise<boolean> {
+    const { session, features } = message
+    if (features.is_mention_crab) return true
+    const reply = features.quote_message_id ?? features.reply_to_message_id
+    return !!reply && (this.isKnownOutboundMessage(session.channel_id, session.session_id, reply)
+      || this.isDirectReplyToCrab(session.channel_id, session.session_id, reply, message.platform_timestamp))
+  }
+
   private async handleMessageReceived(payload: { message: ChannelMessage; friend: Friend; crab_display_name?: string; crab_self_handle?: string }): Promise<void> {
     // Runtime admission happens before any message metadata is cached or any downstream
     // routing/reply side effect is attempted.
     this.assertRuntimeExecutionAdmission()
-    const { message, friend, crab_display_name, crab_self_handle } = payload
+    const { message, friend } = payload
     const { session } = message
+    this.noteChannelIdentity(payload)
 
-    // 缓存 Crabot 群昵称（来自 Channel 事件）
-    if (crab_display_name && session.channel_id) {
-      this.crabDisplayNames.set(session.channel_id, crab_display_name)
-    }
-    // 缓存 Crabot 在该渠道里 @ 自己的稳定标识（多 bot 群必需，用于 prompt 区分）
-    if (crab_self_handle && session.channel_id) {
-      this.crabSelfHandles.set(session.channel_id, crab_self_handle)
-    }
-
-    // 群聊消息走注意力调度（@mention 或直接回复/引用 Crabot 原话立即触发巡检）
     if (session.type === 'group') {
-      const replyTargetId = message.features.quote_message_id ?? message.features.reply_to_message_id
-      let immediate = message.features.is_mention_crab
-      if (!immediate && replyTargetId) {
-        immediate = this.isKnownOutboundMessage(session.channel_id, session.session_id, replyTargetId)
-          || await this.isDirectReplyToCrab(session.channel_id, session.session_id, replyTargetId, message.platform_timestamp)
-      }
+      const urgency = this.channelMessageNeedsImmediateAttention(message)
+      const immediate = typeof urgency === 'boolean' ? urgency : await urgency
       this.attentionScheduler.enqueue(
         session.session_id,
         message,
@@ -3436,7 +3540,7 @@ export class UnifiedAgent extends ModuleBase {
       const adminPort = modules[0]?.port
       if (!adminPort) throw new Error('official Admin module is unavailable')
       const consumeResult = await this.rpcClient.callSensitive<
-        { assertion: string; expected: { manager_key: string; request_id: string; payload_sha256: string } },
+        { assertion: string; expected: { manager_key: 'admin-web::admin-chat'; request_id: string; payload_sha256: string } },
         { consumed?: unknown; expires_at?: unknown }
       >(adminPort, 'consume_admin_chat_assertion', {
         assertion: admin_chat_assertion,
@@ -3456,10 +3560,12 @@ export class UnifiedAgent extends ModuleBase {
       // 崩溃在两步之间时 Admin pending outbox 会签新 assertion 重放同一 exact message，
       // 由这里的 index 判定为 duplicate，保证最终只有一条 wake。
       const stack = this.requireManagerStack()
+      const assertionId = parseAdminChatAssertionId(admin_chat_assertion)
       await stack.principals.activateAdminChat('admin-web::admin-chat', {
-        assertionId: parseAdminChatAssertionId(admin_chat_assertion),
+        assertionId,
         expiresAt: consumeResult.expires_at,
       })
+      const expiresAt = Date.parse(consumeResult.expires_at)
       const admission = await this.adminChatCorrelationStore().admitInbound({
         kind: 'admin_chat_wake',
         request_id: callback_info.request_id,
@@ -3467,11 +3573,25 @@ export class UnifiedAgent extends ModuleBase {
         message_sha256: sha256CanonicalJson(message),
         message,
         received_at: new Date().toISOString(),
+      }, async () => {
+        let ready = true
+        try { await this.verifyRuntimeExecutionProtection() }
+        catch (error) {
+          if (!(error instanceof ExecutionProtectionError)) throw error
+          ready = false
+        }
+        if (Date.now() >= expiresAt) throw new RpcError('FORBIDDEN', 'Admin Chat assertion expired during readiness validation')
+        return ready
       })
+      if (admission === 'execution_protection_blocked') throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
       if (admission === 'duplicate') {
         return { decision_types: [] }
       }
-      return this.processAdminChatMessage(message, callback_info)
+      return this.processAdminChatMessage(message, callback_info).catch(async error => {
+        if (!(error instanceof ExecutionProtectionError)) throw error
+        await this.adminChatCorrelationStore().blockInboundExecution('admin-web::admin-chat', [callback_info.request_id])
+        throw new RpcError(EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE)
+      })
     }
 
     if (source_type !== 'admin_chat') {
@@ -3539,7 +3659,7 @@ export class UnifiedAgent extends ModuleBase {
 
   private async processAdminChatMessage(
     message: ChannelMessage,
-    callbackInfo: { source_module_id: string; request_id: string }
+    callbackInfo: { source_module_id: string; request_id: string },
   ): Promise<{ decision_types: string[]; task_ids?: string[] }> {
     // Admin Chat 使用固定 channel / session：不看消息自带的 session
     const sessionId = 'admin-chat'
@@ -3577,6 +3697,11 @@ export class UnifiedAgent extends ModuleBase {
         // 在此补发 fail-loud(否则 consumedEvents=false 不走 settleUnclaimedAdminChatWakes,
         // 失败无声)。占位气泡已随 PR #135 退役,此处 fail-loud 只负责把失败说出口。
         (settled) => {
+          if (settled.executionProtectionBlocked) {
+            void this.deliverDirectAdminChatReply(callbackInfo.request_id, EXECUTION_PROTECTION_RETRY_MESSAGE)
+              .catch(() => console.warn('[Admin Chat] execution protection message could not be delivered'))
+            return
+          }
           if (settled.outcome === 'failed' || settled.outcome === 'aborted') {
             console.error(
               `[${this.config.moduleId}] processAdminChatMessage injected episode outcome=${settled.outcome}`,
@@ -3587,6 +3712,7 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
     } catch (err) {
+      if (err instanceof ExecutionProtectionError) throw err
       // F2：episode 中途抛错。
       console.error(
         `[${this.config.moduleId}] processAdminChatMessage manager episode failed:`,
@@ -3605,6 +3731,7 @@ export class UnifiedAgent extends ModuleBase {
     // fail-loud(见上面回调);noteEpisodeSilence 在注入场景不触发(私聊同,仅影响排障
     // 日志)。RPC 先按"暂无直接回复"返回,真实回复由后续 delivery 推送(chat_push)。
     if (result.episodeId === '') return { decision_types: [] }
+    if (result.executionProtectionBlocked) throw new ExecutionProtectionError(result.error)
 
     if (result.outcome === 'failed' || result.outcome === 'aborted') {
       // F1：`ManagerLoop` 记下 failed/aborted 后**正常 resolve**，不抛。只写 try/catch 抓不住。
@@ -3685,7 +3812,7 @@ export class UnifiedAgent extends ModuleBase {
     specialization: string
   }> {
     const maxCapacity = this.agentConfig?.max_concurrent_tasks ?? 5
-    const currentTaskCount = this.agentHandler?.getActiveTaskCount() ?? 0
+    const currentTaskCount = this.personalTasks?.count ?? this.agentHandler?.getActiveTaskCount() ?? 0
 
     return {
       roles: Array.from(this.roles),
@@ -4225,13 +4352,14 @@ export class UnifiedAgent extends ModuleBase {
 
     const { registry } = this.requireManagerStack()
     if (params.script) {
-      await registry.authorizeSchedule({
+      const authorize = () => registry.authorizeSchedule({
         targetSession: params.target_session,
         creatorFriendId: params.creator_friend_id,
         isBuiltin: params.is_builtin,
         requireShell: true,
       })
-      await this.startScheduleScript(params)
+      await authorize()
+      await this.startScheduleScript(params, async () => { await authorize() })
       return { accepted: true }
     }
     const target = params.target_session
@@ -4318,7 +4446,7 @@ export class UnifiedAgent extends ModuleBase {
     throw new RpcError('FORBIDDEN', 'Agent execution is not authorized')
   }
 
-  private async startScheduleScript(params: TriggerScheduleParams): Promise<void> {
+  private async startScheduleScript(params: TriggerScheduleParams, authorizeManagedInput: () => Promise<void>): Promise<void> {
     const script = params.script!
     await this.scheduleScriptRunner.admit({
       scheduleId: params.schedule_id,
@@ -4332,7 +4460,7 @@ export class UnifiedAgent extends ModuleBase {
       targetSession: params.target_session,
       creatorFriendId: params.creator_friend_id,
       isBuiltin: params.is_builtin,
-    })
+    }, authorizeManagedInput)
   }
 
   private async deliverScheduleScriptResult(result: ScheduleScriptDelivery): Promise<void> {
@@ -4806,12 +4934,12 @@ export class UnifiedAgent extends ModuleBase {
   private async resolveWorkerConnectionAdminProvider(
     impl: import('./workers/types.js').CLIWorkerImplId,
     expectedPolicyRevision: number,
-  ): Promise<{ connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string }> {
+  ): Promise<{ connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string; policy_revision: number }> {
     const adminPort = this.adminPort
     if (!adminPort) throw new Error('Admin module is unavailable for resolve_worker_connection')
     const result = await this.rpcClient.callSensitive<
       { impl: string; expected_policy_revision: number },
-      { connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string }
+      { connection: import('./workers/connections/types.js').ResolvedWorkerConnection; connection_revision: string; policy_revision: number }
     >(
       adminPort,
       'resolve_worker_connection',
@@ -4819,6 +4947,9 @@ export class UnifiedAgent extends ModuleBase {
       this.config.moduleId,
       { authorizationBearer: ConfigLoader.getRuntimeBearer() },
     )
+    if (result?.policy_revision !== expectedPolicyRevision || this.adminPort !== adminPort) {
+      throw new Error('worker connection revision changed')
+    }
     if (result.connection.apikey) this.registerSecret(result.connection.apikey)
     return result
   }
@@ -4848,6 +4979,9 @@ export class UnifiedAgent extends ModuleBase {
     ) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    const restriction = externalExecutionRestriction(impl)
+    if (restriction) throw new Error(restriction)
+    assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     const operationId = params.operation_id
     const operation: import('./workers/operations/store.js').WorkerOperationRecord = {
@@ -4916,6 +5050,9 @@ export class UnifiedAgent extends ModuleBase {
     if (params.expected.action !== 'verify' || params.expected.impl !== impl || params.expected.operation_id !== params.operation_id) {
       throw new Error('assertion binding mismatch with requested operation')
     }
+    const restriction = externalExecutionRestriction(impl)
+    if (restriction) throw new Error(restriction)
+    assertHostExecutionAllowed()
     this.reserveWorkerOperation(impl)
     try {
       const adminPort = this.adminPort
@@ -4966,6 +5103,8 @@ export class UnifiedAgent extends ModuleBase {
   /** §12 grandfather inspect：只读 detect 两 CLI 并持久 observation（同 transaction 幂等重放）。 */
   private async handleInspectWorkerBootstrap(params: { transaction_id?: unknown }): Promise<{ observation: Record<string, unknown> }> {
     if (typeof params.transaction_id !== 'string' || !params.transaction_id) throw new Error('transaction_id is required')
+    // A historical committed observation cannot qualify an executor in a restricted deployment.
+    if (externalExecutionRestriction('codex')) return { observation: {} }
     const observation: Record<string, { installed: boolean; activated: boolean; version?: string }> = {}
     for (const impl of ['claude-code', 'codex'] as const) {
       const adapter = this.managerStack?.adapters.get(impl)
@@ -5008,6 +5147,8 @@ export class UnifiedAgent extends ModuleBase {
     for (const rawImpl of params.grandfather_impls) {
       if (rawImpl !== 'claude-code' && rawImpl !== 'codex') throw new Error(`invalid grandfather impl: ${String(rawImpl)}`)
       const impl = rawImpl as import('./workers/types.js').CLIWorkerImplId
+      const restriction = externalExecutionRestriction(impl)
+      if (restriction) throw new Error(restriction)
       const observed = tx.observation[impl]
       if (!observed?.installed || !observed.activated || !observed.version) {
         throw new Error(`grandfather impl ${impl} did not qualify at inspection`)
@@ -5952,14 +6093,21 @@ export class UnifiedAgent extends ModuleBase {
         for (const wake of pending) {
           if (this.workspaceRetirements().adminChat(key, wake.request_id, wake.message_sha256)) continue
           try {
-            await stack.registry.routeHumanMessages(
+            const outcome = await stack.registry.routeHumanMessages(
               'admin-web',
               'admin-chat',
               [wake.message],
               MASTER_FRIEND,
               { admin_chat_request_ids: [wake.request_id] },
             )
+            if (outcome.executionProtectionBlocked) {
+              await this.adminChatCorrelationStore().blockInboundExecution(key, [wake.request_id])
+            }
           } catch (error) {
+            if (error instanceof ExecutionProtectionError) {
+              await this.adminChatCorrelationStore().blockInboundExecution(key, [wake.request_id])
+              continue
+            }
             console.error(`[${this.config.moduleId}] admin chat wake replay failed for ${wake.request_id}:`,
               error instanceof Error ? error.message : String(error))
           }
@@ -6157,7 +6305,7 @@ export class UnifiedAgent extends ModuleBase {
       idle: this.sessionManager.getPendingSessionCount() === 0,
       processing_messages: this.sessionManager.getPendingSessionCount(),
       active_sessions: this.sessionManager.getActiveSessionCount(),
-      current_task_count: this.agentHandler?.getActiveTaskCount() ?? 0,
+      current_task_count: this.personalTasks?.count ?? this.agentHandler?.getActiveTaskCount() ?? 0,
       llm_status: this.isConfigured() ? 'ready' : 'not_configured',
       sdk_status: this.sdkEnvWorker ? 'ready' : 'not_configured',
       mcp_servers_count: this.mcpConnector.count,
@@ -6368,7 +6516,7 @@ export class UnifiedAgent extends ModuleBase {
       try {
         const prepared = await this.computerUseOwner.prepare(configs)
         if (!current()) return
-        candidate = await McpConnector.prepare(prepared)
+        candidate = await this.mcpConnector.prepareReplacement(prepared)
         if (!current()) return
         await this.mcpConnector.replaceWith(candidate)
         candidate = undefined

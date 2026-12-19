@@ -48,6 +48,16 @@ test('default first launch creates only external data and reopen uses the same d
   assert.equal(binding.readMacAppBinding({ home: f.home }).app_path, f.appPath)
   assert.deepEqual(f.selected, [selected, selected])
 })
+test('reopening a Mac install keeps the original data without extra dialogs', mac, async t => {
+  const f = fixture(t)
+  const selected = await exports.prepareMacAppData(f.options)
+  const marker = join(selected, 'human.txt')
+  writeFileSync(marker, 'original evidence', { flag: 'wx' })
+  assert.equal(await exports.prepareMacAppData(f.options), selected)
+  assert.equal(readFileSync(marker, 'utf8'), 'original evidence')
+  assert.deepEqual(f.selected, [selected, selected])
+  assert.equal(f.messages.length, 1)
+})
 test('failure to present the selected profile preserves its existing data choice for retry', mac, async t => {
   const f = fixture(t), present = f.options.onDataSelected
   f.options.onDataSelected = async () => { throw new Error('profile unavailable') }

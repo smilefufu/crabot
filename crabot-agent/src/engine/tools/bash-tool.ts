@@ -260,6 +260,8 @@ async function runForegroundWithGrace(
       return { output: resourceFailure(result.resources) ?? 'Command execution result is unknown: command aborted', isError: true }
     case 'spawn_error':
       return { output: result.message, isError: true }
+    case 'execution_unknown':
+      return { output: await formatBashToolExecutionError(result.message, result.stdout, result.stderr), isError: true }
     case 'limit_exceeded':
       return {
         output: formatCircuitBreakerMessage(result.limit, result.activeShells),

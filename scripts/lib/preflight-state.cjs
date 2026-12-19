@@ -32,7 +32,18 @@ function publish(dataDir, record, previousId = null) {
     else fs.writeFileSync(temporary, bytes, { flag: 'wx', mode: 0o600, flush: true })
     if ((read(dataDir)?.id ?? null) !== previousId) throw failure()
     if (previousId === null) fs.linkSync(temporary, target)
-    else fs.renameSync(temporary, target)
+    else {
+      const deadline = Date.now() + 500
+      for (;;) {
+        try { fs.renameSync(temporary, target); break }
+        catch (error) {
+          if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || Date.now() >= deadline) throw error
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(20, deadline - Date.now()))
+          if ((read(dataDir)?.id ?? null) !== previousId) throw failure()
+          if (Date.now() >= deadline) throw error
+        }
+      }
+    }
     if (process.platform !== 'win32') { const fd = fs.openSync(dataDir, 'r'); try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) } }
   } finally { fs.rmSync(temporary, { force: true }) }
 }

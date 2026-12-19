@@ -14,7 +14,7 @@ test('failed pinned preparation keeps previous payload and removes staging/lock'
   const product = join(temporary, 'product')
   const cache = join(temporary, 'cache')
   try {
-    for (const file of ['scripts/prepare-computer-use.mjs', 'scripts/computer-use/runtime.json', 'scripts/lib/computer-use-runtime.cjs', 'scripts/lib/scrapling-prepare.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/lib/run-bounded.mjs']) {
+    for (const file of ['scripts/prepare-computer-use.mjs', 'scripts/computer-use/runtime.json', 'scripts/lib/computer-use-runtime.cjs', 'scripts/lib/scrapling-prepare.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/lib/run-bounded.mjs', 'scripts/lib/scrapling-python-cache.mjs']) {
       await fs.mkdir(join(product, file, '..'), { recursive: true })
       await fs.copyFile(join(root, file), join(product, file))
     }
@@ -41,7 +41,7 @@ test('prepares a real Windows ZIP under a drive-like path even when PATH tar can
   const cache = join(temporary, 'cache')
   const run = promisify(execFile)
   try {
-    for (const file of ['scripts/prepare-computer-use.mjs', 'scripts/computer-use/runtime.json', 'scripts/lib/computer-use-runtime.cjs', 'scripts/lib/scrapling-prepare.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/lib/run-bounded.mjs']) {
+    for (const file of ['scripts/prepare-computer-use.mjs', 'scripts/computer-use/runtime.json', 'scripts/lib/computer-use-runtime.cjs', 'scripts/lib/scrapling-prepare.mjs', 'scripts/lib/scrapling-runtime.cjs', 'scripts/lib/run-bounded.mjs', 'scripts/lib/scrapling-python-cache.mjs']) {
       await fs.mkdir(join(product, file, '..'), { recursive: true })
       await fs.copyFile(join(root, file), join(product, file))
     }

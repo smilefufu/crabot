@@ -10,12 +10,14 @@
  * ④ `reconcileManagerStack` 对空台账快速返回空三桶。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import * as executionProtection from '../../src/engine/execution-protection.js'
 import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
 import type { PrincipalResolverDeps } from '../../src/manager/principal.js'
 import { buildManagerStack, reconcileManagerStack, type BootstrapDeps } from '../../src/manager/bootstrap.js'
+import type { HarnessDeps } from '../../src/workers/harness/harness.js'
 import { LedgerStore } from '../../src/workers/harness/ledger-store.js'
 import { NativeActivityStore } from '../../src/workers/harness/native-activity-store.js'
 import { InputDeliveryStore } from '../../src/workers/harness/input-delivery-store.js'
@@ -190,6 +192,96 @@ describe('manager bootstrap（P5 Task 1）', () => {
       ...overrides,
     }
   }
+
+  it.each(['unavailable on startup', 'withdrawn after startup'])(
+    'reads personal selection only when an external Worker needs it: %s', async phase => {
+      vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+      const unavailable = () => { throw new Error('fixture original installation no longer selected') }
+      const selected = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform')
+        .mockImplementation(phase === 'unavailable on startup' ? unavailable : () => 'win32')
+      const stack = buildManagerStack(makeDeps({ onWorkerTaskClosed: vi.fn() }))
+      try {
+        expect(selected).not.toHaveBeenCalled()
+        selected.mockImplementation(unavailable)
+        const host = vi.spyOn(stack.adapters.get('codex')!, 'provision')
+        const principal = await makePrincipalResolver().resolvePermissions({ channelId:'wechat', sessionId:'sess-boot', sessionType:'private' })
+        await expect(stack.harness.spawnWorker({ managerKey:'wechat::sess-boot', title:'test', prompt:'test', impl:'codex',
+          origin:{trigger_type:'message'}, report_to:{channel_id:'wechat',session_id:'sess-boot'}, principal_permissions:principal! }))
+          .rejects.toThrow('original installation no longer selected')
+        expect(selected).toHaveBeenCalledTimes(1)
+        expect(host).not.toHaveBeenCalled()
+        expect(await stack.ledger.listAllWorkers()).toEqual([])
+      } finally { await stack.dispose() }
+    })
+
+  it('uses one personal presence ledger for both tools and rechecks the original Agent before reservation', async () => {
+    const system = vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    const selected = vi.spyOn(executionProtection, 'installedPersonalExecutionPlatform').mockReturnValue(undefined)
+    let bearer = 'fixture-agent'
+    const check = vi.fn(async () => {})
+    const admit = vi.fn()
+    const stack = buildManagerStack(makeDeps({ assertExecutionAdmission: admit, assertExecutionProtectionReady: check,
+      coreRuntimeBearer: () => bearer }))
+    try {
+      const deps = (stack.harness as unknown as { deps: HarnessDeps }).deps
+      expect(deps.getPersonalWorkerPresences?.()).toBeUndefined()
+      selected.mockReturnValue('linux')
+      system.mockReturnValue(true)
+      expect(deps.getPersonalWorkerPresences?.()).toBeUndefined()
+      system.mockReturnValue(false)
+      bearer = ''
+      expect(() => deps.getPersonalWorkerPresences!()).toThrow('启动身份尚未就绪')
+      bearer = 'fixture-agent'
+      const owner = deps.getPersonalWorkerPresences!()!
+      expect(owner).toBeDefined()
+      expect(deps.getPersonalWorkerPresences!()).toBe(owner)
+      const originalTerminal = vi.spyOn(owner, 'verifiedTerminal').mockResolvedValue(null)
+      for (const impl of ['codex', 'claude-code'] as const) {
+        const { tmux } = stack.adapters.get(impl)! as unknown as { tmux: import('../../src/workers/tmux/driver.js').TmuxDriver }
+        expect(await tmux.isAlive('crabot-w-original-1')).toBe(false)
+        expect(originalTerminal).toHaveBeenCalledWith('crabot-w-original-1')
+        originalTerminal.mockClear()
+      }
+      const key = 'wechat::sess-boot' as ManagerKey
+      const worker = makeLedgerWorker({ workerId: 'w-original', impl: 'codex', spawnedBySession: key })
+      await stack.ledger.upsertWorker(key, worker.worker_id, () => ({ ...worker, incarnations: [] }))
+      const attempt = { worker_id: worker.worker_id, incarnation_id: '9ac912ec-b830-4cc0-af57-0d3f783927db', impl: 'codex' as const }
+      const read = async () => (await stack.ledger.findWorker(worker.worker_id))!.worker.external_presences
+      await owner.run(attempt, async () => {}, async () => {
+        expect(await read()).toEqual([{ incarnation_id: attempt.incarnation_id, impl: 'codex', phase: 'prepared' }])
+      }, { cancelled: () => true })
+      expect(await read()).toBeUndefined()
+      expect(admit).toHaveBeenCalled()
+      expect(check).toHaveBeenCalled()
+      const start = vi.fn()
+      check.mockImplementationOnce(async () => { bearer = 'other-agent' })
+      await expect(owner.run({ ...attempt, impl: 'claude-code' }, async () => {}, start)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      bearer = 'fixture-agent'
+      system.mockReturnValue(true)
+      await expect(owner.run(attempt, async () => {}, start)).rejects.toMatchObject({ code: 'FORBIDDEN' })
+      expect(start).not.toHaveBeenCalled()
+      expect(await read()).toBeUndefined()
+    } finally { await stack.dispose() }
+  })
+
+  it('uses development tree mode for installedPersonalExecutionPlatform and PersonalWorkerPresences when product requirement is absent', async () => {
+    vi.spyOn(executionProtection, 'requiresManagedSystemExecution').mockReturnValue(false)
+    vi.spyOn(executionProtection, 'isSelectedPersonalRelease').mockReturnValue(false)
+    vi.stubEnv('CRABOT_DEV', 'true')
+    vi.stubEnv('CRABOT_PRODUCT_REQUIRED', '')
+    expect(executionProtection.installedPersonalExecutionPlatform()).toBe(process.platform)
+    const stack = buildManagerStack(makeDeps({ assertExecutionAdmission: vi.fn(), assertExecutionProtectionReady: vi.fn(async () => {}),
+      coreRuntimeBearer: () => 'dev-agent' }))
+    try {
+      const deps = (stack.harness as unknown as { deps: HarnessDeps }).deps
+      expect(deps.getPersonalWorkerPresences?.()).toBeDefined()
+      vi.stubEnv('CRABOT_PRODUCT_REQUIRED', '1')
+      expect(executionProtection.installedPersonalExecutionPlatform()).toBeUndefined()
+    } finally {
+      vi.unstubAllEnvs()
+      await stack.dispose()
+    }
+  })
 
   it('keeps the group Memory fallback when refreshing an unchanged Worker authority', async () => {
     const permissions = (await makePrincipalResolver().resolvePermissions({ channelId: 'wechat', sessionId: 'sess-boot', sessionType: 'group' }))!

@@ -253,7 +253,9 @@ async function readTextWindow(filePath: string, offset: number, limit: number): 
   return { lines, truncated, reachedEof }
 }
 
-async function readOperation(input: Record<string, unknown>): Promise<LocalOperationResult> {
+type DisplayPath = (file: string) => string
+
+async function readOperation(input: Record<string, unknown>, displayPath: DisplayPath): Promise<LocalOperationResult> {
   const filePath = asString(input, 'file_path')
   if (!filePath) return { result: { output: 'Error reading file: file_path is required', isError: true } }
   const offset = asFiniteInteger(input.offset, 0)
@@ -272,14 +274,14 @@ async function readOperation(input: Record<string, unknown>): Promise<LocalOpera
     }
 
     if (isImageFile(filePath)) {
-      if (stat.size > MAX_IMAGE_SIZE) return { result: { output: `[Image too large: ${filePath}, ${stat.size} bytes]`, isError: false } }
+      if (stat.size > MAX_IMAGE_SIZE) return { result: { output: `[Image too large: ${displayPath(filePath)}, ${stat.size} bytes]`, isError: false } }
       const image = await fs.readFile(filePath)
       if (!await verifyImageDecodable(image)) {
-        return { result: { output: `图片解码失败（${filePath}，${stat.size} 字节）：文件不完整或已损坏，可能仍在被写入中。等写入它的命令退出后再读取。`, isError: true } }
+        return { result: { output: `图片解码失败（${displayPath(filePath)}，${stat.size} 字节）：文件不完整或已损坏，可能仍在被写入中。等写入它的命令退出后再读取。`, isError: true } }
       }
       const compressed = await compressImage({ media_type: inferMediaType(undefined, filePath), data: image.toString('base64') })
       return {
-        result: { output: `[Image: ${filePath}, ${stat.size} bytes]`, isError: false, images: [compressed] },
+        result: { output: `[Image: ${displayPath(filePath)}, ${stat.size} bytes]`, isError: false, images: [compressed] },
       }
     }
 
@@ -296,7 +298,7 @@ async function readOperation(input: Record<string, unknown>): Promise<LocalOpera
     const complete = !window.truncated && (window.reachedEof || window.lines.length >= limit)
     return {
       result: { output, isError: false },
-      ...(complete ? { effect: { kind: 'read_observation' as const, path: filePath, mtime_ms: stat.mtimeMs, offset, limit } } : {}),
+      ...(complete ? { effect: { kind: 'read_observation' as const, path: displayPath(filePath), mtime_ms: stat.mtimeMs, offset, limit } } : {}),
     }
   } catch (error) {
     return { result: { output: `Error reading file: ${error instanceof Error ? error.message : String(error)}`, isError: true } }
@@ -341,13 +343,13 @@ async function atomicWrite(filePath: string, content: string): Promise<void> {
   }
 }
 
-async function writeOperation(input: Record<string, unknown>): Promise<LocalOperationResult> {
+async function writeOperation(input: Record<string, unknown>, displayPath: DisplayPath): Promise<LocalOperationResult> {
   const filePath = asString(input, 'file_path')
   const content = asString(input, 'content')
   if (!filePath || content === undefined) return { result: { output: 'Failed to write file: file_path and content are required', isError: true } }
   try {
     await atomicWrite(filePath, content)
-    return { result: { output: `Successfully wrote ${byteLength(content)} bytes to ${filePath}`, isError: false } }
+    return { result: { output: `Successfully wrote ${byteLength(content)} bytes to ${displayPath(filePath)}`, isError: false } }
   } catch (error) {
     return { result: { output: `Failed to write file: ${error instanceof Error ? error.message : String(error)}`, isError: true } }
   }
@@ -461,7 +463,7 @@ async function transformFile(filePath: string, oldString: string, newString: str
   }
 }
 
-async function editOperation(input: Record<string, unknown>): Promise<LocalOperationResult> {
+async function editOperation(input: Record<string, unknown>, displayPath: DisplayPath): Promise<LocalOperationResult> {
   const filePath = asString(input, 'file_path')
   const oldString = asString(input, 'old_string')
   const newString = asString(input, 'new_string')
@@ -487,7 +489,7 @@ async function editOperation(input: Record<string, unknown>): Promise<LocalOpera
   }
   const lineList = scan.lines.join(', ')
   const suffix = scan.lines.length < scan.count ? ` (first ${scan.lines.length} shown)` : ''
-  return { result: { output: `Edited ${filePath}: replaced ${scan.count} occurrence(s) at line(s) ${lineList}${suffix}`, isError: false } }
+  return { result: { output: `Edited ${displayPath(filePath)}: replaced ${scan.count} occurrence(s) at line(s) ${lineList}${suffix}`, isError: false } }
 }
 
 function addGlobCandidate(candidates: string[], value: string): void {
@@ -586,7 +588,7 @@ function formatGrepOutput(stdout: string, headLimit: number): string {
   return selected.length === 0 ? 'No matches found' : selected.join('\n')
 }
 
-async function grepOperation(input: Record<string, unknown>): Promise<LocalOperationResult> {
+async function grepOperation(input: Record<string, unknown>, displayPath: DisplayPath): Promise<LocalOperationResult> {
   const pattern = asString(input, 'pattern')
   const searchRoot = asString(input, 'path')
   if (!pattern || !searchRoot) return { result: { output: 'Grep error: pattern and path are required', isError: true } }
@@ -594,7 +596,7 @@ async function grepOperation(input: Record<string, unknown>): Promise<LocalOpera
     const cwd = asString(input, 'calling_cwd') ?? searchRoot
     return {
       result: {
-        output: `Grep error: 搜索路径不存在：${searchRoot}（当前 cwd=${cwd}）。` +
+        output: `Grep error: 搜索路径不存在：${displayPath(searchRoot)}（当前 cwd=${displayPath(cwd)}）。` +
           '若目标在别的项目目录，请先用 set_cwd 锚定到该项目，或给 path 传绝对路径。',
         isError: true,
       },
@@ -635,7 +637,7 @@ async function grepOperation(input: Record<string, unknown>): Promise<LocalOpera
   if (result.exitCode === 2 && !result.stdout) {
     return { result: { output: `Grep error: ${stderr || 'ripgrep exited with code 2'}`, isError: true } }
   }
-  const absoluteOutput = result.stdout.replace(/^\.[\\/]/gm, () => path.join(searchCwd, path.sep))
+  const absoluteOutput = result.stdout.replace(/^\.[\\/]/gm, () => path.join(displayPath(searchCwd), path.sep))
   let output = formatGrepOutput(absoluteOutput, headLimit)
   if (result.truncated && !result.timedOut && !output.endsWith(grepTruncationHint())) output += grepTruncationHint()
   if (result.timedOut) output += '\n[搜索超时，结果可能不完整。请用更具体的 path / glob 缩小范围。]'
@@ -731,13 +733,14 @@ async function skillOperation(input: Record<string, unknown>): Promise<LocalOper
   }
 }
 
-export async function executeLocalHostOperation(operation: LocalHostOperation, input: Record<string, unknown>): Promise<LocalOperationResult> {
+export async function executeLocalHostOperation(operation: LocalHostOperation, input: Record<string, unknown>,
+  displayPath: DisplayPath = file => file): Promise<LocalOperationResult> {
   switch (operation) {
-    case 'read': return readOperation(input)
-    case 'write': return writeOperation(input)
-    case 'edit': return editOperation(input)
+    case 'read': return readOperation(input, displayPath)
+    case 'write': return writeOperation(input, displayPath)
+    case 'edit': return editOperation(input, displayPath)
     case 'glob': return globOperation(input)
-    case 'grep': return grepOperation(input)
+    case 'grep': return grepOperation(input, displayPath)
     case 'skill': return skillOperation(input)
   }
 }

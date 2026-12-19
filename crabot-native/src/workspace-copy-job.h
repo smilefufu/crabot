@@ -40,15 +40,6 @@ static const napi_type_tag WorkspaceCopyJobTag = { 0x435241424f54434fULL, 0x5059
 static std::runtime_error WorkspaceCopyError(const char* operation) {
   return std::runtime_error(std::string(operation) + " (Windows " + std::to_string(GetLastError()) + ")");
 }
-static std::wstring WorkspaceCopyQuote(const std::wstring& text) {
-  std::wstring result = L"\""; size_t slashes = 0;
-  for (auto character : text) {
-    if (character == L'\\') { slashes++; continue; }
-    result.append(character == L'"' ? slashes * 2 + 1 : slashes, L'\\');
-    slashes = 0; result += character;
-  }
-  result.append(slashes * 2, L'\\'); return result + L'"';
-}
 struct WorkspaceCopyStartup {
   std::vector<unsigned char> storage;
   LPPROC_THREAD_ATTRIBUTE_LIST list = nullptr;
@@ -123,7 +114,7 @@ static napi_value CreateWorkspaceCopyJob(napi_env env, napi_callback_info info) 
     if (!systemSize || systemSize >= system.size() || !windowsSize || windowsSize >= windows.size() || !tempSize || tempSize >= temporary.size()) throw WorkspaceCopyError("Cannot resolve Windows copy environment");
     const std::wstring directory(system.data()), executable = directory + L"\\robocopy.exe";
     // Robocopy parses the extended-length prefix as a network path; local DOS pins retain their original native paths.
-    std::wstring command = WorkspaceCopyQuote(executable) + L" " + WorkspaceCopyQuote(source->path.substr(4)) + L" " + WorkspaceCopyQuote(target->path.substr(4))
+    std::wstring command = WindowsQuoteProcessArgument(executable) + L" " + WindowsQuoteProcessArgument(source->path.substr(4)) + L" " + WindowsQuoteProcessArgument(target->path.substr(4))
       + L" /E /COPY:DATS /DCOPY:DATE /SL /SJ /R:0 /W:0 /NFL /NDL /NJH /NJS /NP";
     if (command.size() >= 32767) throw std::runtime_error("Workspace copy command is too long");
     std::vector<wchar_t> commandLine(command.begin(), command.end()); commandLine.push_back(0);
