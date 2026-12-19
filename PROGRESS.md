@@ -4,7 +4,7 @@
 
 - PR [#308](https://github.com/smilefufu/crabot/pull/308)（squash merge `adeaa328`，`@claude` Approve [run `50409538602`](https://github.com/smilefufu/crabot/actions/runs/50409538602) 后 `merge-gate` 自动合并；分支收口提交 `086fe813d`）：依据 `crabot-docs` `db001a6`（Spec `2026-12-17-{system-sandbox-personal-resource,sandbox-simplification-and-request-workspace,linux-system-request-workspace,protected-workspace-git-observation,personal-worker-application}-design.md` 及 `research/2026-12-14-harness-remaining-deliveries.md`），主仓合入 Linux `--system` 容器隔离与预算执行（cgroup 硬限额、重启恢复、`default_task` `w-request-<64 hex>` 请求工作区绑定、`inspect_workspace_git` 只读 Git 检查，Stage 3B 移除 system 外部终端容器链路）以及个人版轻量保护（Stage 3A 移除个人 OS 沙盒/MXC，保留内存压力准入、3 名额外部 Worker 上限与进程树收尾，并恢复私聊/群聊入站合批与 `SessionLane` / `AttentionScheduler`）。
 - 跨平台实测与 CI 全绿回执（同源 `cece89300` → `086fe813d`）：`core-cli-integration.yml` 四平台矩阵（[`50356536698`](https://github.com/smilefufu/crabot/actions/runs/50356536698)）、`darwin-arm64` `.dmg` 候选包（[`50356546459`](https://github.com/smilefufu/crabot/actions/runs/50356546459)）、`win32-x64` `.exe` 候选包与真实 EXE UI/容量/ACL 验收（[`50356555883`](https://github.com/smilefufu/crabot/actions/runs/50356555883)）全部 `success`，并具备 Mac ARM64 个人 CLI 包、Linux ARM64 一次性 system/个人 VM 及 Linux x64 原生构建/双 KVM 转换全链实测。
-- **后续（`@claude` 非阻塞记录 / 发布待办）**：确认 dispatch 阶段 `execution_protection_blocked` 已入站消息保留历史且不按原 `request_id` 重投的 UX 预期；清理或迁移根目录 `HANDOFF-2026-12-08-harness-sandbox.md`；正式发布标签时由 `release.yml` 完成 `.dmg` Apple Developer 签名与公证。
+- **后续（`@claude` 非阻塞记录 / 发布待办）**：确认 dispatch 阶段 `execution_protection_blocked` 已入站消息保留历史且不按原 `request_id` 重投的 UX 预期；正式发布标签时由 `release.yml` 完成 `.dmg` Apple Developer 签名与公证（根目录 `HANDOFF-2026-12-08-harness-sandbox.md` 已清理）。
 
 ### 受管 worktree 自动清理与 system-tasks 上下文同步（2026-12-18，PR #307 已合并）
 
