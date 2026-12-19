@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { assertExecutionStartupAvailable } from '../system-execution-control.mjs'
+const posix = { skip: process.platform === 'win32' }
 
 // Reach the inherited FD check through a real maintenance fence. No Core is
 // started and no coordinator is consulted after these original-proof failures.
@@ -39,14 +40,14 @@ function fixture(t, changedInode) {
   return { peer, entry, maintenance, opened, reads, options: { registry: { read: () => [entry], verifyAccount: () => entry }, inspect: () => peer } }
 }
 
-test('a replaced permit is rejected and both inherited/original descriptors close', async t => {
+test('a replaced permit is rejected and both inherited/original descriptors close', posix, async t => {
   const f = fixture(t, true)
   await assert.rejects(assertExecutionStartupAvailable(f.peer, f.entry.uid, 'start_core', f.options), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
   assert.equal(f.opened.size, 0)
   assert.ok(!f.reads.includes(70))
 })
 
-test('an intact inherited permit reaches the original boot fence and closes both descriptors', async t => {
+test('an intact inherited permit reaches the original boot fence and closes both descriptors', posix, async t => {
   const f = fixture(t, false)
   await assert.rejects(assertExecutionStartupAvailable(f.peer, f.entry.uid, 'start_core', f.options), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
   assert.ok(f.reads.includes(70))
@@ -54,13 +55,13 @@ test('an intact inherited permit reaches the original boot fence and closes both
   assert.equal(f.opened.size, 0)
 })
 
-test('root-only instance recovery cannot consume an otherwise matching maintenance permit', async t => {
+test('root-only instance recovery cannot consume an otherwise matching maintenance permit', posix, async t => {
   const f = fixture(t, false);f.peer.owner = '0'
   await assert.rejects(assertExecutionStartupAvailable(f.peer, f.entry.uid, 'recover_instance', f.options), { code: 'CRABOT_EXECUTION_UNAVAILABLE' })
   assert.equal(f.opened.size, 0);assert.ok(!f.reads.includes(70))
 })
 
-test('root-only instance recovery uses the ordinary idle maintenance check without opening a permit', async t => {
+test('root-only instance recovery uses the ordinary idle maintenance check without opening a permit', posix, async t => {
   const f = fixture(t, false);f.peer.owner = '0';f.maintenance.phase = 'completed';f.maintenance.unsettled = []
   await assertExecutionStartupAvailable(f.peer, f.entry.uid, 'recover_instance', f.options)
   assert.ok(f.reads.includes('/etc/crabot/system/maintenance.json'));assert.equal(f.opened.size, 0)

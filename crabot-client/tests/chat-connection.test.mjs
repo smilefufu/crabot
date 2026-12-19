@@ -82,7 +82,8 @@ test('maxReconnectDelayMs caps exponential backoff delays', async () => {
       socket: () => { tries += 1; throw new Error('down') },
     })
     connection.connect()
-    await pauseOrig(30)
+    const deadline = Date.now() + 500
+    while (tries < 5 && Date.now() < deadline) await pauseOrig(10)
     assert.equal(tries, 5)
     assert.deepEqual(delays, [500, 1000, 1200, 1200])
     connection.disconnect()

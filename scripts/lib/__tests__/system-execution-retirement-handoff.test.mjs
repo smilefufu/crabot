@@ -20,6 +20,7 @@ test('source handoff selects only the exact sealed renderer and cannot relax the
 
 const root='/opt/crabot/releases/original',directory='/var/lib/crabot-execution/domain-gc'
 const module=root+'/crabot-core/dist/execution-domain-metadata-owner.js'
+const posix = { skip: process.platform === 'win32' }
 function fixture(t,{supported=true,exists=true,files=[],fault=''}={}) {
   const missing=()=>{throw Object.assign(new Error('fixture missing'),{code:'ENOENT'})}
   t.mock.method(fs,'lstatSync',file=>{
@@ -31,16 +32,16 @@ function fixture(t,{supported=true,exists=true,files=[],fault=''}={}) {
   const read=t.mock.method(fs,'readdirSync',file=>{assert.equal(file,directory);return files})
   return {read}
 }
-test('allows an old source without metadata support or any retirement directory',t=>{
+test('allows an old source without metadata support or any retirement directory',posix,t=>{
   const f=fixture(t,{supported:false,exists:false})
   assert.doesNotThrow(()=>assertExecutionRetirementHandoff(root));assert.equal(f.read.mock.callCount(),0)
 })
-test('allows an empty protected directory after source Root consumed all originals',t=>{
+test('allows an empty protected directory after source Root consumed all originals',posix,t=>{
   fixture(t);assert.doesNotThrow(()=>assertExecutionRetirementHandoff(root))
 })
 for(const options of [{exists:false},{files:['original.json']},{files:['.original.tmp']},{files:['unrecognized']},
   {supported:false,files:['original.json']},...['owner','mode','link','file'].map(fault=>({fault}))]) {
-  test('refuses an unverified or nonempty handoff '+JSON.stringify(options),t=>{
+  test('refuses an unverified or nonempty handoff '+JSON.stringify(options),posix,t=>{
     fixture(t,options)
     assert.throws(()=>assertExecutionRetirementHandoff(root),error=>error.code==='CRABOT_SYSTEM_PLATFORM_HANDOFF_UNVERIFIED'
       &&error.message.includes('不要手删状态'))

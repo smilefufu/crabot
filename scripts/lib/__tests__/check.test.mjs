@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 let output
+let dataDir
 
 beforeEach(() => {
   vi.resetModules()
@@ -11,22 +15,30 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.unstubAllEnvs()
+  if (dataDir) {
+    rmSync(dataDir, { recursive: true, force: true })
+    dataDir = undefined
+  }
 })
 
-function services({ offset = 0, modules = [{ module_id: 'admin-web', port: 19042 }], discoveryFails = false, failures = false } = {}) {
+function services({ offset = 0, modules = [{ module_id: 'admin-web', port: 19042 }], discoveryFails = false, failures = false, legacyPid = true } = {}) {
+  dataDir = mkdtempSync(join(tmpdir(), 'crabot-check-test-'))
+  if (legacyPid) writeFileSync(join(dataDir, 'mm.pid'), '12345\n')
+  vi.stubEnv('DATA_DIR', dataDir)
   vi.stubEnv('CRABOT_PORT_OFFSET', String(offset))
-  const mm = `http://localhost:${19000 + offset}`
+  const mm = `http://127.0.0.1:${19000 + offset}`
   const web = `http://localhost:${3000 + offset}`
   const admin = modules.find((m) => m.module_id === 'admin-web')
+  const adminHealth = Number.isInteger(admin?.port) ? `http://127.0.0.1:${admin.port}/health` : null
   const fetchImpl = vi.fn(async (url, options = {}) => {
-    if (url === `http://127.0.0.1:${19000 + offset}/list_modules` && options.method === 'POST') {
+    if (url === `${mm}/list_modules` && options.method === 'POST') {
       if (discoveryFails) throw new Error('ECONNREFUSED')
       return Response.json({ success: true, data: { modules } })
     }
     if (url === `${web}/health` && (options.method ?? 'GET') === 'GET') {
       return Response.json({ status: 'healthy' })
     }
-    if (url === `${mm}/health` || url === `http://localhost:${admin?.port}/health`) {
+    if (url === `${mm}/health` || (adminHealth && url === adminHealth)) {
       if (options.method !== 'POST') return new Response('', { status: 405 })
       if (failures && url === `${mm}/health`) throw new Error('ECONNREFUSED')
       return Response.json({ success: true, data: { status: 'healthy' } }, { status: failures ? 503 : 200 })
@@ -52,16 +64,16 @@ describe('crabot check', () => {
     await import('../../check.mjs')
 
     for (const url of [
-      `http://localhost:${19000 + offset}/health`,
+      `http://127.0.0.1:${19000 + offset}/health`,
       `http://127.0.0.1:${19000 + offset}/list_modules`,
-      `http://localhost:${adminPort}/health`,
+      `http://127.0.0.1:${adminPort}/health`,
     ]) {
       expect(fetchImpl).toHaveBeenCalledWith(url, expect.objectContaining({
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
       }))
     }
     expect(fetchImpl.mock.calls.filter(([url]) => url.endsWith('/list_modules'))).toHaveLength(1)
-    expect(fetchImpl.mock.calls.some(([url]) => url === `http://localhost:${19001 + offset}/health`)).toBe(false)
+    expect(fetchImpl.mock.calls.some(([url]) => url === `http://127.0.0.1:${19001 + offset}/health`)).toBe(false)
     expect(fetchImpl.mock.calls.some(([url, opts]) => url === `http://localhost:${3000 + offset}/health` && (opts.method ?? 'GET') === 'GET')).toBe(true)
     expect(lines()).toMatch(new RegExp(`Admin \\(RPC\\)\\s+:${adminPort}`))
     expect(lines().match(/\u001b\[32m●/g)).toHaveLength(3)
@@ -78,7 +90,7 @@ describe('crabot check', () => {
     await import('../../check.mjs')
 
     expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(expect.arrayContaining([
-      'http://127.0.0.1:19000/list_modules', 'http://localhost:19000/health', 'http://localhost:3000/health',
+      'http://127.0.0.1:19000/list_modules', 'http://127.0.0.1:19000/health', 'http://localhost:3000/health',
     ]))
     expect(fetchImpl).toHaveBeenCalledTimes(3)
     expect(lines()).toMatch(/\u001b\[31m●\u001b\[0m Admin \(RPC\).*\(port unavailable\)/)
@@ -90,7 +102,19 @@ describe('crabot check', () => {
     await import('../../check.mjs')
 
     expect(lines()).toMatch(/Module Manager\s+:19000\s+\(unreachable\)/)
-    expect(lines()).toMatch(/Admin \(RPC\)\s+:19042\s+\(HTTP 503\)/)
+    expect(lines()).toMatch(/Admin \(RPC\)\s+:19042\s+\(unreachable\)/)
+    expect(lines().match(/\u001b\[31m●/g)).toHaveLength(2)
+    expect(lines().match(/\u001b\[32m●/g)).toHaveLength(1)
+  })
+
+  it('skips legacy HTTP RPC probes when neither runtime-control nor mm.pid exists', async () => {
+    const fetchImpl = services({ legacyPid: false })
+
+    await import('../../check.mjs')
+
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual(['http://localhost:3000/health'])
+    expect(lines()).toMatch(/Module Manager\s+:19000\s+\(unreachable\)/)
+    expect(lines()).toMatch(/Admin \(RPC\)\s+\(port unavailable\)/)
     expect(lines().match(/\u001b\[31m●/g)).toHaveLength(2)
     expect(lines().match(/\u001b\[32m●/g)).toHaveLength(1)
   })

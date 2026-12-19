@@ -1,5 +1,6 @@
 param([string]$Installer, [string]$Node)
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 $temporary = Join-Path $env:TEMP ('crabot-remote-test-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $temporary | Out-Null
 $originalTemp = $env:TEMP

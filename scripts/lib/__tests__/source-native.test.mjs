@@ -215,6 +215,80 @@ test('a principal that may only add entries beside the native inputs is trusted;
   assert.equal(script.includes('"S-1-5-11"'), false, 'Authenticated Users must not be a trusted writer or owner')
   assert.ok(script.includes('throw ("Writable native path: "+$p+" "+$r.IdentityReference.Value+" "+$r.FileSystemRights)'), 'a refusal names the path, the principal and the rights')
 })
+test('Windows ARM64 prefers non-symlink PowerShell 7 under ProgramFiles and falls back to Windows PowerShell 5.1; x64 stays on 5.1', () => {
+  const require = createRequire(import.meta.url), nodeFs = require('node:fs'), source = nodeFs.readFileSync(path.join(product, 'scripts/lib/native-build.cjs'), 'utf8')
+  const candidate = path.join('fixed-program-files', 'PowerShell/7/pwsh.exe'), legacy = path.join('fixed-system-root', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const runCase = (arch, candidateStat) => {
+    const module = { exports: {} }
+    let call
+    vm.runInNewContext(source, {
+      module,
+      process: { platform: 'win32', arch, env: { sYsTeMrOoT: 'fixed-system-root', pRoGrAmFiLeS: 'fixed-program-files' } },
+      require: name => {
+        if (name === 'node:child_process') return { execFileSync: (command, args, options) => { call = { command, script: args.at(-1), options } } }
+        if (name === 'node:fs') {
+          return { ...nodeFs, lstatSync: (target, ...rest) => {
+            if (target !== candidate) return nodeFs.lstatSync(target, ...rest)
+            if (!candidateStat) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            return candidateStat
+          } }
+        }
+        return require(name)
+      },
+    })
+    module.exports.trustedPaths(product.replace(/[\\/]$/, ''), [])
+    return call
+  }
+  const armPwsh = runCase('arm64', { isSymbolicLink: () => false, isFile: () => true })
+  assert.equal(armPwsh.command, candidate)
+  assert.equal(armPwsh.options.timeout, 30000)
+  assert.equal(armPwsh.options.env.POWERSHELL_UPDATECHECK, 'Off')
+  assert.equal(armPwsh.options.env.POWERSHELL_TELEMETRY_OPTOUT, '1')
+  assert.match(armPwsh.script, /Microsoft\.PowerShell\.Security\\Get-Acl -LiteralPath \("Microsoft\.PowerShell\.Core\\FileSystem::"\+\$p\)/)
+  assert.match(armPwsh.script, /\[IO\.Directory\]::Exists\(\$p\)/)
+  assert.equal(armPwsh.script.includes('"S-1-5-11"'), false)
+  for (const fallback of [
+    runCase('arm64', null),
+    runCase('arm64', { isSymbolicLink: () => true, isFile: () => true }),
+  ]) {
+    assert.equal(fallback.command, legacy)
+    assert.equal(fallback.options.timeout, 60000)
+    assert.equal(fallback.options.env.POWERSHELL_UPDATECHECK, undefined)
+    assert.match(fallback.script, /\[IO\.Directory\]::GetAccessControl\(\$p\)/)
+  }
+  const x64 = runCase('x64', { isSymbolicLink: () => false, isFile: () => true })
+  assert.equal(x64.command, legacy)
+  assert.equal(x64.options.timeout, 30000)
+  assert.equal(x64.options.env.POWERSHELL_UPDATECHECK, undefined)
+  // Stripped-env child launchers omit PROGRAMFILES; arm64 derives Program Files from SYSTEMROOT's drive root.
+  const derivedCandidate = path.join('C:\\', 'Program Files', 'PowerShell/7/pwsh.exe')
+  const derivedLegacy = path.join('C:\\Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const runStripped = (arch, stat) => {
+    const module = { exports: {} }
+    let call
+    vm.runInNewContext(source, {
+      module,
+      process: { platform: 'win32', arch, env: { SYSTEMROOT: 'C:\\Windows' } },
+      require: name => {
+        if (name === 'node:child_process') return { execFileSync: (command, _args, options) => { call = { command, options } } }
+        if (name === 'node:fs') {
+          return { ...nodeFs, lstatSync: (target, ...rest) => {
+            if (target !== derivedCandidate) return nodeFs.lstatSync(target, ...rest)
+            if (!stat) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+            return stat
+          } }
+        }
+        return require(name)
+      },
+    })
+    module.exports.trustedPaths(product.replace(/[\\/]$/, ''), [])
+    return call
+  }
+  assert.equal(runStripped('arm64', { isSymbolicLink: () => false, isFile: () => true }).command, derivedCandidate)
+  assert.equal(runStripped('arm64', { isSymbolicLink: () => true, isFile: () => true }).command, derivedLegacy)
+  assert.equal(runStripped('arm64', null).command, derivedLegacy)
+  assert.equal(runStripped('x64', { isSymbolicLink: () => false, isFile: () => true }).command, derivedLegacy)
+})
 test('a real directory grants may only add entries; changing existing native inputs is refused', { skip: process.platform !== 'win32' }, async t => {
   const run = promisify(execFile), parent = path.join(await fs.realpath(tmpdir()), 'Crabot 原生目录权限 ' + randomUUID())
   identity.createPrivateDirectory(parent)

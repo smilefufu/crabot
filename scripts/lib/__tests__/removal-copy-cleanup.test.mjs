@@ -20,7 +20,7 @@ async function fixture(t) {
   if (windows) { identity.writePrivateFile(helper, ''); await fs.writeFile(helper, await fs.readFile(native)) }
   else await fs.copyFile(native, helper)
   const fixture = { parent, root, helper, close: async () => {} }
-  t.after(async () => { await fixture.close(); await fs.rm(parent, { recursive: true, force: true }) })
+  t.after(async () => { await fixture.close(); await fs.rm(parent, { recursive: true, force: true, ...(windows ? { maxRetries: 20, retryDelay: 200 } : {}) }) })
   return fixture
 }
 test('the cleanup binary rejects an unrelated parent without touching the private copy', async t => {
@@ -54,11 +54,12 @@ for (const mode of ['complete', 'changed-file', 'unknown-file', 'profile-symlink
     const exited = once(child, 'exit'); let output = '', errors = '', peer
     child.stderr.on('data', bytes => { errors += bytes.toString() })
     f.close = async () => {
-      for (const item of [peer, parent]) if (item && identity.sameProcess(item, identity.inspectProcess(item.pid))) process.kill(item.pid, 'SIGKILL')
+      const live = [peer, parent].filter(Boolean)
+      for (const item of live) if (identity.sameProcess(item, identity.inspectProcess(item.pid))) process.kill(item.pid, 'SIGKILL')
       await exited
-      if (peer) {
+      if (live.length) {
         const deadline = Date.now() + 5000
-        while (probeKnownProcessExit([peer]).state !== 'stopped') {
+        while (probeKnownProcessExit(live).state !== 'stopped') {
           if (Date.now() > deadline) throw Error('Cleanup fixture exit remains unverified; private files retained')
           await new Promise(resolve => setTimeout(resolve, 10))
         }

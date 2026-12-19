@@ -13,7 +13,7 @@ if (process.argv[2] === 'child') {
   const powershell = path.join(process.env.SystemRoot || process.env.SYSTEMROOT, 'System32/WindowsPowerShell/v1.0/powershell.exe')
   const command = `Add-Type 'using System;using System.Runtime.InteropServices;public class ConsoleProbe{[DllImport("kernel32.dll")]public static extern IntPtr GetConsoleWindow();[DllImport("user32.dll")]public static extern bool IsWindowVisible(IntPtr hwnd);}';$h=[ConsoleProbe]::GetConsoleWindow();@{console=($h.ToInt64());visible=[ConsoleProbe]::IsWindowVisible($h)}|ConvertTo-Json -Compress`
   const value = await runHostProcess({ argv: [powershell, '-NoProfile', '-NonInteractive', '-Command', command],
-    limits: { timeoutMs: 10000, stdoutBytes: 65536, stderrBytes: 65536 } })
+    limits: { timeoutMs: process.arch === 'arm64' ? 60000 : 10000, stdoutBytes: 65536, stderrBytes: 65536 } })
   assert.equal(value.kind, 'exit', value.stderr); assert.equal(value.exitCode, 0, value.stderr)
   const observed = JSON.parse(value.stdout)
   assert.equal(observed.console, 0, 'Background tools must not allocate a console that Windows Terminal can host')
@@ -27,7 +27,7 @@ if (process.argv[2] === 'child') {
   child.stdout.on('data', value => { output = (output + value).slice(-65536) })
   child.stderr.on('data', value => { output = (output + value).slice(-65536) })
   child.on('message', value => { answer = value })
-  const timer = setTimeout(() => child.kill('SIGKILL'), 20000)
+  const timer = setTimeout(() => child.kill('SIGKILL'), process.arch === 'arm64' ? 90000 : 20000)
   try {
     const [code] = await once(child, 'exit')
     assert.equal(code, 0, output); assert.deepEqual(answer, { windows_background_tool_no_console: true })

@@ -16,6 +16,7 @@ struct ProgramReferenceJob {
   std::map<int, Identity> observed;
   size_t outputBytes = 0, observedBytes = 0;
   bool incomplete = false;
+  std::string incompleteReason;
   struct UnknownDetail { int pid; std::string stage; int error; };
   std::vector<UnknownDetail> unknownDetails;
   const char* stage = "process_list";
@@ -26,7 +27,15 @@ struct ProgramReferenceJob {
   std::unordered_set<std::string> fileIndex;
 #endif
   std::chrono::steady_clock::time_point deadline;
-  void Budget() { if (std::chrono::steady_clock::now() >= deadline) { incomplete = true; throw std::runtime_error("Reference query budget reached"); } }
+  void MarkIncomplete(const std::string& reason) {
+    incomplete = true;
+    if (!incompleteReason.empty()) return;
+    for (unsigned char ch : reason) {
+      if (incompleteReason.size() >= 160) break;
+      if (ch >= 0x20 && ch <= 0x7e) incompleteReason.push_back(static_cast<char>(ch));
+    }
+  }
+  void Budget() { if (std::chrono::steady_clock::now() >= deadline) { MarkIncomplete("Reference query budget reached"); throw std::runtime_error("Reference query budget reached"); } }
 #ifdef _WIN32
   static std::wstring Wide(const std::string& value) {
     int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -61,7 +70,7 @@ struct ProgramReferenceJob {
   void Remember(const Identity& value) {
     for (const auto& old : processes) if (old.pid == value.pid) { if (old.started != value.started || old.owner != value.owner) { Unknown(value.pid, "holder_generation", 0); } return; }
     const size_t bytes = value.executable.size() + value.owner.size() + value.started.size();
-    if (processes.size() >= 32768 || outputBytes + bytes > 32 * 1024 * 1024) { incomplete = true; throw std::runtime_error("Too many reference holders"); }
+    if (processes.size() >= 32768 || outputBytes + bytes > 32 * 1024 * 1024) { MarkIncomplete("Too many reference holders"); throw std::runtime_error("Too many reference holders"); }
     outputBytes += bytes; processes.push_back(value);
   }
 #ifdef _WIN32
@@ -72,11 +81,12 @@ struct ProgramReferenceJob {
       : name.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC\\" + name.substr(2) : L"\\\\?\\" + name;
     std::vector<WCHAR> buffer(32769);
     const DWORD length = GetShortPathNameW(extended.c_str(), buffer.data(), static_cast<DWORD>(buffer.size()));
-    if (!length || length >= buffer.size()) throw std::runtime_error("Reference path alias unavailable");
+    if (!length) throw std::runtime_error("Reference path alias unavailable:" + std::to_string(GetLastError()));
+    if (length >= buffer.size()) throw std::runtime_error("Reference path alias buffer exceeded");
     std::wstring alias(buffer.data(), length);
     if (alias.rfind(L"\\\\?\\UNC\\", 0) == 0) alias = L"\\\\" + alias.substr(8);
     else if (alias.rfind(L"\\\\?\\", 0) == 0) alias = alias.substr(4);
-    if (alias.size() >= MAX_PATH) throw std::runtime_error("Reference path alias unavailable");
+    if (alias.size() >= MAX_PATH) throw std::runtime_error("Reference path alias exceeds MAX_PATH");
     struct File {
       HANDLE handle;
       explicit File(const std::wstring& path) : handle(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
@@ -96,7 +106,7 @@ struct ProgramReferenceJob {
     if (files.empty()) return;
     struct Session {
       DWORD handle = 0; bool open = false;
-      void Close() { if (open) { if (RmEndSession(handle) != ERROR_SUCCESS) throw std::runtime_error("Reference session cleanup unverified"); open = false; } }
+      void Close() { if (open) { const DWORD closeStatus = RmEndSession(handle); if (closeStatus != ERROR_SUCCESS) throw std::runtime_error("Reference session cleanup unverified:" + std::to_string(closeStatus)); open = false; } }
       ~Session() { if (open) RmEndSession(handle); }
     };
     std::vector<std::wstring> names;
@@ -106,24 +116,26 @@ struct ProgramReferenceJob {
     // Every finite group gets its own session; all holder identities are merged.
     for (size_t offset = 0; offset < pointers.size(); offset += 8192) {
       Budget(); Session session; WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
-      if (RmStartSession(&session.handle, 0, key) != ERROR_SUCCESS) throw std::runtime_error("Reference session unavailable");
+      const DWORD startStatus = RmStartSession(&session.handle, 0, key);
+      if (startStatus != ERROR_SUCCESS) throw std::runtime_error("Reference session unavailable:" + std::to_string(startStatus));
       session.open = true;
       const auto count = static_cast<UINT>(std::min<size_t>(8192, pointers.size() - offset));
-      if (RmRegisterResources(session.handle, count, pointers.data() + offset, 0, nullptr, 0, nullptr) != ERROR_SUCCESS) throw std::runtime_error("Reference resources unavailable");
+      const DWORD regStatus = RmRegisterResources(session.handle, count, pointers.data() + offset, 0, nullptr, 0, nullptr);
+      if (regStatus != ERROR_SUCCESS) throw std::runtime_error("Reference resources unavailable:" + std::to_string(regStatus));
       bool settled = false;
       for (int attempt = 0; attempt < 4; attempt++) {
         Budget(); UINT needed = 0, count = 0; DWORD reboot = 0;
         DWORD status = RmGetList(session.handle, &needed, &count, nullptr, &reboot);
-        if (status == ERROR_SUCCESS && needed == 0) { if (reboot) incomplete = true; settled = true; break; }
-        if (status != ERROR_MORE_DATA || needed > 32768) throw std::runtime_error("Reference list unavailable");
+        if (status == ERROR_SUCCESS && needed == 0) { if (reboot) MarkIncomplete("Reference reboot required:" + std::to_string(reboot)); settled = true; break; }
+        if (status != ERROR_MORE_DATA || needed > 32768) throw std::runtime_error("Reference list unavailable:" + std::to_string(status));
         std::vector<RM_PROCESS_INFO> entries(needed); count = needed;
         status = RmGetList(session.handle, &needed, &count, entries.data(), &reboot);
         if (status == ERROR_MORE_DATA) continue;
-        if (status != ERROR_SUCCESS || count > entries.size()) throw std::runtime_error("Reference list changed");
-        if (reboot) { incomplete = true; }
+        if (status != ERROR_SUCCESS || count > entries.size()) throw std::runtime_error("Reference list changed:" + std::to_string(status));
+        if (reboot) { MarkIncomplete("Reference reboot required:" + std::to_string(reboot)); }
         for (UINT i = 0; i < count; i++) {
           Budget(); const auto& target = entries[i].Process;
-          if (!target.dwProcessId || target.dwProcessId > 2147483647) { incomplete = true; continue; }
+          if (!target.dwProcessId || target.dwProcessId > 2147483647) { MarkIncomplete("Reference holder pid invalid"); continue; }
           const int pid = static_cast<int>(target.dwProcessId);
           try {
             const auto current = Inspect(pid); if (!current.pid) continue;
@@ -261,7 +273,7 @@ struct ProgramReferenceJob {
       stage = "identity"; original = Inspect(pid); if (!original.pid) return;
       if (original.owner != owner) { Unknown(pid, "process_generation", 0); return; }
       const size_t bytes = original.executable.size() + original.owner.size() + original.started.size();
-      if (observedBytes + bytes > 32 * 1024 * 1024) { incomplete = true; throw std::runtime_error("Too many observed identities"); }
+      if (observedBytes + bytes > 32 * 1024 * 1024) { MarkIncomplete("Too many observed identities"); throw std::runtime_error("Too many observed identities"); }
       observedBytes += bytes; observed.emplace(pid, original);
       related = Related(original.executable);
 #ifdef __APPLE__
@@ -273,7 +285,7 @@ struct ProgramReferenceJob {
       if (!current.pid) return;
       if (current.started != original.started || current.owner != original.owner || current.executable != original.executable) { Unknown(pid, "process_generation", 0); return; }
       if (related) Remember(current);
-    } catch (const std::bad_alloc&) { incomplete = true; throw; }
+    } catch (const std::bad_alloc&) { MarkIncomplete("Reference observer out of memory"); throw; }
     catch (...) {
       const int code = errno;
       if (!Exited(pid)) { if (related) Remember(original); Unknown(pid, stage, code); }
@@ -281,7 +293,11 @@ struct ProgramReferenceJob {
   }
 #endif
   void Run() {
+#if defined(_WIN32) && defined(_M_ARM64)
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+#else
     deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+#endif
     try {
       if (roots.empty() && files.empty()) return;
 #ifdef _WIN32
@@ -309,7 +325,8 @@ struct ProgramReferenceJob {
       }
 #endif
       Budget();
-    } catch (...) { incomplete = true; }
+    } catch (const std::exception& error) { MarkIncomplete(error.what() ? error.what() : "Reference query failed"); }
+    catch (...) { MarkIncomplete("Reference query failed"); }
   }
 };
 static std::string ReferenceText(napi_env env, napi_value value) {
@@ -354,7 +371,13 @@ static void ReferenceComplete(napi_env env, napi_status status, void* data) {
   napi_value stages; napi_create_object(env, &stages);
   for (const auto& item : counts) Property(env, stages, item.first.c_str(), Number(env, item.second));
   Property(env, result, "unknown_stages", stages);
-  napi_get_boolean(env, status != napi_ok || job->incomplete, &incomplete); Property(env, result, "incomplete", incomplete);
+  const bool isIncomplete = status != napi_ok || job->incomplete;
+  napi_get_boolean(env, isIncomplete, &incomplete); Property(env, result, "incomplete", incomplete);
+  if (isIncomplete || !job->incompleteReason.empty()) {
+    const std::string reason = !job->incompleteReason.empty() ? job->incompleteReason
+      : (status != napi_ok ? "Reference worker failed" : "Reference query incomplete");
+    Property(env, result, "incomplete_reason", String(env, reason));
+  }
   napi_resolve_deferred(env, job->deferred, result); napi_delete_async_work(env, job->work);
 }
 static napi_value ProgramReferencesCall(napi_env env, napi_callback_info info) {

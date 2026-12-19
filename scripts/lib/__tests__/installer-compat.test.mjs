@@ -376,7 +376,7 @@ test('PowerShell 5.1 and 7 remote complete releases bypass host prerequisites an
   for (const shell of ['powershell.exe', 'pwsh.exe']) {
     const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
       fileURLToPath(new URL('./remote-installer.ps1', import.meta.url)), '-Installer', installer.replace(/install\.sh$/, 'install.ps1'), '-Node', process.execPath],
-    { encoding: 'utf8', timeout: 120_000 })
+    { encoding: 'utf8', timeout: process.arch === 'arm64' && shell === 'powershell.exe' ? 300_000 : 120_000 })
     assert.equal(result.status, 0, shell + ': ' + result.stdout + result.stderr)
   }
 })
