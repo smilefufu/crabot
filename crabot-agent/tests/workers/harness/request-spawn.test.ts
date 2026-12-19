@@ -158,7 +158,7 @@ describe('request spawn binds before any carrier side effect', () => {
 
   it('owns a native resume and independent query without reviving or replaying the first delivery', async () => {
     const { children, native, deps, dispose } = nativeWorkers()
-    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    friend!.resolved.storage = { scope: 'all', access: 'readwrite' }
     deps.issueAgentCliCredential = vi.fn(async () => ({ token: randomUUID() }))
     const adapter = deps.adapters.get('codex')
     const open = async (parent: { worker_id: string; seq: number }, text: string, options: { incarnation_id: string; query_id?: string }) => {
@@ -194,7 +194,7 @@ describe('request spawn binds before any carrier side effect', () => {
 
   it.each(['resume', 'query', 'handoff'] as const)('protects all three slots before a native %s or a source teardown', async operation => {
     const { deps, native, dispose } = nativeWorkers()
-    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    friend!.resolved.storage = { scope: 'all', access: 'readwrite' }
     const adapter = deps.adapters.get('codex'), entered = vi.fn(() => { throw Error('must not enter') })
     Object.assign(adapter, { resume: entered, fork: entered })
     const original = deps.adapters.get('builtin')
@@ -276,7 +276,7 @@ describe('request spawn binds before any carrier side effect', () => {
   it('keeps the original scoped CLI grant for a development checkout', async () => {
     const deps = (harness as any).deps
     const token = randomUUID()
-    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
+    friend!.resolved.storage = { scope: 'all', access: 'readwrite' }
     deps.issueAgentCliCredential = vi.fn(async () => ({ token }))
     spawn.mockImplementationOnce(async (spec: SpawnSpec) => ({ worker_id: spec.worker_id,
       incarnation_id: spec.incarnation_id, seq: 1, impl: 'claude-code', session_ref: 'actual-session' }))
@@ -572,10 +572,12 @@ describe('request spawn binds before any carrier side effect', () => {
     }
     if (scenario === 'unpublished') {
       const open = fs.open.bind(fs)
+      const ledgersDir = path.join(root, 'ledgers')
       vi.spyOn(fs, 'open').mockImplementation(async (file, ...options) => {
         const handle = await open(file, ...options)
-        if (file === path.join(root, 'ledgers')) {
-          handle.sync = async () => { throw new Error('original directory sync failed') }
+        const target = String(file)
+        if (target === ledgersDir || (process.platform === 'win32' && path.dirname(target) === ledgersDir && path.basename(target).startsWith('.tmp-'))) {
+          handle.sync = async () => { throw new Error('original publication sync failed') }
         }
         return handle
       })
@@ -756,8 +758,8 @@ describe('request spawn binds before any carrier side effect', () => {
   })
   it('current full-host grants admit a native handoff for the same original identity', async () => {
     const { worker } = await harness.spawnRequestWorker(params, caller)
-    friend!.resolved.storage = { workspace_path: '/', access: 'readwrite' }
-    expect((await harness.currentWorkerPermissions(worker.worker_id, 'codex')).storage).toEqual({ workspace_path: '/', access: 'readwrite' })
+    friend!.resolved.storage = { scope: 'all', access: 'readwrite' }
+    expect((await harness.currentWorkerPermissions(worker.worker_id, 'codex')).storage).toEqual({ scope: 'all', access: 'readwrite' })
     expect((await guard.load(worker.worker_id))!.source.sender_friend_id).toBe('actual-owner')
     await expect((harness as any).handoffIncarnation(key, worker, worker.incarnations[0], 'codex', 'switch')).rejects.toThrow('no adapter registered')
     expect(connection).toHaveBeenCalledTimes(2)

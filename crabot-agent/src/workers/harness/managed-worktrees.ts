@@ -9,6 +9,7 @@ import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { AsyncMutex } from '../async-mutex.js'
+import { buildChildEnv } from '../../core/runtime-env.js'
 import type { LedgerStore } from './ledger-store.js'
 import type { LedgerWorker, ManagedWorktreeRecord, ManagerKey } from './ledger-types.js'
 
@@ -59,11 +60,13 @@ async function runGit(args: ReadonlyArray<string>, cwd?: string): Promise<GitRes
       timeout: GIT_TIMEOUT_MS,
       maxBuffer: GIT_MAX_BUFFER,
       encoding: 'utf8',
-      env: {
-        ...process.env,
+      windowsHide: true,
+      env: buildChildEnv({
         GIT_TERMINAL_PROMPT: '0',
         GIT_OPTIONAL_LOCKS: '0',
-      },
+        CRABOT_TOKEN: undefined,
+        CRABOT_TASK_FRIEND_ID: undefined,
+      }),
     })
     return { ok: true, stdout, stderr }
   } catch (error) {
