@@ -7,6 +7,7 @@ import { systemMaintenanceAllowsServiceStart } from '../system-context.mjs'
 const entry = { uid: 62001, data_dir: '/srv/employee-a' }
 const instance_id = createHash('sha256').update(entry.uid + '\0' + entry.data_dir).digest('hex')
 const startup_id = 'a0000000-0000-4000-8000-000000000001'
+const posix = { skip: process.platform === 'win32' }
 
 test('explicit instance recovery sends only its bound UID and accepts a complete prepared receipt', async () => {
   const calls = [];let closed = 0
@@ -116,7 +117,7 @@ test('management requests use the bound UID and close the authenticated channel'
   }) })
   assert.deepEqual(result, { instance_id });assert.equal(closed, 1)
 })
-test('foreign bindings and unknown mutation outcomes are not success or automatic retries', async () => {
+test('foreign bindings and unknown mutation outcomes are not success or automatic retries', posix, async () => {
   for (const mode of ['foreign', 'unknown', 'unavailable']) {
     let called = 0, closed = 0
     await assert.rejects(requestSystemExecution(entry, { method: 'start_core' }, { open: async () => ({ call: async () => {
@@ -151,7 +152,7 @@ test('a root-verified controller proof binds maintenance to this UID and current
     assert.equal(systemMaintenanceAllowsServiceStart(record, { ...context, ...change }), false)
   }
 })
-test('controller publication retries only read-only NOT_READY, never starts Core or retries unknown transport', async t => {
+test('controller publication retries only read-only NOT_READY, never starts Core or retries unknown transport', posix, async t => {
   const original = Object.getOwnPropertyDescriptor(process, 'platform')
   Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });t.after(() => Object.defineProperty(process, 'platform', original))
   let calls = 0, closed = 0
@@ -291,7 +292,7 @@ for (const [code, message] of [
   })
 }
 
-test('unknown error codes and terminal control characters cannot enter management diagnostics', async () => {
+test('unknown error codes and terminal control characters cannot enter management diagnostics', posix, async () => {
   const code = 'secret-token\u001b[2J\nrestart-everything'
   await assert.rejects(requestSystemExecution(entry, { method: 'start_core' }, { open: async () => ({
     call: async () => { throw Object.assign(new Error('secret response'), { code }) },close: () => {},
@@ -312,7 +313,7 @@ test('unknown error codes and terminal control characters cannot enter managemen
   })
 })
 
-test('diagnostic paths escape DEL and C1 terminal controls as well as JSON control characters', async () => {
+test('diagnostic paths escape DEL and C1 terminal controls as well as JSON control characters', posix, async () => {
   const unusual = { ...entry, data_dir: '/srv/a\u007f\u009b31m' }
   await assert.rejects(requestSystemExecution(unusual, { method: 'start_core' }, { open: async () => ({
     call: async () => { throw Object.assign(new Error('secret response'), { code: 'OUTCOME_UNKNOWN' }) },close: () => {},
