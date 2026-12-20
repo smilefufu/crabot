@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest'
+import { constants as bufferConstants } from 'node:buffer'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
-import { TraceStore } from '../../src/core/trace-store'
+import { TraceStore, forEachJsonlLineSync, forEachJsonlLineAsync } from '../../src/core/trace-store'
 import { TraceLog } from '../../src/core/trace-log'
 
 describe('TraceStore', () => {
@@ -847,6 +848,132 @@ describe('TraceStore.cleanupOldTraces', () => {
       expect(result.affected_count).toBe(0)
     } finally {
       fs.rmSync(dir, { recursive: true })
+    }
+  })
+
+  it('indexes, reads evicted episodes/traces, and deletes daily archives larger than MAX_STRING_LENGTH', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-clean-large-'))
+    try {
+      const oldDateStr = '2020-01-02'
+      const fname = `traces-${oldDateStr}.jsonl`
+      const filePath = path.join(dir, fname)
+      const startedAt = `${oldDateStr}T01:02:03.000Z`
+      const targetEpisode = {
+        kind: 'manager_episode',
+        trace: {
+          trace_id: 'ep-first',
+          manager_key: 'wechat::large',
+          started_at: startedAt,
+          ended_at: `${oldDateStr}T01:02:04.000Z`,
+          duration_ms: 1000,
+          status: 'completed',
+          trigger: { type: 'human_message', summary: '多字节中文测试-first' },
+          spans: [],
+          spawned_worker_ids: [],
+        },
+      }
+      const firstTrace = {
+        trace_id: 'trace-first',
+        module_id: 'agent',
+        started_at: startedAt,
+        status: 'completed',
+        trigger: { type: 'message', summary: '多字节中文测试-trace-first' },
+        spans: [],
+      }
+      const padLine = JSON.stringify({
+        trace_id: 'trace-pad',
+        module_id: 'agent',
+        started_at: startedAt,
+        status: 'completed',
+        trigger: { type: 'message', summary: 'x'.repeat(10 * 1024 * 1024) },
+        spans: [],
+      }) + '\n'
+      const padBuf = Buffer.from(padLine, 'utf-8')
+      const lastTrace = {
+        trace_id: 'trace-last',
+        module_id: 'agent',
+        started_at: `${oldDateStr}T23:59:59.000Z`,
+        status: 'completed',
+        trigger: { type: 'message', summary: '多字节中文测试-trace-last' },
+        spans: [],
+      }
+
+      const fd = fs.openSync(filePath, 'w')
+      let totalBytes = 0
+      const writeChunk = (buf: Buffer) => {
+        let written = 0
+        while (written < buf.length) {
+          written += fs.writeSync(fd, buf, written, buf.length - written)
+        }
+        totalBytes += buf.length
+      }
+      try {
+        writeChunk(Buffer.from(JSON.stringify(targetEpisode) + '\n' + JSON.stringify(firstTrace) + '\n', 'utf-8'))
+        for (let i = 0; i < 1005; i++) {
+          writeChunk(Buffer.from(JSON.stringify({
+            kind: 'manager_episode',
+            trace: {
+              ...targetEpisode.trace,
+              trace_id: `ep-evict-${i}`,
+            },
+          }) + '\n', 'utf-8'))
+        }
+        const targetSize = bufferConstants.MAX_STRING_LENGTH + 4 * 1024 * 1024
+        while (totalBytes < targetSize) {
+          writeChunk(padBuf)
+        }
+        writeChunk(Buffer.from(JSON.stringify(lastTrace) + '\n', 'utf-8'))
+      } finally {
+        fs.closeSync(fd)
+      }
+
+      expect(fs.statSync(filePath).size).toBeGreaterThan(bufferConstants.MAX_STRING_LENGTH)
+
+      const store = new TraceStore(10, dir)
+      const loadedEp = await store.readManagerEpisode('ep-first')
+      expect(loadedEp?.trigger.summary).toBe('多字节中文测试-first')
+      const loadedLast = await store.getFullTrace('trace-last')
+      expect(loadedLast?.trigger.summary).toBe('多字节中文测试-trace-last')
+
+      const result = store.cleanupOldTraces(30, false)
+      expect(result.affected_count).toBeGreaterThan(2)
+      expect(result.deleted_trace_ids).toEqual(expect.arrayContaining(['trace-first', 'trace-last']))
+      expect(fs.existsSync(filePath)).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }, 60_000)
+
+  it('reconstructs UTF-8 across chunk boundaries, tracks byte offsets, and skips oversized lines in sync and async JSONL scanners', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'trace-jsonl-chunks-'))
+    try {
+      const filePath = path.join(dir, 'sample.jsonl')
+      const line1 = '{"id":"一","emoji":"🚀"}\r\n'
+      const line2 = '{"oversized":"' + 'a'.repeat(80) + '"}\n'
+      const line3 = '{"id":"二","text":"中文结尾"}'
+      fs.writeFileSync(filePath, line1 + line2 + line3, 'utf-8')
+
+      const expectedOffsets = [0, Buffer.byteLength(line1, 'utf-8') + Buffer.byteLength(line2, 'utf-8')]
+      const syncRows: Array<{ id: string; offset: number }> = []
+      forEachJsonlLineSync(filePath, (line, offset) => {
+        if (!line.trim()) return
+        const parsed = JSON.parse(line) as { id: string }
+        syncRows.push({ id: parsed.id, offset })
+      }, { chunkBytes: 7, maxLineBytes: 64 })
+      expect(syncRows).toEqual([
+        { id: '一', offset: expectedOffsets[0] },
+        { id: '二', offset: expectedOffsets[1] },
+      ])
+
+      const asyncRows: Array<{ id: string; offset: number }> = []
+      await forEachJsonlLineAsync(filePath, (line, offset) => {
+        if (!line.trim()) return
+        const parsed = JSON.parse(line) as { id: string }
+        asyncRows.push({ id: parsed.id, offset })
+      }, { highWaterMark: 7, maxLineBytes: 64 })
+      expect(asyncRows).toEqual(syncRows)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
     }
   })
 
