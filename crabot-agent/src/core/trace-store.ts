@@ -4,9 +4,130 @@
  * @see crabot-docs/protocols/protocol-agent-v2.md §8
  */
 
+import { constants as bufferConstants } from 'node:buffer'
 import * as fs from 'fs'
 import * as path from 'path'
-import * as readline from 'node:readline'
+
+class JsonlBufferSplitter {
+  private carry: Buffer[] = []
+  private carryBytes = 0
+  private skippingOversized = false
+  private currentLineOffset = 0
+  private fileOffset = 0
+
+  constructor(private readonly maxLineBytes: number) {}
+
+  *push(chunk: Buffer): Generator<{ line: string; offset: number }> {
+    const chunkFilePos = this.fileOffset
+    let start = 0
+    while (start < chunk.length) {
+      const nlIdx = chunk.indexOf(0x0a, start)
+      if (nlIdx === -1) {
+        const seg = chunk.subarray(start)
+        if (!this.skippingOversized) {
+          if (this.carryBytes + seg.length > this.maxLineBytes) {
+            this.skippingOversized = true
+            this.carry = []
+            this.carryBytes = 0
+          } else if (seg.length > 0) {
+            // 同步读取复用同一块 read buffer，跨 chunk 残留必须拷贝。
+            this.carry.push(Buffer.from(seg))
+            this.carryBytes += seg.length
+          }
+        }
+        break
+      }
+      const seg = chunk.subarray(start, nlIdx)
+      if (this.skippingOversized || this.carryBytes + seg.length > this.maxLineBytes) {
+        this.skippingOversized = false
+        this.carry = []
+        this.carryBytes = 0
+      } else {
+        const line = this.decodeLine(seg)
+        this.carry = []
+        this.carryBytes = 0
+        const offset = this.currentLineOffset
+        this.currentLineOffset = chunkFilePos + nlIdx + 1
+        yield { line, offset }
+        start = nlIdx + 1
+        continue
+      }
+      this.currentLineOffset = chunkFilePos + nlIdx + 1
+      start = nlIdx + 1
+    }
+    this.fileOffset += chunk.length
+  }
+
+  finish(): { line: string; offset: number } | undefined {
+    if (this.skippingOversized || this.carryBytes === 0) return undefined
+    const full = this.carry.length === 1 ? this.carry[0] : Buffer.concat(this.carry, this.carryBytes)
+    const result = { line: JsonlBufferSplitter.decodeWithoutCr(full), offset: this.currentLineOffset }
+    this.carry = []
+    this.carryBytes = 0
+    return result
+  }
+
+  private decodeLine(tail: Buffer): string {
+    if (this.carry.length === 0) return JsonlBufferSplitter.decodeWithoutCr(tail)
+    const parts = tail.length > 0 ? [...this.carry, tail] : this.carry
+    return JsonlBufferSplitter.decodeWithoutCr(Buffer.concat(parts, this.carryBytes + tail.length))
+  }
+
+  private static decodeWithoutCr(buf: Buffer): string {
+    const end = buf.length > 0 && buf[buf.length - 1] === 0x0d ? buf.length - 1 : buf.length
+    return buf.toString('utf-8', 0, end)
+  }
+}
+
+/** 同步分块流式扫描 JSONL 文件，避开整文件读入触发 V8 最大字符串长度限制，并提供精确字节偏移。 */
+export function forEachJsonlLineSync(
+  filePath: string,
+  onLine: (line: string, byteOffset: number) => void,
+  options: { chunkBytes?: number; maxLineBytes?: number } = {},
+): void {
+  const chunkBytes = Math.max(1, Math.floor(options.chunkBytes ?? 1024 * 1024))
+  const maxLineBytes = Math.max(1, Math.floor(options.maxLineBytes ?? bufferConstants.MAX_STRING_LENGTH))
+  const splitter = new JsonlBufferSplitter(maxLineBytes)
+  const buf = Buffer.allocUnsafe(chunkBytes)
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    while (true) {
+      const bytesRead = fs.readSync(fd, buf, 0, chunkBytes, null)
+      if (bytesRead === 0) break
+      for (const entry of splitter.push(buf.subarray(0, bytesRead))) {
+        onLine(entry.line, entry.offset)
+      }
+    }
+    const last = splitter.finish()
+    if (last) onLine(last.line, last.offset)
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+/** 异步分块流式扫描 JSONL 文件（按原始字节找换行并重组多字节 UTF-8），防止单行或整文件超限。 */
+export async function forEachJsonlLineAsync(
+  filePath: string,
+  onLine: (line: string, byteOffset: number) => void | Promise<void>,
+  options: { highWaterMark?: number; maxLineBytes?: number } = {},
+): Promise<void> {
+  const highWaterMark = Math.max(1, Math.floor(options.highWaterMark ?? 1024 * 1024))
+  const maxLineBytes = Math.max(1, Math.floor(options.maxLineBytes ?? bufferConstants.MAX_STRING_LENGTH))
+  const splitter = new JsonlBufferSplitter(maxLineBytes)
+  const stream = fs.createReadStream(filePath, { highWaterMark })
+  try {
+    for await (const chunk of stream) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf-8') : chunk
+      for (const entry of splitter.push(buf)) {
+        await onLine(entry.line, entry.offset)
+      }
+    }
+    const last = splitter.finish()
+    if (last) await onLine(last.line, last.offset)
+  } finally {
+    stream.destroy()
+  }
+}
 import type { AgentTrace, AgentSpan, AgentSpanType, AgentSpanDetails, TokenUsage } from '../types.js'
 import { aggregateUsage } from './trace-usage.js'
 import { TraceLog } from './trace-log.js'
@@ -219,45 +340,35 @@ export class TraceStore {
         .filter((file) => this.readableArchiveFilePrefixes.some((prefix) => this.archiveDate(file, prefix) !== undefined))
         .sort()
       for (const file of names) {
-        const stream = fs.createReadStream(path.join(this.persistDir, file), { encoding: 'utf-8' })
-        const reader = readline.createInterface({ input: stream, crlfDelay: Infinity })
-        let offset = 0
-        try {
-          for await (const line of reader) {
-            const lineBytes = Buffer.byteLength(line, 'utf-8') + 1
-            if (line.trim()) {
-              const record = parseTraceRecordLine(line)
-              if (record === null) {
-                if (line.includes('"kind"')) this.warnMalformedArchiveLine(file, 'trace record')
-              } else if (record.kind === 'manager_episode') {
-                const existing = episodes.get(record.trace.trace_id)
-                // 终态记录优先：不能被同 id 的旧 running 行覆盖。
-                if (!existing || existing.status === 'running' || record.trace.status !== 'running') {
-                  episodes.set(record.trace.trace_id, record.trace)
+        await forEachJsonlLineAsync(path.join(this.persistDir, file), async (line, offset) => {
+          if (line.trim()) {
+            const record = parseTraceRecordLine(line)
+            if (record === null) {
+              if (line.includes('"kind"')) this.warnMalformedArchiveLine(file, 'trace record')
+            } else if (record.kind === 'manager_episode') {
+              const existing = episodes.get(record.trace.trace_id)
+              // 终态记录优先：不能被同 id 的旧 running 行覆盖。
+              if (!existing || existing.status === 'running' || record.trace.status !== 'running') {
+                episodes.set(record.trace.trace_id, record.trace)
+              }
+            } else {
+              try {
+                const trace = record.trace as AgentTrace
+                const entry = this.traceToIndexEntry(trace, file, offset)
+                const existingIdx = entryPositions.get(trace.trace_id)
+                if (existingIdx !== undefined) entries[existingIdx] = entry
+                else {
+                  entryPositions.set(trace.trace_id, entries.length)
+                  entries.push(entry)
                 }
-              } else {
-                try {
-                  const trace = record.trace as AgentTrace
-                  const entry = this.traceToIndexEntry(trace, file, offset)
-                  const existingIdx = entryPositions.get(trace.trace_id)
-                  if (existingIdx !== undefined) entries[existingIdx] = entry
-                  else {
-                    entryPositions.set(trace.trace_id, entries.length)
-                    entries.push(entry)
-                  }
-                } catch (lineError) {
-                  this.warnMalformedArchiveLine(file, 'legacy trace', lineError)
-                }
+              } catch (lineError) {
+                this.warnMalformedArchiveLine(file, 'legacy trace', lineError)
               }
             }
-            offset += lineBytes
-            lines += 1
-            if (lines % 50 === 0) await new Promise<void>((resolve) => setImmediate(resolve))
           }
-        } finally {
-          reader.close()
-          stream.destroy()
-        }
+          lines += 1
+          if (lines % 50 === 0) await new Promise<void>((resolve) => setImmediate(resolve))
+        })
       }
       entries.push(...await this.foldHistoricalTraceLogs(episodes))
       this.mergeHistoricalIndex(entries, episodes)
@@ -858,22 +969,17 @@ export class TraceStore {
 
       for (const file of files) {
         const filePath = path.join(this.persistDir, file)
-        const content = fs.readFileSync(filePath, 'utf-8')
-        let offset = 0
-        for (const line of content.split('\n')) {
-          const lineBytes = Buffer.byteLength(line + '\n', 'utf-8')
-          if (!line.trim()) { offset += lineBytes; continue }
+        forEachJsonlLineSync(filePath, (line, offset) => {
+          if (!line.trim()) return
           const record = parseTraceRecordLine(line)
           if (record === null) {
             // 带 kind 但解析失败：新格式 record 坏行隔离并报告，不拖垮 legacy index。
             if (line.includes('"kind"')) this.warnMalformedArchiveLine(file, 'trace record')
-            offset += lineBytes
-            continue
+            return
           }
           if (record.kind === 'manager_episode') {
             this.loadManagerEpisode(record.trace)
-            offset += lineBytes
-            continue
+            return
           }
           // legacy 行逐条隔离：schema 漂移（如有 trace_id 但缺 trigger 的历史行）
           // 不得拖垮本文件剩余行与后续归档文件的索引（与 loadRunningTraces 同等级容错）。
@@ -893,8 +999,7 @@ export class TraceStore {
           } catch (lineError) {
             this.warnMalformedArchiveLine(file, 'legacy trace', lineError)
           }
-          offset += lineBytes
-        }
+        })
       }
       for (const filePath of this.log?.files() ?? []) {
         try {
@@ -1626,19 +1731,22 @@ export class TraceStore {
         if ([...this.runningManagerEpisodeIds].some(id => this.managerEpisodeDates.get(id) === dateStr)
           || [...this.traces.values()].some(trace => trace.status === 'running' && trace.started_at.slice(0, 10) === dateStr)) continue
         const filePath = path.join(this.persistDir, file)
-        const stat = fs.statSync(filePath)
-        affectedBytes += stat.size
-        const content = fs.readFileSync(filePath, 'utf-8')
-        const ids: string[] = []
-        for (const line of content.split('\n')) {
-          if (!line.trim()) continue
-          const record = parseTraceRecordLine(line)
-          if (record && record.trace.trace_id) ids.push(record.trace.trace_id)
-        }
-        affectedTraces += ids.length
-        if (!dryRun) {
-          deletedIds.push(...ids)
-          toDelete.push(file)
+        try {
+          const stat = fs.statSync(filePath)
+          const ids: string[] = []
+          forEachJsonlLineSync(filePath, (line) => {
+            if (!line.trim()) return
+            const record = parseTraceRecordLine(line)
+            if (record && record.trace.trace_id) ids.push(record.trace.trace_id)
+          })
+          affectedBytes += stat.size
+          affectedTraces += ids.length
+          if (!dryRun) {
+            deletedIds.push(...ids)
+            toDelete.push(file)
+          }
+        } catch (err) {
+          console.warn(`[TraceStore] cleanupTracesBeforeDate failed for ${file}:`, err instanceof Error ? err.message : err)
         }
       }
       if (!dryRun) {
@@ -1946,15 +2054,15 @@ export class TraceStore {
     if (!this.persistDir) return episodes
     const files = this.readableArchiveFilePrefixes.map(prefix => `${prefix}${date}.jsonl`).sort()
     for (const file of files) {
-      let content: string
-      try { content = await fs.promises.readFile(path.join(this.persistDir, file), 'utf8') }
-      catch (error) {
+      try {
+        await forEachJsonlLineAsync(path.join(this.persistDir, file), (line) => {
+          if (!line.trim()) return
+          const record = parseTraceRecordLine(line)
+          if (record?.kind === 'manager_episode') episodes.set(record.trace.trace_id, record.trace)
+        })
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
         throw error
-      }
-      for (const line of content.split('\n')) {
-        const record = parseTraceRecordLine(line)
-        if (record?.kind === 'manager_episode') episodes.set(record.trace.trace_id, record.trace)
       }
     }
     return episodes

@@ -24,6 +24,9 @@ jobs:
           - os: windows-latest
             platform: windows
             arch: x64
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
     runs-on: ${{ matrix.os }}
 
     steps:
@@ -39,11 +42,26 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       - uses: astral-sh/setup-uv@v6
         with:
           version: '0.13.0'
+
+      - name: Protect the Windows test checkout before source builds
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $env:GITHUB_WORKSPACE -AclObject $acl
 
       - name: Install dependencies (with devDeps for build)
         shell: bash
@@ -252,7 +270,7 @@ jobs:
         run: |
           $Version = $env:GITHUB_REF_NAME
           if ("${{ github.event_name }}" -eq "pull_request") { $Version = "pr-${{ github.event.number }}" }
-          $DirName = "crabot-${Version}-windows-x64"
+          $DirName = "crabot-${Version}-windows-${{ matrix.arch }}"
           $TempDir = "$env:TEMP\$DirName"
           New-Item -ItemType Directory -Force -Path $TempDir
 
