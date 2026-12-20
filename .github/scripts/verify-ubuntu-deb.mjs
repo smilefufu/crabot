@@ -8,7 +8,7 @@ import { once } from 'node:events'
 import { createHash, randomBytes } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
-import { probeMmModules } from '../../scripts/lib/mm-probe.mjs'
+import { probeMmModules, probeHealthStatus } from '../../scripts/lib/mm-probe.mjs'
 assert.equal(process.env.GITHUB_ACTIONS, 'true'); assert.equal(process.platform, 'linux'); assert.ok(process.getuid() > 0)
 const exec = promisify(execFile), distribution = path.resolve(process.argv[2])
 const base = path.dirname(distribution), root = '/opt/Crabot', core = root + '/resources/core', entry = root + '/crabot-desktop'
@@ -73,14 +73,13 @@ async function healthyModules() {
   let failure
   while (Date.now() < deadline) {
     try {
-      const modules = await probeMmModules(19000), result = []
+      const modules = await probeMmModules(19000, undefined, { dataDir: data }), result = []
       for (const id of ['admin-web', 'crabot-agent', 'memory-default']) {
         const module = modules?.find(item => item.module_id === id)
         assert.equal(module?.status, 'running', id + ' has not registered')
-        const response = await fetch(`http://127.0.0.1:${module.port}/health`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000) })
-        const value = await response.json()
-        assert.ok(response.ok && value.success && ['healthy', 'degraded'].includes(value.data.status), id + ' is not ready')
-        result.push({ module: id, health: value.data.status })
+        const status = await probeHealthStatus(module.port, undefined, { dataDir: data })
+        assert.ok(['healthy', 'degraded'].includes(status), id + ' is not ready')
+        result.push({ module: id, health: status })
       }
       return result
     } catch (error) { failure = error; await pause(500) }
