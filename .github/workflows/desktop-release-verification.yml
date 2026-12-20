@@ -6,6 +6,10 @@ on:
         description: 'Successful desktop-release-assembly.yml run ID'
         type: string
         required: true
+      cli_linux_run:
+        description: 'Successful desktop-release-assembly.yml run ID for linux-x64'
+        type: string
+        required: true
       darwin_arm64_run:
         description: 'Successful desktop-manual-installers.yml run ID for darwin-arm64'
         type: string
@@ -43,12 +47,17 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = d812c2a062dbdf7a7fda71f524d14f0c4bfb60c1
-          for run in '${{ inputs.cli_run }}' '${{ inputs.darwin_arm64_run }}' '${{ inputs.darwin_x64_run }}' '${{ inputs.win32_x64_run }}' '${{ inputs.win32_arm64_run }}' '${{ inputs.linux_x64_run }}'; do
+          echo '${{ inputs.cli_run }}' | grep -Eq '^[0-9]+$'
+          for run in '${{ inputs.cli_linux_run }}' '${{ inputs.darwin_arm64_run }}' '${{ inputs.darwin_x64_run }}' '${{ inputs.win32_x64_run }}' '${{ inputs.win32_arm64_run }}' '${{ inputs.linux_x64_run }}'; do
             echo "$run" | grep -Eq '^[0-9]+$'
             test "$(gh run view "$run" --repo smilefufu/crabot --json conclusion --jq .conclusion)" = success
           done
           python3 - <<'PY'
           import json, subprocess
+          cli_jobs = json.loads(subprocess.check_output(['gh', 'run', 'view', '${{ inputs.cli_run }}', '--repo', 'smilefufu/crabot', '--json', 'jobs'], text=True))['jobs']
+          for target in ('darwin-arm64', 'darwin-x64', 'windows-x64', 'windows-arm64'):
+            matches = [j for j in cli_jobs if target in j['name']]
+            assert len(matches) == 1 and matches[0]['conclusion'] == 'success', (target, matches)
           release = json.loads(subprocess.check_output(['gh', 'release', 'view', 'v2026.12.21.1', '--repo', 'smilefufu/crabot', '--json', 'isDraft,assets'], text=True))
           assert release['isDraft'] is True, release
           names = {item['name'] for item in release['assets']}
@@ -162,6 +171,7 @@ jobs:
             'desktop_version': version,
             'source_commit': source,
             'cli_run': int('${{ inputs.cli_run }}'),
+            'cli_linux_run': int('${{ inputs.cli_linux_run }}'),
             'candidate_only': True,
             'release_signed': False,
             'environment': 'Native GitHub CI (5 platforms including windows-11-arm). Real-user OS trust prompts, GNOME/Wayland and real model business use are not represented.',
