@@ -39,13 +39,13 @@
     {
       "package": "libavahi-client3",
       "version": "0.8-5ubuntu5.5",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/a/avahi/libavahi-client3_0.8-5ubuntu5.5_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/a/avahi/libavahi-client3_0.8-5ubuntu5.5_arm64.deb",
       "sha256": "f6ec39b922749f0d73cd54ca1ee711b091981e1f338e25ccd16a6ba13651347e"
     },
     {
       "package": "libavahi-common3",
       "version": "0.8-5ubuntu5.5",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/a/avahi/libavahi-common3_0.8-5ubuntu5.5_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/a/avahi/libavahi-common3_0.8-5ubuntu5.5_arm64.deb",
       "sha256": "34b536627f060e193cb46c853f0aca0baf5cbb0a585f02d7a2f54c4a0157860b"
     },
     {
@@ -87,7 +87,7 @@
     {
       "package": "libcups2",
       "version": "2.4.1op1-1ubuntu4.21",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/c/cups/libcups2_2.4.1op1-1ubuntu4.21_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/c/cups/libcups2_2.4.1op1-1ubuntu4.21_arm64.deb",
       "sha256": "bc8c1814eae210ac1e3e805b738a78996a59d0e4deff1af47540afdc46d48933"
     },
     {
@@ -99,7 +99,7 @@
     {
       "package": "libdbus-1-3",
       "version": "1.12.20-2ubuntu4.1",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/d/dbus/libdbus-1-3_1.12.20-2ubuntu4.1_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/d/dbus/libdbus-1-3_1.12.20-2ubuntu4.1_arm64.deb",
       "sha256": "2a0c67f581bca221f63db6a6ecfb19da78cd2581f78d7690e6758ca7ca9a656e"
     },
     {
@@ -279,7 +279,7 @@
     {
       "package": "libpango-1.0-0",
       "version": "1.50.6+ds-2ubuntu1",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/p/pango1.0/libpango-1.0-0_1.50.6%2bds-2ubuntu1_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/p/pango1.0/libpango-1.0-0_1.50.6%2bds-2ubuntu1_arm64.deb",
       "sha256": "84ef47ba445bd2680be589c8c8d725477a01034dc74f1c37c26e5488bb033407"
     },
     {
@@ -315,7 +315,7 @@
     {
       "package": "libsqlite3-0",
       "version": "3.37.2-2ubuntu0.8",
-      "url": "http://ports.ubuntu.com/ubuntu-ports/pool/main/s/sqlite3/libsqlite3-0_3.37.2-2ubuntu0.8_arm64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/s/sqlite3/libsqlite3-0_3.37.2-2ubuntu0.8_arm64.deb",
       "sha256": "0bb81a51a7a56aa66a6bf981e6a4dc4040b1873dc2fc29e8834c977585068e9c"
     },
     {
@@ -503,13 +503,13 @@
     {
       "package": "libavahi-client3",
       "version": "0.8-5ubuntu5.5",
-      "url": "http://archive.ubuntu.com/ubuntu/pool/main/a/avahi/libavahi-client3_0.8-5ubuntu5.5_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/a/avahi/libavahi-client3_0.8-5ubuntu5.5_amd64.deb",
       "sha256": "4c4a1aba2bb173f2b238f34d236664a1f695ffccb56aef3abba797393f52ccac"
     },
     {
       "package": "libavahi-common3",
       "version": "0.8-5ubuntu5.5",
-      "url": "http://archive.ubuntu.com/ubuntu/pool/main/a/avahi/libavahi-common3_0.8-5ubuntu5.5_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/a/avahi/libavahi-common3_0.8-5ubuntu5.5_amd64.deb",
       "sha256": "4a1c7c6aa1c1832e7aa703dce1c4f9b6970d7df47243d8f5352fd22b2fb2fac6"
     },
     {
@@ -551,7 +551,7 @@
     {
       "package": "libcups2",
       "version": "2.4.1op1-1ubuntu4.21",
-      "url": "http://archive.ubuntu.com/ubuntu/pool/main/c/cups/libcups2_2.4.1op1-1ubuntu4.21_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/c/cups/libcups2_2.4.1op1-1ubuntu4.21_amd64.deb",
       "sha256": "563f1355772c47290633c0283e6c53f6ba109d4961dee3397c9ed96359722630"
     },
     {
@@ -743,7 +743,7 @@
     {
       "package": "libpango-1.0-0",
       "version": "1.50.6+ds-2ubuntu1",
-      "url": "http://archive.ubuntu.com/ubuntu/pool/main/p/pango1.0/libpango-1.0-0_1.50.6%2bds-2ubuntu1_amd64.deb",
+      "url": "https://snapshot.ubuntu.com/ubuntu/20261001T000000Z/pool/main/p/pango1.0/libpango-1.0-0_1.50.6%2bds-2ubuntu1_amd64.deb",
       "sha256": "cbc98b6f1676ea97454639c573f81ac7578224b7733dc80b377eca82d1eb0c86"
     },
     {
