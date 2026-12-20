@@ -149,7 +149,7 @@ try {
   const seedPassword = 'import{pathToFileURL}from"node:url";const m=await import(pathToFileURL(process.argv[1]));await m.createCredentialsIfAbsent(process.argv[2],await m.newCredentialsFromPassword("isolated-deb-acceptance",{is_temp:false,changed_via:"start"}))'
   await command(core + '/.product-runtime/node/bin/node', ['--input-type=module', '-e', seedPassword, core + '/crabot-admin/dist/credentials.js', data + '/admin'])
   const credentials = await fs.readFile(data + '/admin/credentials.json')
-  const browser = await command(core + '/.product-runtime/node/bin/node', [path.resolve('.github/scripts/smoke-scrapling.mjs'), core, '--offline', '--kernel-check'], { env, timeout: 240000 })
+  const browser = await command(core + '/.product-runtime/node/bin/node', [path.resolve('.github/scripts/smoke-scrapling.mjs'), core, '--offline', '--kernel-check'], { env: { ...env, DATA_DIR: data }, timeout: 240000 })
   await fs.writeFile(path.join(evidence, 'acceptance-browser.log'), browser)
   report.checks.push({ name: 'actual_production_mcp_browser_and_kernel_sandbox', output: browser })
   let refused = false
