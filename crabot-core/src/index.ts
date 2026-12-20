@@ -6220,16 +6220,11 @@ export function resolvePersonalExecutionReadyCheck(
     selectedHostInstallation?: (root: string, dir: string) => unknown
     isDevelopmentTree?: (root: string) => boolean
   } = {},
-): (() => Promise<void>) | undefined {
-  const isSelected = deps.selectedHostInstallation
+): () => Promise<void> {
+  const verifyHost = deps.selectedHostInstallation
     ?? ((root: string, dir: string) => require('../../scripts/lib/system-host-execution.cjs').selectedHostInstallation(root, dir))
-  const isDev = deps.isDevelopmentTree
-    ?? ((root: string) => require('../../scripts/lib/development-environment.mjs').isDevelopmentTree(root))
-  if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) return undefined
   return async () => {
-    if (!isSelected(crabotRoot, dataDir) && !isDev(crabotRoot)) {
-      throw new Error('当前个人安装无法核验。')
-    }
+    verifyHost(crabotRoot, dataDir)
   }
 }
 

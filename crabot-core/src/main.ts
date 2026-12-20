@@ -205,7 +205,6 @@ async function main(): Promise<void> {
       .assertManagedSystemExecutionReady(CRABOT_ROOT, managedSystem)
       : resolvePersonalExecutionReadyCheck(CRABOT_ROOT, DATA_DIR, {
         selectedHostInstallation: host.selectedHostInstallation,
-        isDevelopmentTree,
       }),
     allowDevelopmentAdminChat: !managedGeneration && isDevelopmentTree(CRABOT_ROOT),
     observeExecutionProtection: managedSystem ? () => require('../../scripts/lib/system-execution-control.mjs')
