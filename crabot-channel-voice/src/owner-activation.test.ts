@@ -6,15 +6,29 @@ import path from 'node:path'
 import os from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { WebSocket } from 'ws'
-import { RpcClient, RpcError, VOICE_MODEL_VERSIONS, createSuccessResponse, createErrorResponse, type Friend, type VoiceOwnerActivation } from 'crabot-shared'
-import { VoiceAdmin } from '../../crabot-admin/src/voice-admin.js'
+import {
+  RpcClient,
+  RpcError,
+  VOICE_MODEL_VERSIONS,
+  createSuccessResponse,
+  createErrorResponse,
+  type Friend,
+  type VoiceOwnerActivation,
+  type VoiceDeviceOwner,
+} from '@crabot/channel-sdk'
 import { VoiceChannel } from './voice-channel.js'
 
 it('initial human pairing through real RPC/WS requires phone save before one durable Master/contact becomes usable', async () => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'voice-owner-ws-'))
   const channelId = 'owner-ws', human = 'fixture-human', runtime = 'fixture-child', rpc = new RpcClient()
   const friends = new Map<string, Friend>(), sockets: WebSocket[] = []
-  let channel: VoiceChannel | undefined, channelPort = 0, admin!: VoiceAdmin
+  let channel: VoiceChannel | undefined, channelPort = 0
+  let setupStatus: 'draft' | 'complete' = 'draft'
+  let revision = 0
+  let ownerActivation: VoiceOwnerActivation | null = null
+  const contacts: Array<{ platform_user_id: string; display_name: string; friend_id?: string }> = []
+  const registrations: Array<{ registration_id: string; display_name: string; platform_user_id: string; model_id: string; status: 'pending' | 'active' | 'revoked'; terminal_cleared: boolean }> = []
+  const catalog = () => ({ enrollment_revision: revision, contacts: contacts.map(({ platform_user_id, display_name }) => ({ platform_user_id, display_name })), registrations, pending_enrollment: null })
   const verify = (actual: string | undefined, expected: string) => { if (actual !== expected) throw new RpcError('FORBIDDEN', 'Wrong fixture identity') }
   const server = http.createServer(async (req, res) => {
     let data = ''; for await (const chunk of req) data += chunk
@@ -22,9 +36,52 @@ it('initial human pairing through real RPC/WS requires phone save before one dur
     try {
       let result: unknown
       switch (request.method) {
-        case 'get_voice_config': result = await admin.getConfig(request.params, bearer); break
-        case 'verify_voice_admin': result = await admin.verifyHuman(request.params, bearer); break
-        case 'sync_voice_terminal': result = await admin.sync(request.params, bearer); break
+        case 'get_voice_config':
+          verify(bearer, runtime)
+          result = {
+            owner_activation_required: true,
+            owner_activation: ownerActivation,
+            setup_status: setupStatus,
+            terminal_entry: { url: `ws://127.0.0.1:${(server.address() as AddressInfo).port}/ws/voice/${channelId}` },
+            config: { asr: null, tts: null, wake_word: '' },
+            enrollment_revision: revision,
+            contacts: structuredClone(contacts),
+            registrations: structuredClone(registrations),
+            pending_enrollment: null,
+            unconfirmed_contacts: [],
+            asr_connection: null,
+            tts_connection: null,
+          }
+          break
+        case 'verify_voice_admin':
+          verify(bearer, human)
+          result = { verified: true }
+          break
+        case 'sync_voice_terminal': {
+          verify(bearer, runtime)
+          const saved = request.params?.owner_saved
+          if (saved && ownerActivation && ownerActivation.status === 'pending') {
+            if (saved.operation_id !== ownerActivation.operation_id || saved.registration_id !== ownerActivation.registration_id || saved.profile_id !== ownerActivation.owner.profile_id) {
+              throw new RpcError('INVALID_PARAMS', 'Owner activation mismatch')
+            }
+            const friend: Friend = {
+              id: randomUUID(),
+              display_name: ownerActivation.owner.display_name,
+              permission: 'master',
+              channel_identities: [{ channel_id: channelId, platform_user_id: ownerActivation.platform_user_id, platform_display_name: ownerActivation.owner.display_name }],
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+            }
+            friends.set(friend.id, structuredClone(friend))
+            await fs.writeFile(path.join(directory, 'friends-fixture.json'), JSON.stringify([...friends.values()]))
+            contacts.push({ platform_user_id: ownerActivation.platform_user_id, display_name: ownerActivation.owner.display_name, friend_id: friend.id })
+            registrations.push({ registration_id: ownerActivation.registration_id, display_name: ownerActivation.owner.display_name, platform_user_id: ownerActivation.platform_user_id, model_id: ownerActivation.owner.model_id, status: 'active', terminal_cleared: false })
+            revision++
+            ownerActivation = { ...ownerActivation, status: 'completed' }
+          }
+          result = { synced: true, catalog: catalog(), guided_enrollment: null, owner_activation: ownerActivation, setup_status: setupStatus }
+          break
+        }
         default: throw new Error('Unexpected owner fixture RPC')
       }
       res.end(JSON.stringify(createSuccessResponse(request.id, result)))
@@ -41,36 +98,29 @@ it('initial human pairing through real RPC/WS requires phone save before one dur
       return controls.find(value => value.type === type)
     } }
   }
+  const channelAction = (command: Record<string, unknown>, activation?: VoiceOwnerActivation) =>
+    rpc.callSensitive<any, any>(channelPort, 'voice_admin_action', { channel_id: channelId, command, ...(activation ? { owner_activation: activation } : {}) }, 'fixture-admin', { authorizationBearer: human })
+
   try {
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const adminPort = (server.address() as AddressInfo).port
     const reserve = net.createServer(); await new Promise<void>(resolve => reserve.listen(0, '127.0.0.1', resolve)); channelPort = (reserve.address() as AddressInfo).port
     await new Promise<void>(resolve => reserve.close(() => resolve()))
-    const instance: any = { id: channelId, implementation_id: 'channel-voice', auto_start: false, voice_setup: { status: 'draft', owner_activation_required: true, connection: { base_url: `http://127.0.0.1:${adminPort}`, transport: 'ws' } } }
-    admin = new VoiceAdmin(directory, {
-      isVoice: id => id === channelId, instance: () => instance, createInstance: async () => instance, resumeInstance: async () => instance, pauseInstance: async () => instance, saveSetup: async () => instance,
-      fingerprint: () => undefined, terminalHosts: () => [], closeGateway: () => {}, admissionReady: () => true, ownerReady: () => true,
-      friends: () => [...friends.values()], persistFriend: async friend => { friends.set(friend.id, structuredClone(friend)); await fs.writeFile(path.join(directory, 'friends-fixture.json'), JSON.stringify([...friends.values()])) },
-      verifyRuntime: async (_, bearer) => verify(bearer, runtime), verifyHuman: async bearer => verify(bearer, human), verifyCore: async () => { throw new Error('No core in this fixture') },
-      resolveFriend: (id, contact) => [...friends.values()].find(friend => friend.channel_identities.some(identity => identity.channel_id === id && identity.platform_user_id === contact)), checkGroup: async () => true,
-      channelAction: (id, command, bearer, activation) => rpc.callSensitive(channelPort, 'voice_admin_action', { channel_id: id, command, ...(activation ? { owner_activation: activation } : {}) }, 'fixture-admin', { authorizationBearer: bearer }),
-      publish: async () => { throw new Error('No business input in activation fixture') }, configurationChanged: async () => {}, testAudio: async () => { throw new Error('No audio provider in activation fixture') }, enrollmentModelId: VOICE_MODEL_VERSIONS.embedding,
-    })
-    await admin.load()
     channel = new VoiceChannel({ moduleId: channelId, moduleType: 'channel', version: '0.1.0', protocolVersion: '0.9.0', port: channelPort }, path.join(directory, 'terminal'), runtime)
     const client = (channel as unknown as { rpcClient: RpcClient }).rpcClient
     client.resolve = async () => [{ port: adminPort }] as never
     await channel.start()
-    const created = await admin.action(channelId, { action: 'create_pairing' }, human)
-    if (created.action !== 'create_pairing') throw new Error('No QR')
-    const owner = { profile_id: randomUUID(), display_name: 'Owner fixture', model_id: VOICE_MODEL_VERSIONS.embedding }
+    const created = await channelAction({ action: 'create_pairing' })
+    const owner: VoiceDeviceOwner = { profile_id: randomUUID(), display_name: 'Owner fixture', model_id: VOICE_MODEL_VERSIONS.embedding }
     const pair = await phone({ type: 'pair', protocol_version: 9, nonce: created.pairing.nonce, owner })
     const waiting = await pair.wait('pair_waiting')
     expect(waiting.verification_code).toBe(created.pairing.verification_code)
-    await admin.action(channelId, { action: 'confirm_pairing', pairing_id: waiting.pairing_id }, human)
+    const preStatus = await channelAction({ action: 'status' })
+    ownerActivation = { operation_id: randomUUID(), owner: preStatus.state.pairing_owner, platform_user_id: randomUUID(), registration_id: randomUUID(), status: 'pending' }
+    await channelAction({ action: 'confirm_pairing', pairing_id: waiting.pairing_id }, ownerActivation)
     const paired = await pair.wait('paired'), activation = paired.owner_activation as VoiceOwnerActivation
     expect(activation.status).toBe('pending'); expect(friends.size).toBe(0)
-    expect((await admin.getConfig({ channel_id: channelId }, runtime)).contacts).toEqual([])
+    expect(contacts).toEqual([])
     const live = await phone({ type: 'hello', protocol_version: 9, credential: paired.credential, models: VOICE_MODEL_VERSIONS, aec_verified: false, owner })
     expect((await live.wait('hello')).setup_status).toBe('draft')
     live.socket.send(JSON.stringify({ type: 'heartbeat', foreground: true, microphone: 'closed', playback: 'idle', enrollment_revision: 0, speech_enabled: false, activity: 'idle' }))
@@ -79,20 +129,19 @@ it('initial human pairing through real RPC/WS requires phone save before one dur
     const completed = await live.wait('owner_activation')
     expect(completed.activation).toEqual({ ...activation, status: 'completed' })
     expect(friends.size).toBe(1)
-    const config = await admin.getConfig({ channel_id: channelId }, runtime)
     const persisted = JSON.parse(await fs.readFile(path.join(directory, 'friends-fixture.json'), 'utf8'))
-    expect(config.contacts[0]).toMatchObject({ platform_user_id: activation.platform_user_id, friend_id: persisted[0].id })
+    expect(contacts[0]).toMatchObject({ platform_user_id: activation.platform_user_id, friend_id: persisted[0].id })
     expect(persisted[0].permission).toBe('master')
-    const status = await admin.action(channelId, { action: 'status' }, human)
+    const status = await channelAction({ action: 'status' })
     expect(status).toMatchObject({ action: 'status', state: { paired: true, owner_activation: { status: 'completed' }, microphone: 'closed' } })
-    expect(JSON.stringify(config)).not.toContain(paired.credential)
+    expect(JSON.stringify(status)).not.toContain(paired.credential)
     expect(live.controls.some(value => value.type === 'playback_start')).toBe(false)
-    instance.voice_setup.status = 'complete'
-    live.socket.send(JSON.stringify({ type: 'heartbeat', foreground: true, microphone: 'closed', playback: 'idle', enrollment_revision: config.enrollment_revision, speech_enabled: false, activity: 'idle' }))
+    setupStatus = 'complete'
+    live.socket.send(JSON.stringify({ type: 'heartbeat', foreground: true, microphone: 'closed', playback: 'idle', enrollment_revision: revision, speech_enabled: false, activity: 'idle' }))
     expect((await live.wait('setup_status')).status).toBe('complete')
   } finally {
     for (const socket of sockets) socket.terminate()
-    await channel?.stop(); admin?.stop(); server.closeAllConnections()
+    await channel?.stop(); server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => resolve()))
     await fs.rm(directory, { recursive: true, force: true })
   }

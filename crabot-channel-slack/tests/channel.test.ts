@@ -1,4 +1,4 @@
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -488,6 +488,10 @@ describe('Existing outbound mention ABI',()=>{
     const sent=(await s.rpc('get_history',{session_id:id})).items.find((m:any)=>m.platform_message_id===result.platform_message_id)
     expect(sent.features.mentions.map((m:any)=>m.platform_user_id)).toEqual(['U1','U2'])
     expect(result.sent_at).toBe(sent.platform_timestamp)
+    const beforeMissing = s.api.call.mock.calls.length
+    ;(s.channel as any).rpcClient.call=vi.fn(async()=>({friend:{channel_identities:[]}}))
+    await expect(s.rpc('send_message',{session_id:id,content:{type:'text',text:'hi'},features:{mentions:['friend-missing']}})).rejects.toMatchObject({code:'INVALID_ARGUMENT'})
+    expect(s.api.call.mock.calls.length).toBe(beforeMissing)
   })
 })
 

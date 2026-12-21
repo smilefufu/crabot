@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest'
 import http from 'node:http'
 import net from 'node:net'
 import { createHash } from 'node:crypto'
-import { ProxyManager, proxyManager } from 'crabot-shared'
+import { ProxyManager, proxyManager } from '@crabot/channel-sdk'
 import { WebClient } from '@slack/web-api'
 import { SlackClient } from '../src/slack-client.js'
 

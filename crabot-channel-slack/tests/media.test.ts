@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { SlackMedia } from '../src/media.js'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import { MediaTransport } from '../src/media-transport.js'
 import { MAX_FILE_BYTES } from '../src/media-transport.js'
 

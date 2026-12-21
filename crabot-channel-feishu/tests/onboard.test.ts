@@ -4,7 +4,7 @@
 
 import { describe, it, expect } from 'vitest'
 import { FeishuOnboarder, createOnboarder } from '../src/onboard'
-import type { OnboarderEvent } from 'crabot-shared'
+import type { OnboarderEvent } from '@crabot/channel-sdk'
 
 interface FetchHandler {
   (init: RequestInit | undefined): Response | Promise<Response>

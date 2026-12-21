@@ -2,7 +2,7 @@ import type { Duplex } from 'node:stream'
 import type { Dispatcher } from 'undici'
 import { SocketModeClient } from '@slack/socket-mode'
 import { WebClient, LogLevel } from '@slack/web-api'
-import { RpcError, proxyManager } from 'crabot-shared'
+import { RpcError, proxyManager } from '@crabot/channel-sdk'
 import type { SlackApi, SlackEnvelope, SlackResult } from './types.js'
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 30_000

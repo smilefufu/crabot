@@ -18,7 +18,7 @@ vi.mock('@slack/socket-mode', () => ({ SocketModeClient: class {
   start = state.start
   disconnect = state.stop
 } }))
-import { proxyManager } from 'crabot-shared'
+import { proxyManager } from '@crabot/channel-sdk'
 import { SlackClient, extractNetworkErrorCode, platformError } from '../src/slack-client.js'
 beforeEach(() => { state.handlers.clear(); state.lastClientOptions = undefined; vi.clearAllMocks() })
 describe('Slack official SDK boundary',()=>{

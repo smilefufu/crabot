@@ -10,7 +10,7 @@ import https from 'node:https'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { ApiResponse } from './types.js'
-import { proxyManager } from 'crabot-shared'
+import { proxyManager } from '@crabot/channel-sdk'
 
 class NotFoundError extends Error {}
 

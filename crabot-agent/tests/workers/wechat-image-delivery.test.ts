@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { WechatImageFetcher } from '../../../crabot-channel-wechat/src/image-fetch.js'
 import { createImageReader } from '../../src/mcp/fetch-image.js'
 import { BuiltinSubagentRunner } from '../../src/workers/builtin/subagent-runner.js'
 import { BgEntityRegistry } from '../../src/engine/bg-entities/registry.js'
@@ -24,8 +23,8 @@ describe('微信高清文件交付到 builtin 子 Agent 的真实请求', () => 
     const dir = await fs.mkdtemp(join(tmpdir(), 'wechat-child-delivery-'))
     vi.stubEnv('DATA_DIR', dir)
     const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64')
-    const download = vi.fn(async () => new Response(bytes))
-    vi.stubGlobal('fetch', download)
+    const hdPath = join(dir, 'latest-hd.png')
+    await fs.writeFile(hdPath, bytes)
     const registry = new BgEntityRegistry(join(dir, 'registry.json'))
     const requests: any[] = []
     const adapter: LLMAdapter = { async *stream(params) {
@@ -34,18 +33,15 @@ describe('微信高清文件交付到 builtin 子 Agent 的真实请求', () => 
     }, updateConfig() {} }
     createAdapter.mockReturnValue(adapter)
     try {
-      const channel = new WechatImageFetcher({ dataDir: dir, getTalker: () => 'group',
-        getMessage: async id => id === 'quote' ? { fieldTalker: 'group', fieldType: 18,
-          content: { quoted_svr_id: '514607585156521130', quoted_message_id: 'msg_original', quoted_resource_url: 'https://cdn/old-thumb' } }
-          : { fieldTalker: 'group', fieldType: 1, content: { image_origin: 1, resource_url: 'https://cdn/latest-hd' } },
-      })
+      const rpcCall = vi.fn(async (_port: number, method: string) => method === 'get_capabilities'
+        ? { supports_image_fetch: true }
+        : { status: 'ready', image_quality: 'hd', file_path: hdPath, mime_type: 'image/png', size: bytes.length })
       const reader = createImageReader({ moduleId: 'agent', resolveChannelPort: async () => 123,
-        rpcClient: { call: async (_port: number, method: string, args: any) => method === 'get_capabilities'
-          ? { supports_image_fetch: true } : channel.fetch(args) } } as never)
+        rpcClient: { call: rpcCall } } as never)
       const fetched = await reader({ channel_id: 'wechat', session_id: 's', platform_message_id: 'quote', include_image: false })
       expect(fetched.images).toBeUndefined()
       const file = JSON.parse(fetched.content[0].text)
-      expect(file).toMatchObject({ status: 'ready', image_quality: 'hd' })
+      expect(file).toMatchObject({ status: 'ready', image_quality: 'hd', file_path: hdPath })
       const permissions = { ...BUILTIN_WORKER_PERMISSIONS, storage: { workspace_path: dir, access: 'read' as const } }
       const read = authorizeTool({ name: 'Read', description: 'Read', inputSchema: { type: 'object' }, isReadOnly: true,
         call: async () => ({ output: '', isError: false }) }, fileAuthorization('worker', () => permissions, () => dir, 'file_path', false))
@@ -64,8 +60,6 @@ describe('微信高清文件交付到 builtin 子 Agent 的真实请求', () => 
       expect(requests[0][0].content).toContainEqual({ type: 'image', source: {
         type: 'base64', media_type: 'image/png', data: bytes.toString('base64'),
       } })
-      expect(download).toHaveBeenCalledTimes(1)
-      expect(download).toHaveBeenCalledWith('https://cdn/latest-hd', expect.anything())
     } finally { await fs.rm(dir, { recursive: true, force: true }) }
   })
 })

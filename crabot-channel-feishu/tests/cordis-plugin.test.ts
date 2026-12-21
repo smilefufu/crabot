@@ -4,7 +4,7 @@ import { Server } from 'node:net'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { Event } from 'crabot-shared'
+import type { Event } from '@crabot/channel-sdk'
 
 const connections = vi.hoisted(() => [] as Array<{ close: ReturnType<typeof vi.fn> }>)
 vi.mock('@larksuiteoapi/node-sdk', () => ({

@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import type { SlackConfig } from './types.js'
 
 const fields: Record<string, string[]> = {

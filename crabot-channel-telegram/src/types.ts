@@ -7,7 +7,7 @@
  * - crabot protocol-channel.md §3 的 Channel 接口
  */
 
-import type { ModuleId, SessionId, MarkdownFormat } from 'crabot-shared'
+import type { ModuleId, SessionId, MarkdownFormat } from '@crabot/channel-sdk'
 
 export type { ModuleId, SessionId, MarkdownFormat }
 

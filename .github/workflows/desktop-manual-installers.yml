@@ -59,6 +59,8 @@ jobs:
           pnpm --dir scripts/lib install --frozen-lockfile
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
+          pnpm --dir crabot-channel-sdk install --frozen-lockfile
+          pnpm --dir crabot-channel-sdk run build
           for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice; do
             pnpm --dir "$module" install --frozen-lockfile
             pnpm --dir "$module" run build
@@ -310,6 +312,8 @@ jobs:
           pnpm --dir scripts/lib install --frozen-lockfile
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
+          pnpm --dir crabot-channel-sdk install --frozen-lockfile
+          pnpm --dir crabot-channel-sdk run build
           for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice; do
             pnpm --dir "$module" install --frozen-lockfile
             pnpm --dir "$module" run build

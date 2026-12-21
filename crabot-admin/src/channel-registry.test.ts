@@ -12,8 +12,7 @@ import {
   verifyTarballIntegrity,
 } from './channel-registry.js'
 import { CHANNEL_NPM_REGISTRY } from './channel-package.js'
-// @ts-expect-error ESM release helper script
-import { generateRegistryKeys, packRegistry, signRegistryPayload } from '../../scripts/pack-channel-registry.mjs'
+import { generateRegistryKeys, packRegistry, signRegistryPayload } from '../tests/helpers/signed-registry.js'
 
 const tempDirs: string[] = []
 

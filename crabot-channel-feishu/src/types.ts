@@ -7,7 +7,7 @@
  * - 飞书开放平台 IM 消息事件 schema（@larksuiteoapi/node-sdk 派生子集）
  */
 
-import type { ModuleId, SessionId, MarkdownFormat } from 'crabot-shared'
+import type { ModuleId, SessionId, MarkdownFormat } from '@crabot/channel-sdk'
 
 export type { ModuleId, SessionId, MarkdownFormat }
 

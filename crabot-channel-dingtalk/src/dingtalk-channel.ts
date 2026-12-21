@@ -26,7 +26,7 @@ import {
   MediaCleaner,
   MediaFetchManager,
   type DownloadResult,
-} from 'crabot-shared'
+} from '@crabot/channel-sdk'
 
 import { DingtalkClient, type SendMsgKey } from './dingtalk-client.js'
 import { StreamSubscriber } from './stream-subscriber.js'

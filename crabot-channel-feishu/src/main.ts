@@ -1,8 +1,8 @@
 /** Cordis-only Feishu entry. Importing this module does not start a connection. */
 import path from 'node:path'
-import { parseMarkdownFormat } from 'crabot-shared'
+import { parseMarkdownFormat } from '@crabot/channel-sdk'
 import type { Context } from 'cordis'
-import type { Event } from 'crabot-shared'
+import type { Event } from '@crabot/channel-sdk'
 import { FeishuChannel, type FeishuChannelInitConfig } from './feishu-channel.js'
 
 export const name = 'crabot-channel-feishu'

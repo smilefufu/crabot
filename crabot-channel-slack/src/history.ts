@@ -1,4 +1,4 @@
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import { messageFeatures, messageText } from './event-mapper.js'
 import { extractNetworkErrorCode, platformError } from './slack-client.js'
 import { paginate } from './store.js'

@@ -16,7 +16,7 @@
   "author": "Crabot Team",
   "license": "Apache-2.0",
   "dependencies": {
-    "crabot-shared": "file:../crabot-shared"
+    "@crabot/channel-sdk": "file:../crabot-channel-sdk"
   },
   "devDependencies": {
     "@types/node": "^20.19.37",
@@ -26,9 +26,6 @@
   "files": [
     "dist",
     "crabot-module.yaml"
-  ],
-  "bundleDependencies": [
-    "crabot-shared"
   ],
   "engines": {
     "node": ">=22.12.0"

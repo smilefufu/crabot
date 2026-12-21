@@ -26,7 +26,7 @@ import {
   MediaFetchManager,
   RpcError,
   type FetchMediaResult,
-} from 'crabot-shared'
+} from '@crabot/channel-sdk'
 import { TelegramClient, TelegramApiError } from './telegram-client.js'
 import { SessionManager } from './session-manager.js'
 import { MessageStore } from './message-store.js'

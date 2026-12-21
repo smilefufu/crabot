@@ -31,7 +31,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
 })
 
 import { FeishuChannel } from '../src/feishu-channel.js'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 
 let tmpDir: string
 let channel: FeishuChannel

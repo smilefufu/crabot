@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 const fixture = vi.hoisted(() => ({ config: vi.fn(), start: vi.fn(), register: vi.fn(), mount: vi.fn() }))
-vi.mock('crabot-shared', async original => ({ ...await original<typeof import('crabot-shared')>(), mountChannel: fixture.mount }))
+vi.mock('@crabot/channel-sdk', async original => ({ ...await original<typeof import('@crabot/channel-sdk')>(), mountChannel: fixture.mount }))
 vi.mock('./voice-channel.js', () => ({ VoiceChannel: class {
   constructor(...config: unknown[]) { fixture.config(...config) }
   async start() { fixture.start() }

@@ -33,6 +33,8 @@ jobs:
           node scripts/build-native.mjs
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
+          pnpm --dir crabot-channel-sdk install --frozen-lockfile
+          pnpm --dir crabot-channel-sdk run build
           pnpm --dir crabot-channel-slack install --frozen-lockfile
           pnpm --dir crabot-channel-slack run build
           pnpm --dir crabot-agent install --frozen-lockfile
@@ -113,6 +115,7 @@ jobs:
           # pnpm 对 file: 依赖在 install 时做快照复制，所以其他模块必须在
           # crabot-shared 已有 dist/ 之后再 install，否则拿到的是空快照。
           (cd crabot-shared && pnpm install && pnpm run build)
+          (cd crabot-channel-sdk && pnpm install && pnpm run build)
 
           # 其他模块并行 install（pnpm store 缓存共享，并发安全）
           pids=()

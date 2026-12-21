@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createHash, randomBytes, randomUUID, timingSafeEqual, X509Certificate, createPrivateKey } from 'node:crypto'
-import { assertVoiceUuid } from 'crabot-shared'
+import { assertVoiceUuid } from '@crabot/channel-sdk'
 
 interface TerminalDisk { storage_version: 2; credential_hash?: string; activation_id?: string; activation_pending?: true }
 export class TerminalStore {

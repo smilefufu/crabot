@@ -24,7 +24,7 @@ import {
   MediaCleaner,
   MediaFetchManager,
   type FetchMediaResult,
-} from 'crabot-shared'
+} from '@crabot/channel-sdk'
 
 import { FeishuClient, FeishuClientError, type SendReceive } from './feishu-client.js'
 import { FeishuDocReader } from './feishu-doc-reader.js'

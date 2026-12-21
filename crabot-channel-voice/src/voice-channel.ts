@@ -3,7 +3,7 @@ import { createRequire } from 'node:module'
 import { PlaybackReceipts } from './playback-receipts.js'
 import { ReplyPlayback } from './reply-playback.js'
 import { GuidedPlayback } from './guided-playback.js'
-import type { VoiceGuidedEnrollment } from 'crabot-shared'
+import type { VoiceGuidedEnrollment } from '@crabot/channel-sdk'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Server } from 'node:net'
 import os from 'node:os'
@@ -11,7 +11,7 @@ import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { WebSocket, type RawData } from 'ws'
 import { ModuleBase, RpcError, VoiceInputBuffer, VOICE_MODEL_VERSIONS, encodeVoiceFrame, parseVoiceClientControl, validateVoiceManagementRequest, VoiceProtocolVersionError, validateVoiceOwnerActivation, sha256CanonicalJson, assertVoiceUuid, transcribeAudio, voiceSessionId,
   type GetVoiceConfigResult, type ModuleConfig, type RpcHandlerContext, type SensitiveRpcMethod, type SubmitVoiceTurnParams, type SyncVoiceTerminalParams, type VoiceAdminActionParams, type VoiceAdminActionResult,
-  type VoiceCatalog, type VoiceDeviceOwner, type VoiceManagementResult, type SyncVoiceTerminalResult, type VoiceOutputParams, type VoiceOutputResult, type VoicePlaybackContext, type VoiceOutputState, type GetVoiceOutputStateParams, type GetVoicePlaybackReceiptParams, type VoiceClientControl, type VoicePairing, type VoiceReplyContext, type VoiceServerControl, type VoiceTerminalState, type VoiceTurnResult } from 'crabot-shared'
+  type VoiceCatalog, type VoiceDeviceOwner, type VoiceManagementResult, type SyncVoiceTerminalResult, type VoiceOutputParams, type VoiceOutputResult, type VoicePlaybackContext, type VoiceOutputState, type GetVoiceOutputStateParams, type GetVoicePlaybackReceiptParams, type VoiceClientControl, type VoicePairing, type VoiceReplyContext, type VoiceServerControl, type VoiceTerminalState, type VoiceTurnResult } from '@crabot/channel-sdk'
 import { TerminalStore } from './terminal-store.js'
 import { voiceTransport } from './transport.js'
 

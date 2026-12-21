@@ -1,4 +1,4 @@
-import { synthesizeAudio, type AudioServiceConnection } from 'crabot-shared'
+import { synthesizeAudio, type AudioServiceConnection } from '@crabot/channel-sdk'
 
 interface Transport {
   valid(): void

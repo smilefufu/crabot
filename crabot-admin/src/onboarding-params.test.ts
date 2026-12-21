@@ -97,9 +97,9 @@ describe('validateOnboardingParams', () => {
     expect(validateOnboardingParams(schema, { weight: Number.NaN }).ok).toBe(false)
   })
 
-  it('兼容主仓 crabot-channel-feishu/crabot-module.yaml 声明的 params_schema', () => {
+  it('兼容 feishu manifest fixture 声明的 params_schema', () => {
     const here = path.dirname(fileURLToPath(import.meta.url))
-    const manifestPath = path.resolve(here, '../../crabot-channel-feishu/crabot-module.yaml')
+    const manifestPath = path.resolve(here, '../tests/fixtures/channel-manifests/feishu.yaml')
     const manifest = yaml.load(fs.readFileSync(manifestPath, 'utf8')) as {
       onboarding_methods?: ChannelOnboardingMethod[]
     }

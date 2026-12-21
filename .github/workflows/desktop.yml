@@ -103,6 +103,8 @@ jobs:
           pnpm --dir scripts/lib install --frozen-lockfile
           pnpm --dir crabot-shared install --frozen-lockfile
           node crabot-shared/node_modules/typescript/bin/tsc -p crabot-shared/tsconfig.json
+          pnpm --dir crabot-channel-sdk install --frozen-lockfile
+          pnpm --dir crabot-channel-sdk run build
           for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice; do
             pnpm --dir "$module" install --frozen-lockfile
             node "$module/node_modules/typescript/bin/tsc" -p "$module/tsconfig.json"

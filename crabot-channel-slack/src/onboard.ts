@@ -3,7 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WebClient, LogLevel } from '@slack/web-api'
-import { validateInstanceId, type ProxyConfig, type Onboarder, type OnboarderBeginResult, type OnboarderEvent, type OnboarderFinishResult } from 'crabot-shared'
+import { validateInstanceId, type ProxyConfig, type Onboarder, type OnboarderBeginResult, type OnboarderEvent, type OnboarderFinishResult } from '@crabot/channel-sdk'
 import { ensureCli, OnboardingError, privateDirectory, recoverSession, startCli, type CliJob } from './cli-tools.js'
 import { prepareProject } from './cli-project.js'
 export { OnboardingError }

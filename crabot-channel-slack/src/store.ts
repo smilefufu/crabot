@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import type { CacheConfig, HistoryMessage, PaginationParams, Session, SlackConversation } from './types.js'
 
 export function paginate<T>(items: T[], pagination?: Partial<PaginationParams>, limit?: number) {

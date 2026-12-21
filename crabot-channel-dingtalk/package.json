@@ -17,7 +17,7 @@
   "author": "Crabot Team",
   "license": "Apache-2.0",
   "dependencies": {
-    "crabot-shared": "file:../crabot-shared",
+    "@crabot/channel-sdk": "file:../crabot-channel-sdk",
     "dingtalk-stream-sdk-nodejs": "^2.0.4"
   },
   "devDependencies": {
@@ -29,9 +29,6 @@
   "files": [
     "dist",
     "crabot-module.yaml"
-  ],
-  "bundleDependencies": [
-    "crabot-shared"
   ],
   "engines": {
     "node": ">=22.12.0"

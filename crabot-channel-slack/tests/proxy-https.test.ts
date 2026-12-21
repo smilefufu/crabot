@@ -6,7 +6,7 @@ import https from 'node:https'
 import net from 'node:net'
 import tls from 'node:tls'
 import { createHash, createPrivateKey, randomBytes, webcrypto } from 'node:crypto'
-import { ProxyManager, proxyManager } from 'crabot-shared'
+import { ProxyManager, proxyManager } from '@crabot/channel-sdk'
 import { SlackClient } from '../src/slack-client.js'
 
 it.each(['custom', 'system', 'none'] as const)('uses real HTTPS control requests and WSS with %s mode and certificate verification enabled', async mode => {
