@@ -115,13 +115,13 @@ describe('Slack Admin -> real module RPC -> persistent restart',()=>{
       const {promisify}=await import('node:util'),{execFile}=await import('node:child_process')
       const tmp=path.join(dir,'channel-configs','slack-test.json.tmp')
       await fs.writeFile(tmp,'')
-      await promisify(execFile)(path.join(process.env.SystemRoot||process.env.SYSTEMROOT!,'System32','icacls.exe'),[tmp,'/grant:r','*S-1-5-32-545:R'],{windowsHide:true,timeout:5000})
+      await promisify(execFile)(path.join(process.env.SystemRoot||process.env.SYSTEMROOT!,'System32','icacls.exe'),[tmp,'/grant:r','*S-1-5-32-545:R'],{windowsHide:true,timeout:15000})
     }
     const changed=await manager.updateConfig({instance_id:instance.id,config:{group:{only_respond_to_mentions:false}}})
     const credentialFile=path.join(dir,'channel-configs','slack-test.json')
     if(process.platform==='win32'){
       const {promisify}=await import('node:util'),{execFile}=await import('node:child_process')
-      const {stdout}=await promisify(execFile)('powershell.exe',['-NoProfile','-NonInteractive','-Command',`$a=Get-Acl -LiteralPath $env:CRABOT_TEST_CREDENTIAL_FILE; @{protected=$a.AreAccessRulesProtected;own=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;allowed=@($a.Access | Where-Object AccessControlType -eq Allow | ForEach-Object {$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value})} | ConvertTo-Json -Compress`],{env:{...process.env,CRABOT_TEST_CREDENTIAL_FILE:credentialFile}})
+      const {stdout}=await promisify(execFile)('powershell.exe',['-NoProfile','-NonInteractive','-Command',`$a=Get-Acl -LiteralPath $env:CRABOT_TEST_CREDENTIAL_FILE; @{protected=$a.AreAccessRulesProtected;own=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value;allowed=@($a.Access | Where-Object AccessControlType -eq Allow | ForEach-Object {$_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value})} | ConvertTo-Json -Compress`],{windowsHide:true,timeout:45000,env:{...process.env,CRABOT_TEST_CREDENTIAL_FILE:credentialFile}})
       const acl=JSON.parse(stdout);expect(acl.protected).toBe(true);expect(acl.allowed).toEqual([acl.own])
     }else expect((await fs.stat(credentialFile)).mode & 0o777).toBe(0o600)
     expect(changed.requires_restart).toBe(false)
@@ -137,5 +137,5 @@ describe('Slack Admin -> real module RPC -> persistent restart',()=>{
     expect(saved).toMatchObject({SLACK_BOT_TOKEN:'xoxb-test',SLACK_APP_TOKEN:'xapp-test',SLACK_ONLY_RESPOND_TO_MENTIONS:'true'})
     await expect(manager.updateConfig({instance_id:instance.id,config:{group:{only_respond_to_mentions:'invalid' as any}}})).rejects.toMatchObject({code:'INVALID_PARAMS'})
     expect(await manager.loadLocalConfig(instance.id)).toEqual(saved)
-  })
+  }, 60000)
 })
