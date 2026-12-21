@@ -1,5 +1,17 @@
 # Crabot 项目进度
 
+### v2026.12.21.1 / 0.9.0-rc.6 全 5 平台预览版（2026-12-21，已公开发包）
+
+- [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.21.1)（标题：`Crabot v2026.12.21.1 (0.9.0-rc.6)`，`Latest`，`candidate_only=true`，`release_signed=false`），源码锁定 `d812c2a062dbdf7a7fda71f524d14f0c4bfb60c1`（含 `scripts/scrapling/linux-resources.json` 将 10 个已从 Ubuntu 官方主仓轮替下线的 Jammy `.deb` 切换至同 SHA-256 `snapshot.ubuntu.com/ubuntu/20261001T000000Z` 固定快照），首次完整覆盖包含 **Windows 11 ARM64** 在内的全 5 平台，共 21 个公开附件（5 平台桌面候选包 + 5 份 `.sha256` + [0.9.0-rc.6-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.21.1/0.9.0-rc.6-verification.json) + 5 平台 CLI 归档 + 5 份 `.sha256`）：
+  - `darwin-arm64` Desktop（`Crabot-0.9.0-rc.6-mac-arm64-candidate.dmg`，`534,467,437` B，sha256 `50ddbfa2624afda93cc0112d570c8cd8e969362de62534b4b7f64baeb1a07019`）→ 原生 CI [50694598169](https://github.com/smilefufu/crabot/actions/runs/50694598169) 通过；
+  - `darwin-x64` Desktop（`Crabot-0.9.0-rc.6-mac-x64-candidate.dmg`，`560,786,610` B，sha256 `5136db2bb913279ae7ec9d5840065cb8f97055954f45f25c3ad29159143dcf40`）→ 原生 CI [50694603097](https://github.com/smilefufu/crabot/actions/runs/50694603097) 通过；
+  - `win32-x64` Desktop（`Crabot-0.9.0-rc.6-win-x64-offline-candidate.exe`，`558,102,889` B，sha256 `b3570f8929391a1eaa14c4791a777c1612eb61a6d47efac361dffc1a89dfcf45`）→ 原生 CI [50694607704](https://github.com/smilefufu/crabot/actions/runs/50694607704) 通过；
+  - `win32-arm64` Desktop（`Crabot-0.9.0-rc.6-win-arm64-offline-candidate.exe`，`536,715,695` B，sha256 `9f46854662f8ae6f3ffab8d5691dec4e9d9ea3a06e7746bfc8cf5ca7b86dd547`）→ 原生 CI [50694612072](https://github.com/smilefufu/crabot/actions/runs/50694612072) 通过；
+  - `linux-x64` Desktop（`Crabot-0.9.0-rc.6-linux-amd64-candidate.deb`，`909,736,210` B，sha256 `78add9bcd728db7d91785584ee70fc4147668dc712f8ce15c75c2f9e9824d0be`）→ 原生 CI [50696172221](https://github.com/smilefufu/crabot/actions/runs/50696172221) 通过；
+  - 5 平台 CLI 归档（`crabot-v2026.12.21.1-{darwin-arm64,darwin-x64,windows-x64,windows-arm64}` → [50694593295](https://github.com/smilefufu/crabot/actions/runs/50694593295)；`linux-x64` `ubuntu-22.04` → [50695424447](https://github.com/smilefufu/crabot/actions/runs/50695424447)）通过。
+- 汇总校验 run [50731309505](https://github.com/smilefufu/crabot/actions/runs/50731309505) 通过；tag 自动触发的冗余 `release.yml`（[50731827649](https://github.com/smilefufu/crabot/actions/runs/50731827649)）已即时取消；发布编排与验收修复保留在 `origin/release/verify-v2026.12.21.1`（`2ee77284b`），全 11 项主资产与 `/releases/latest` 匿名 HTTP `HEAD` 实测 `200 OK` 且 `Content-Length` 一致。
+- **后续待办**：① 按需将 5 平台产物上传 `cdn.wowpy.cn` 并同步更新官网 `crab.vongcloud.com` 下载清单；② 将发布验证分支 `origin/release/verify-v2026.12.21.1`（`2ee77284b`）中的测试/编排适配（`.github/scripts/{smoke-installer,verify-ubuntu-deb}.mjs` 的 IPC 探测、`DATA_DIR` 透传、`win32-arm64` 跳过旧包以及 `desktop-release-assembly.yml` `linux-x64` 使用 `ubuntu-22.04`）回流合入 `main`。
+
 ### 发版前收口：Windows ARM64 发布流水线、个人历史源码部署兼容与超 512 MiB Trace 归档流式清理（2026-12-20，PR #311 已合并并升版验证）
 
 - 历史源码个人部署执行就绪修复 `9f49c2f66`（小改动直推）：修复 `crabot-core/src/index.ts` `resolvePersonalExecutionReadyCheck` 在 `selectedHostInstallation(...) === null`（合法历史 Git 源码个人部署及 `desktop.yml` Step 73 `full-host.test.mjs` 夹具）时误判 `execution_protection_blocked` 的回归，并为 `.github/workflows/{managed-mcp,project-workspaces}.yml` 补齐 `crabot-core` 构建步骤。
