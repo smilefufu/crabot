@@ -1,10 +1,10 @@
 # Crabot 项目进度
 
-### Windows 11 ARM64 Slack 本地一键授权支持与 `crabot-channel-slack@0.1.6` 就绪（2026-12-21，PR #312 已合并）
+### Windows 11 ARM64 Slack 本地一键授权支持与 `crabot-channel-slack@0.1.6` 发布（2026-12-21，PR #312 已合并并双源发包）
 
 - PR [#312](https://github.com/smilefufu/crabot/pull/312)（squash merge `30bbe51c`，`@claude` Approve [run `50734741977`](https://github.com/smilefufu/crabot/actions/runs/50734741977) 后自动合并）：依据 `crabot-docs` `f7ef312`（Spec `2026-12-21-windows-arm64-slack-cli-onboarding-design.md`、协议 `protocol-desktop.md` `v1.17.1` §1，修订前序 D5b），在 `crabot-channel-slack` 启用 `win32-arm64` 复用官方 `win32-x64` `slack_cli_4.11.0_windows_64-bit.zip`（原 SHA-256 校验、独立缓存 `tools/slack-cli/4.11.0/win32-arm64` 与 Win11 Build `22000+` 门禁），透传不支持平台/系统的 `method_not_supported`（HTTP 400）及手动 Token 指引，同步修复 `channel-packages/` 热升级目录经 IPC 解析宿主机 `crabot-hidden-console.exe` 与 ARM64 遗留进程核验优先 `pwsh.exe`/放宽超时，并将版本升至 `0.1.6`（`registry/channel-registry.json` 兼容范围 `>=0.1.3 <0.2.0` 已覆盖，不重打桌面 `.exe`）。
 - 测试与工作流收口提交 `9c93bbaf`、`c3baa9e9`（小改动直推）：修复 ARM64 PowerShell 5.1 测试轮询/ACL 超时、`channel.test.ts` `.toFixed(3)` 时间戳精度偶发失败，并将 `slack-ci.yml` 的 `darwin-arm64` 由 `macos-14` 切至 `macos-15`。托管 5 平台 `Slack CI` [50744660768](https://github.com/smilefufu/crabot/actions/runs/50744660768) 全部 `success`：其中 `windows-11-arm`（job `156587604921`）实测通过 `crabot-channel-slack` 15/15（171/171）、`smoke-slack-onboarding.mjs`（真实 `slack.exe 4.11.0` + ConPTY + PowerShell Hooks Prism 冒烟）、`crabot-admin` 5/5（32 passed / 2 POSIX skipped）及 `web` 1/1（10 passed）。
-- **发包与真机待办**：已产出校验通过的 `crabot-channel-slack-0.1.6.tgz`（sha256 `47195d26809d54d08f1f85218e8a0204729a8bba6f9f17b692b7d003bde3e7e4`）；待维护者本机登录 npm 发布至 `npmjs.org` 并同步 `npmmirror` 后，在已安装 Windows 11 ARM64 真机热升级 Slack 插件完成端到端授权验收。
+- **发包与真机待办**：`crabot-channel-slack@0.1.6` 已发布至 `npmjs.org` 并同步 `npmmirror`（`latest: 0.1.6`，`host_api: 1`，`235,983` B，shasum `c4483c1915ba37701f42e83882043e73cd797953`，sha256 `47195d26809d54d08f1f85218e8a0204729a8bba6f9f17b692b7d003bde3e7e4`，`cdn.npmmirror.com` tarball `HEAD 200`）；仅余 Windows 11 ARM64 真机热升级插件并实测端到端 Slack 授权待验收。
 
 ### v2026.12.21.1 / 0.9.0-rc.6 全 5 平台预览版（2026-12-21，已公开发包）
 
