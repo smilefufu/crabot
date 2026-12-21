@@ -54,7 +54,7 @@ jobs:
   slack:
     if: inputs.windows_feedback != true
     name: Slack (${{ matrix.platform }}-${{ matrix.arch }})
-    timeout-minutes: 20
+    timeout-minutes: ${{ matrix.platform == 'windows' && matrix.arch == 'arm64' && 40 || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -71,10 +71,28 @@ jobs:
           - os: windows-latest
             platform: windows
             arch: x64
+          - os: windows-11-arm
+            platform: windows
+            arch: arm64
     runs-on: ${{ matrix.os }}
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Protect the Windows test checkout before source builds
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $acl = New-Object System.Security.AccessControl.DirectorySecurity
+          $owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($owner)
+          $acl.SetAccessRuleProtection($true, $false)
+          foreach ($sid in @($owner.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+            $identity = New-Object System.Security.Principal.SecurityIdentifier($sid)
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($identity, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+            $acl.AddAccessRule($rule)
+          }
+          Set-Acl -LiteralPath $env:GITHUB_WORKSPACE -AclObject $acl
 
       - uses: pnpm/action-setup@v4
 

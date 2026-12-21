@@ -15,10 +15,11 @@ try {
   finally { globalThis.fetch = originalFetch }
   const project = await prepareProject(root, 'Crabot-native-ci')
   await privateDirectory(path.join(root, 'cli'))
-  console.log('Slack CLI smoke: checking owned executable startup (15 second limit)')
+  const versionLimitMs = process.platform === 'win32' && process.arch === 'arm64' ? 45000 : 15000
+  console.log(`Slack CLI smoke: checking owned executable startup (${versionLimitMs / 1000} second limit)`)
   job = startCli(executable, ['--version'], project)
   const version = await Promise.race([job.result, new Promise((_, reject) => {
-    commandTimer = setTimeout(() => reject(new Error('Owned Slack CLI version command exceeded 15 seconds')), 15000)
+    commandTimer = setTimeout(() => reject(new Error(`Owned Slack CLI version command exceeded ${versionLimitMs / 1000} seconds`)), versionLimitMs)
   })])
   clearTimeout(commandTimer)
   assert.equal(version.code, 0, 'Verified official executable must exit successfully through its supervisor')

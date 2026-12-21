@@ -17,7 +17,7 @@ async function fixture() {
   const hooks = JSON.parse(await fs.readFile(path.join(project, '.slack/hooks.json'), 'utf8'))
   const shell = path.join(process.env.SystemRoot || process.env.SYSTEMROOT!, 'System32/WindowsPowerShell/v1.0/powershell.exe')
   const run = (command: string, env = process.env) => execute(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', command],
-    { windowsHide: true, cwd: project, env, timeout: 15000, maxBuffer: 1024 * 1024, encoding: 'utf8' })
+    { windowsHide: true, cwd: project, env, timeout: process.arch === 'arm64' ? 45000 : 15000, maxBuffer: 1024 * 1024, encoding: 'utf8' })
   return { root, project, command: hooks.hooks['get-hooks'] as string, run, shell }
 }
 
@@ -27,20 +27,20 @@ it.skipIf(process.platform !== 'win32')('runs generated config and manifest hook
   const manifest = JSON.parse((await run(config.hooks['get-manifest'] + ' --source=' + literal(project))).stdout)
   expect(manifest.display_information.name).toBe('slack-on-win')
   expect(manifest.features.bot_user.display_name).toBe('slack-on-win')
-}, 35000)
+}, 90000)
 
 it.skipIf(process.platform !== 'win32')('preserves every native argument including quotes, empty strings and trailing slashes', async () => {
   const { project, command, run } = await fixture()
   await fs.writeFile(path.join(project, 'hook.mjs'), 'console.log(JSON.stringify(process.argv.slice(2)))')
   const args = ['--source=中文 path', '', 'say "hello"', 'C:\\trailing path\\', '$literal', "a'b", '&']
   expect(JSON.parse((await run(command + ' ' + args.map(literal).join(' '))).stdout)).toEqual(['config', ...args])
-}, 20000)
+}, 60000)
 
 it.skipIf(process.platform !== 'win32')('drains both output pipes and preserves a nonzero child exit code', async () => {
   const { project, command, run } = await fixture()
   await fs.writeFile(path.join(project, 'hook.mjs'), "process.stdout.write('o'.repeat(100000));process.stderr.write('e'.repeat(100000));process.exitCode=7")
   await expect(run(command)).rejects.toMatchObject({ code: 7, stdout: 'o'.repeat(100000), stderr: 'e'.repeat(100000) })
-}, 20000)
+}, 60000)
 
 it.skipIf(process.platform !== 'win32')('runs the generated credential handoff until its existing stop file is written', async () => {
   const { root, project, command, run, shell } = await fixture()
@@ -57,4 +57,4 @@ it.skipIf(process.platform !== 'win32')('runs the generated credential handoff u
   expect(await job.result).toMatchObject({ code: 0 })
   expect(typeof pid).toBe('number')
   expect(() => process.kill(pid!, 0)).toThrow()
-}, 25000)
+}, 60000)
