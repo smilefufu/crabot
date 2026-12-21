@@ -85,7 +85,7 @@ it.skipIf(process.platform !== 'win32')('keeps the CLI and its PowerShell hooks 
   const shell = path.join(process.env.SystemRoot || process.env.SYSTEMROOT!, 'System32/WindowsPowerShell/v1.0/powershell.exe')
   const script = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class ConsoleProbe { [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow(); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window); }'; $window=[ConsoleProbe]::GetConsoleWindow(); @{has_console=($window -ne [IntPtr]::Zero); visible=[ConsoleProbe]::IsWindowVisible($window)} | ConvertTo-Json -Compress`
   // The grandchild is deliberately not hidden: real Slack CLI hooks launch PowerShell themselves.
-  await fs.writeFile(fixture, `const{execFileSync}=require('node:child_process');process.stdout.write(execFileSync(${JSON.stringify(shell)},${JSON.stringify(['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script])},{stdio:['ignore','pipe','pipe'],timeout:10000}));`)
+  await fs.writeFile(fixture, `const{execFileSync}=require('node:child_process');process.stdout.write(execFileSync(${JSON.stringify(shell)},${JSON.stringify(['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script])},{stdio:['ignore','pipe','pipe'],timeout:${process.arch === 'arm64' ? 45000 : 10000}}));`)
   await fs.writeFile(ownerFile, `import{startCli}from ${JSON.stringify(pathToFileURL(path.resolve('dist/cli-tools.js')).href)};const job=startCli(process.execPath,[${JSON.stringify(fixture)}],${JSON.stringify(root)});try{process.send(await job.result,()=>process.disconnect())}catch(error){process.send({code:1,output:String(error)},()=>process.disconnect())}`)
   const owner = fork(ownerFile, [], { execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
   let diagnostic = ''
@@ -97,7 +97,7 @@ it.skipIf(process.platform !== 'win32')('keeps the CLI and its PowerShell hooks 
     const [result] = await Promise.race([
       message,
       exited.then(() => { throw new Error('Console fixture exited before result: ' + diagnostic) }),
-      new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Console fixture stalled: ' + diagnostic)), 20000) }),
+      new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Console fixture stalled: ' + diagnostic)), process.arch === 'arm64' ? 60000 : 20000) }),
     ])
     expect(result.code, result.output).toBe(0)
     expect(JSON.parse(result.output)).toMatchObject({ visible: false })
@@ -109,4 +109,4 @@ it.skipIf(process.platform !== 'win32')('keeps the CLI and its PowerShell hooks 
       await exited
     }
   }
-}, 45000)
+}, 90000)

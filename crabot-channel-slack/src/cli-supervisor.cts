@@ -20,7 +20,7 @@ async function stop(): Promise<void> {
       const deadline = Date.now() + 15000
       while (!exited && Date.now() < deadline) await sleep(100)
       // The live ChildProcess is owned here; never load a historical PID to taskkill.
-      if (!exited) await new Promise<void>((resolve, reject) => execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, error => error ? reject(error) : resolve()))
+      if (!exited) await new Promise<void>((resolve, reject) => execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 15000 }, error => error ? reject(error) : resolve()))
       return
     }
     try { process.kill(-pid, 'SIGTERM') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error }
@@ -57,13 +57,13 @@ function finishStop() {
 process.on('disconnect', finishStop)
 process.on('SIGTERM', finishStop)
 process.on('SIGINT', finishStop)
-process.on('message', (message: { type: string; executable: string; args: string[]; cwd: string }) => {
+process.on('message', (message: { type: string; executable: string; args: string[]; cwd: string; hiddenConsole?: string }) => {
   if (message.type === 'stop') { finishStop(); return }
   if (message.type !== 'start' || child || finishing) return
   fs.rmSync(path.join(project, 'stop'), { force: true })
   // A private PTY supports console queries without any desktop window.
   // The wrapper owns descendants in a kill-on-close Windows job.
-  const hiddenConsole = path.resolve(__dirname, '../../crabot-native/build/Release/crabot-hidden-console.exe')
+  const hiddenConsole = message.hiddenConsole || path.resolve(__dirname, '../../crabot-native/build/Release/crabot-hidden-console.exe')
   child = spawn(process.platform === 'win32' ? hiddenConsole : message.executable,
     process.platform === 'win32' ? [message.executable, ...message.args] : message.args,
     { cwd: message.cwd, env: process.env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })

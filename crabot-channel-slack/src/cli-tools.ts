@@ -1,4 +1,6 @@
 import fs from 'node:fs/promises'
+import fsSync from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { fork, execFile } from 'node:child_process'
@@ -6,24 +8,100 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { ProxyManager, proxyManager, type ProxyConfig } from 'crabot-shared'
 const execute = promisify(execFile)
+export class OnboardingError extends Error {
+  constructor(readonly code: string, readonly status: number, message: string) { super(message) }
+}
 export const CLI_VERSION = '4.11.0'
 const RELEASE = `https://github.com/slackapi/slack-cli/releases/download/v${CLI_VERSION}/`
+const WIN32_X64_ASSET = {
+  file: 'slack_cli_4.11.0_windows_64-bit.zip',
+  sha256: '3eb58cc9cd7210a1ca0ad6a0e701f2ef3c3c4f92f58e2ee5e52b21f96ab26e66',
+} as const
 export const CLI_ASSETS = {
   'darwin-arm64': { file: 'slack_cli_4.11.0_macOS_arm64.tar.gz', sha256: 'd66049692424b1e91014df792b38000709c5361429e3f17f53e64720d8aeabbc' },
   'darwin-x64': { file: 'slack_cli_4.11.0_macOS_amd64.tar.gz', sha256: '9a7520bbba68f9943e010e3e1cb7375fab0b4935b4edc5aa4bcd87cd0402e1de' },
   'linux-x64': { file: 'slack_cli_4.11.0_linux_amd64.tar.gz', sha256: 'faebd25d8d27513b95aaabbfda3b73f80c7059c01a53bde65dcf2e9ba6f89afb' },
-  'win32-x64': { file: 'slack_cli_4.11.0_windows_64-bit.zip', sha256: '3eb58cc9cd7210a1ca0ad6a0e701f2ef3c3c4f92f58e2ee5e52b21f96ab26e66' },
+  'win32-x64': WIN32_X64_ASSET,
+  // Upstream provides no native windows_arm64 binary; Windows 11 ARM64 runs x64 CLI via Prism translation.
+  'win32-arm64': WIN32_X64_ASSET,
 } as const
+export interface CliRuntimeInfo {
+  platform: NodeJS.Platform
+  arch: string
+  release: string
+}
+export function readCaseInsensitiveEnv(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  const target = name.toUpperCase()
+  const key = Object.keys(env).find(entry => entry.toUpperCase() === target)
+  return key ? env[key] : undefined
+}
+export function isWindows11OrLater(release: string): boolean {
+  const match = release.trim().match(/^(\d+)\.(\d+)\.(\d+)/)
+  if (!match) return false
+  const major = Number(match[1])
+  const build = Number(match[3])
+  return major > 10 || (major === 10 && build >= 22000)
+}
+export function resolveCliAsset(
+  runtime: CliRuntimeInfo = { platform: process.platform, arch: process.arch, release: os.release() },
+): { target: keyof typeof CLI_ASSETS; asset: { readonly file: string; readonly sha256: string } } {
+  const target = `${runtime.platform}-${runtime.arch}` as keyof typeof CLI_ASSETS
+  const asset = Object.hasOwn(CLI_ASSETS, target) ? CLI_ASSETS[target] : undefined
+  if (!asset) {
+    throw new OnboardingError('method_not_supported', 400, '当前系统暂不支持 Slack 本地一键授权，请改用手动填写 Token 配置')
+  }
+  if (target === 'win32-arm64' && !isWindows11OrLater(runtime.release)) {
+    throw new OnboardingError(
+      'method_not_supported',
+      400,
+      'Slack 本地一键授权在 Windows ARM64 上需要 Windows 11（Build 22000 及以上）以运行官方 CLI，请升级系统或改用手动填写 Token 配置',
+    )
+  }
+  return { target, asset }
+}
+export function resolveHiddenConsolePath(env: NodeJS.ProcessEnv = process.env): string {
+  const root = readCaseInsensitiveEnv(env, 'CRABOT_PRODUCT_ROOT')?.trim() || readCaseInsensitiveEnv(env, 'CRABOT_HOME')?.trim()
+  if (root) return path.join(root, 'crabot-native/build/Release/crabot-hidden-console.exe')
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../crabot-native/build/Release/crabot-hidden-console.exe')
+}
+export function resolveWindowsPowerShell(
+  env: NodeJS.ProcessEnv = process.env,
+  arch: string = process.arch,
+  lstatSync: (target: string) => fsSync.Stats = fsSync.lstatSync,
+): { shell: string; timeoutMs: number; extraEnv: Record<string, string> } {
+  const systemRoot = readCaseInsensitiveEnv(env, 'SYSTEMROOT')
+  if (!systemRoot) throw new Error('Cannot locate Windows PowerShell')
+  const fallbackShell = path.win32.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  if (arch === 'arm64') {
+    const systemDrive = path.win32.parse(systemRoot).root
+    const programFiles = readCaseInsensitiveEnv(env, 'PROGRAMFILES')?.trim() || (systemDrive ? path.win32.join(systemDrive, 'Program Files') : '')
+    if (programFiles) {
+      const candidate = path.win32.join(programFiles, 'PowerShell', '7', 'pwsh.exe')
+      try {
+        const stat = lstatSync(candidate)
+        if (!stat.isSymbolicLink() && stat.isFile()) {
+          return {
+            shell: candidate,
+            timeoutMs: 15000,
+            extraEnv: { POWERSHELL_UPDATECHECK: 'Off', POWERSHELL_TELEMETRY_OPTOUT: '1' },
+          }
+        }
+      } catch { /* Fall back to Windows PowerShell 5.1 when PowerShell 7 is absent. */ }
+    }
+    return { shell: fallbackShell, timeoutMs: 30000, extraEnv: {} }
+  }
+  return { shell: fallbackShell, timeoutMs: 15000, extraEnv: {} }
+}
 export async function privateDirectory(dir: string): Promise<void> {
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
   if (process.platform === 'win32') {
-    const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT
+    const systemRoot = readCaseInsensitiveEnv(process.env, 'SYSTEMROOT')
     if (!systemRoot) throw new Error('Cannot locate native Windows ACL tools')
     const system32 = path.join(systemRoot, 'System32')
-    const { stdout } = await execute(path.join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true, timeout: 5000 })
+    const { stdout } = await execute(path.join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true, timeout: 15000 })
     const sid = stdout.match(/S-1-5-[0-9-]+/)?.[0]
     if (!sid) throw new Error('无法确认 Windows 用户权限')
-    await execute(path.join(system32, 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { windowsHide: true, timeout: 5000 })
+    await execute(path.join(system32, 'icacls.exe'), [dir, '/inheritance:r', '/grant:r', `*${sid}:(OI)(CI)F`], { windowsHide: true, timeout: 15000 })
   } else await fs.chmod(dir, 0o700)
 }
 export async function writePrivate(file: string, value: unknown): Promise<void> {
@@ -70,18 +148,23 @@ export function startCli(executable: string, args: string[], cwd: string, proxy?
   })
   // The caller may wait for a handoff before awaiting CLI exit.
   void result.catch(() => {})
-  child.send({ type: 'start', executable, args, cwd })
+  child.send({
+    type: 'start',
+    executable,
+    args,
+    cwd,
+    ...(process.platform === 'win32' ? { hiddenConsole: resolveHiddenConsolePath() } : {}),
+  })
   return { result, async stop() {
     if (child.connected) child.send({ type: 'stop' })
     await result.catch(error => { if (child.exitCode !== 0) throw error })
   } }
 }
-export async function ensureCli(dataDir: string, signal: AbortSignal): Promise<string> {
-  const target = `${process.platform}-${process.arch}` as keyof typeof CLI_ASSETS
-  const asset = CLI_ASSETS[target]
-  if (!asset) throw new Error('此系统暂不支持 Slack 本地授权')
+export async function ensureCli(dataDir: string, signal: AbortSignal, runtime?: CliRuntimeInfo): Promise<string> {
+  const { target, asset } = resolveCliAsset(runtime)
+  const platform = runtime?.platform ?? process.platform
   const root = path.join(dataDir, 'tools', 'slack-cli', CLI_VERSION, target)
-  const executable = path.join(root, 'bin', process.platform === 'win32' ? 'slack.exe' : 'slack')
+  const executable = path.join(root, 'bin', platform === 'win32' ? 'slack.exe' : 'slack')
   // Binary integrity is checked on reuse, not just its existence.
   const receipt = path.join(root, 'binary.sha256')
   try {
@@ -97,11 +180,13 @@ export async function ensureCli(dataDir: string, signal: AbortSignal): Promise<s
     if (createHash('sha256').update(bytes).digest('hex') !== asset.sha256) throw new Error('Slack CLI 官方载荷校验失败，已拒绝执行')
     const archive = path.join(stage, asset.file)
     await fs.writeFile(archive, bytes, { flag: 'wx', mode: 0o600 })
-    const tar = process.platform === 'win32' ? path.join(process.env.SystemRoot || process.env.SYSTEMROOT!, 'System32', 'tar.exe') : 'tar'
+    const systemRoot = readCaseInsensitiveEnv(process.env, 'SYSTEMROOT')
+    if (platform === 'win32' && !systemRoot) throw new Error('Cannot locate native Windows archive tools')
+    const tar = platform === 'win32' ? path.join(systemRoot!, 'System32', 'tar.exe') : 'tar'
     await execute(tar, ['-xf', archive, '-C', stage], { signal, windowsHide: true })
-    const binary = path.join(stage, 'bin', process.platform === 'win32' ? 'slack.exe' : 'slack')
+    const binary = path.join(stage, 'bin', platform === 'win32' ? 'slack.exe' : 'slack')
     const digest = createHash('sha256').update(await fs.readFile(binary)).digest('hex')
-    if (process.platform !== 'win32') await fs.chmod(binary, 0o700)
+    if (platform !== 'win32') await fs.chmod(binary, 0o700)
     await fs.writeFile(path.join(stage, 'binary.sha256'), digest, { flag: 'wx', mode: 0o600 })
     await fs.unlink(archive)
     await fs.mkdir(path.dirname(root), { recursive: true })
@@ -119,11 +204,14 @@ export async function recoverSession(root: string): Promise<void> {
   try { state = JSON.parse(await fs.readFile(path.join(project, 'process-state.json'), 'utf8')) } catch { /* no invocation was started */ }
   try { hook = JSON.parse(await fs.readFile(path.join(root, 'hook-state.json'), 'utf8')) } catch { /* no hook was started */ }
   const candidates = [{ pid: state.supervisor_pid, marker: project, group: false }, { pid: state.cli_pid, marker: root, group: true }, { pid: hook.pid, marker: path.join(project, 'hook.mjs'), group: false }]
+  let ps: ReturnType<typeof resolveWindowsPowerShell> | undefined
   async function owned(candidate: typeof candidates[number]): Promise<{ group: number } | undefined> {
     if (!Number.isInteger(candidate.pid) || candidate.pid! <= 1) return
     try {
       if (process.platform === 'win32') {
-        const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "ProcessId = ${candidate.pid}" | Select-Object CommandLine | ConvertTo-Json -Compress`], { windowsHide: true, timeout: 5000 })
+        ps ??= resolveWindowsPowerShell()
+        const env = Object.keys(ps.extraEnv).length ? { ...process.env, ...ps.extraEnv } : process.env
+        const { stdout } = await execute(ps.shell, ['-NoProfile', '-NonInteractive', '-Command', `Get-CimInstance Win32_Process -Filter "ProcessId = ${candidate.pid}" | Select-Object CommandLine | ConvertTo-Json -Compress`], { windowsHide: true, timeout: ps.timeoutMs, env })
         const info = JSON.parse(stdout || 'null')
         if (typeof info?.CommandLine === 'string' && info.CommandLine.includes(candidate.marker)) return { group: candidate.pid! }
       } else {
@@ -152,7 +240,7 @@ export async function recoverSession(root: string): Promise<void> {
   for (const candidate of candidates) {
     const view = await owned(candidate)
     if (!view) continue
-    if (process.platform === 'win32') await execute('taskkill', ['/PID', String(candidate.pid), '/T', '/F'], { windowsHide: true, timeout: 5000 })
+    if (process.platform === 'win32') await execute('taskkill', ['/PID', String(candidate.pid), '/T', '/F'], { windowsHide: true, timeout: 15000 })
     else { try { process.kill(candidate.group && view.group === candidate.pid ? -candidate.pid! : candidate.pid!, 'SIGKILL') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error } }
   }
   const forceDeadline = Date.now() + 5000

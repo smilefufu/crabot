@@ -120,5 +120,12 @@ describe('real Admin browser HTTP boundary', () => {
     expect((await app.handleResolveFriend({ channel_id: 'Slack-test', platform_user_id: 'UOWNER' })).friend).toBeNull()
     expect(app.channelManager.createInstance).toHaveBeenCalledTimes(1)
   })
+  it('passes through method_not_supported errors from begin without replacing them with 500 network guidance', async () => {
+    const message = '当前系统暂不支持 Slack 本地一键授权，请改用手动填写 Token 配置'
+    onboarder.begin.mockRejectedValueOnce(Object.assign(new Error(message), { code: 'method_not_supported', status: 400 }))
+    const response = await request('begin', 'human-a', { instance_name: 'Slack-test' })
+    expect(response.status).toBe(400)
+    expect(await response.json()).toEqual({ code: 'method_not_supported', error: message })
+  })
 
 })

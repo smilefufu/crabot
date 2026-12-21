@@ -7,7 +7,7 @@ import { promisify } from 'node:util'
 import { ProxyManager } from 'crabot-shared'
 import { SlackOnboarder } from '../src/onboard.js'
 import { SLACK_MANIFEST } from '../src/cli-project.js'
-import { cliEnvironment, ensureCli, type CliJob } from '../src/cli-tools.js'
+import { CLI_ASSETS, OnboardingError, cliEnvironment, ensureCli, resolveCliAsset, resolveHiddenConsolePath, resolveWindowsPowerShell, type CliJob } from '../src/cli-tools.js'
 const roots: string[] = []
 afterEach(async () => { vi.unstubAllGlobals(); await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true }))) })
 async function setup(options: { fail?: boolean; waitMs?: number; configureMs?: number; stopFails?: boolean } = {}) {
@@ -289,5 +289,105 @@ describe('local Slack onboarding contract', () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-slack-archive-test-')); roots.push(dataDir)
     vi.stubGlobal('fetch', vi.fn(async () => new Response('corrupt')))
     await expect(ensureCli(dataDir, new AbortController().signal)).rejects.toThrow('校验失败')
+  })
+
+  it('reuses the win32-x64 CLI asset on Windows 11 ARM64 under an arm64 cache key', () => {
+    for (const release of ['10.0.22000', '10.0.26100', '11.0.0']) {
+      expect(resolveCliAsset({ platform: 'win32', arch: 'arm64', release })).toEqual({
+        target: 'win32-arm64',
+        asset: CLI_ASSETS['win32-x64'],
+      })
+    }
+  })
+
+  it('rejects Windows 10 ARM64 and unsupported architectures with method_not_supported guidance', async () => {
+    for (const runtime of [
+      { platform: 'win32' as const, arch: 'arm64', release: '10.0.19045' },
+      { platform: 'win32' as const, arch: 'arm64', release: '10.0.19041' },
+      { platform: 'win32' as const, arch: 'arm64', release: 'invalid' },
+    ]) {
+      let caught: unknown
+      try { resolveCliAsset(runtime) } catch (error) { caught = error }
+      expect(caught).toBeInstanceOf(OnboardingError)
+      expect(caught).toMatchObject({ code: 'method_not_supported', status: 400 })
+      expect((caught as Error).message).toContain('Windows 11')
+      expect((caught as Error).message).toContain('手动')
+    }
+    let unsupported: unknown
+    try { resolveCliAsset({ platform: 'linux', arch: 'arm64', release: '6.8.0' }) } catch (error) { unsupported = error }
+    expect(unsupported).toBeInstanceOf(OnboardingError)
+    expect(unsupported).toMatchObject({ code: 'method_not_supported', status: 400 })
+    expect((unsupported as Error).message).toContain('手动')
+
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-slack-unsupported-test-')); roots.push(dataDir)
+    const onboarder = new SlackOnboarder({
+      dataDir,
+      ensureCli: async () => { throw new OnboardingError('method_not_supported', 400, '当前系统暂不支持 Slack 本地一键授权，请改用手动填写 Token 配置') },
+    })
+    await expect(onboarder.begin({ instance_name: 'Slack-unsupported' })).rejects.toMatchObject({
+      code: 'method_not_supported',
+      status: 400,
+      message: expect.stringContaining('手动'),
+    })
+    expect(await fs.readdir(path.join(dataDir, 'slack-onboarding'))).toEqual([])
+    await onboarder.dispose()
+  })
+
+  it('resolves hidden console binary from host product/home roots without leaking them to CLI env', () => {
+    const productRoot = path.resolve('/sealed/product-root')
+    const homeRoot = path.resolve('/sealed/home-root')
+    expect(resolveHiddenConsolePath({ CRABOT_PRODUCT_ROOT: productRoot, CRABOT_HOME: homeRoot }))
+      .toBe(path.join(productRoot, 'crabot-native/build/Release/crabot-hidden-console.exe'))
+    expect(resolveHiddenConsolePath({ CRABOT_HOME: homeRoot }))
+      .toBe(path.join(homeRoot, 'crabot-native/build/Release/crabot-hidden-console.exe'))
+    expect(resolveHiddenConsolePath({})).toMatch(/crabot-native[\\/]build[\\/]Release[\\/]crabot-hidden-console\.exe$/)
+
+    const keys = ['CRABOT_PRODUCT_ROOT', 'CRABOT_HOME']
+    const original = Object.fromEntries(keys.map(key => [key, process.env[key]]))
+    try {
+      process.env.CRABOT_PRODUCT_ROOT = productRoot
+      process.env.CRABOT_HOME = homeRoot
+      const env = cliEnvironment({ mode: 'none' })
+      expect(env.CRABOT_PRODUCT_ROOT).toBeUndefined()
+      expect(env.CRABOT_HOME).toBeUndefined()
+    } finally {
+      for (const key of keys) { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key] }
+    }
+  })
+
+  it('prefers regular-file pwsh.exe on Windows ARM64 and widens PowerShell 5.1 fallback timeout', () => {
+    const baseEnv = { SystemRoot: 'C:\\Windows', ProgramFiles: 'C:\\Program Files' }
+    const pwshPath = 'C:\\Program Files\\PowerShell\\7\\pwsh.exe'
+    const ps51Path = 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+
+    expect(resolveWindowsPowerShell(baseEnv, 'arm64', candidate => ({
+      isSymbolicLink: () => false,
+      isFile: () => candidate === pwshPath,
+    }) as never)).toEqual({
+      shell: pwshPath,
+      timeoutMs: 15000,
+      extraEnv: { POWERSHELL_UPDATECHECK: 'Off', POWERSHELL_TELEMETRY_OPTOUT: '1' },
+    })
+
+    expect(resolveWindowsPowerShell(baseEnv, 'arm64', () => ({
+      isSymbolicLink: () => true,
+      isFile: () => false,
+    }) as never)).toEqual({
+      shell: ps51Path,
+      timeoutMs: 30000,
+      extraEnv: {},
+    })
+
+    expect(resolveWindowsPowerShell(baseEnv, 'arm64', () => { throw new Error('ENOENT') })).toEqual({
+      shell: ps51Path,
+      timeoutMs: 30000,
+      extraEnv: {},
+    })
+
+    expect(resolveWindowsPowerShell(baseEnv, 'x64')).toEqual({
+      shell: ps51Path,
+      timeoutMs: 15000,
+      extraEnv: {},
+    })
   })
 })

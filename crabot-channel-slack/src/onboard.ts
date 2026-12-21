@@ -4,11 +4,9 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { WebClient, LogLevel } from '@slack/web-api'
 import { validateInstanceId, type ProxyConfig, type Onboarder, type OnboarderBeginResult, type OnboarderEvent, type OnboarderFinishResult } from 'crabot-shared'
-import { ensureCli, privateDirectory, recoverSession, startCli, type CliJob } from './cli-tools.js'
+import { ensureCli, OnboardingError, privateDirectory, recoverSession, startCli, type CliJob } from './cli-tools.js'
 import { prepareProject } from './cli-project.js'
-export class OnboardingError extends Error {
-  constructor(readonly code: string, readonly status: number, message: string) { super(message) }
-}
+export { OnboardingError }
 interface Identity { team_id: string; user_id: string }
 interface Credentials { bot_token: string; app_token: string }
 interface Session {
@@ -124,8 +122,9 @@ export class SlackOnboarder implements Onboarder {
       session.phase = 'waiting'
       session.expires = Date.now() + (this.options.waitMs ?? 600000)
       return { session_id: id, ui_mode: 'challenge_code', authorization_command: `/slackauthticket ${ticket}`, expires_at: session.expires, display: { title: '在 Slack 确认授权', description: '在目标 Slack 工作区与自己的私聊中发送命令，也可用任意私聊或群聊。确认授权后填回验证码；授权不会将新 Bot 自动加入群聊。' } }
-    } catch {
+    } catch (error) {
       await this.fail(session)
+      if (error instanceof OnboardingError && error.code === 'method_not_supported') throw error
       throw new Error(`Slack 本地授权准备失败（网络模式：${proxy?.mode ?? 'system'}）；请检查当前网络/代理、工具路径和系统权限后重新开始`)
     } finally { clearTimeout(timeout) }
   }
