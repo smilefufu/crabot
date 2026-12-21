@@ -48,7 +48,8 @@ it.skipIf(process.platform !== 'win32')('runs the generated credential handoff u
   const job = startCli(shell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', "$env:SLACK_BOT_TOKEN='xoxb-fixture';$env:SLACK_APP_TOKEN='xapp-fixture';" + config.hooks.start], project, { mode: 'none' })
   let pid: number | undefined
   try {
-    for (let index = 0; index < 100; index++) {
+    const handoffDeadline = Date.now() + (process.arch === 'arm64' ? 45000 : 5000)
+    while (Date.now() < handoffDeadline) {
       try { await fs.access(path.join(root, 'handoff.json')); break } catch { await new Promise(resolve => setTimeout(resolve, 50)) }
     }
     expect(JSON.parse(await fs.readFile(path.join(root, 'handoff.json'), 'utf8'))).toEqual({ bot_token: 'xoxb-fixture', app_token: 'xapp-fixture' })
@@ -57,4 +58,4 @@ it.skipIf(process.platform !== 'win32')('runs the generated credential handoff u
   expect(await job.result).toMatchObject({ code: 0 })
   expect(typeof pid).toBe('number')
   expect(() => process.kill(pid!, 0)).toThrow()
-}, 60000)
+}, 90000)

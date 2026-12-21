@@ -15,7 +15,7 @@ function setup(dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-test-'))) {
     if (method === 'conversations.info') return { channel: { id: args.channel, is_im: args.channel.startsWith('D'), is_member: true, name: 'room' } }
     if (method === 'conversations.open') return { channel: { id: 'D1', is_im: true, user: 'U1' } }
     if (method === 'users.info') return { user: { id: args.user, name: 'Alice', profile: {} } }
-    if (method === 'chat.postMessage') return { ts: String(outboundTimestamp += 0.001) }
+    if (method === 'chat.postMessage') return { ts: (outboundTimestamp += 0.001).toFixed(3) }
     return { channels: [] }
   }), start: vi.fn(async () => {}), stop: vi.fn(async () => {}), connected: true }
   const events: any[] = []
@@ -26,7 +26,7 @@ function setup(dir = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-test-'))) {
   const rpc = (method: string, params: any = {}) => Promise.resolve().then(() => (channel as any).methodHandlers.get(method)(params))
   const receive = (event: any, id = event.ts) => channel.receive({ team_id: 'T1', api_app_id: 'A1', event_id: id, event })
   let timestamp = Date.now() / 1000
-  const message = (channel = 'C1', text = '<@B1> hello', extra = {}) => ({ type: 'message', channel, user: 'U1', ts: String(timestamp += 0.001), text, ...extra })
+  const message = (channel = 'C1', text = '<@B1> hello', extra = {}) => ({ type: 'message', channel, user: 'U1', ts: (timestamp += 0.001).toFixed(3), text, ...extra })
   return { channel, api, events, rpc, receive, message, dir }
 }
 describe('Slack ordinary conversation routing', () => {
