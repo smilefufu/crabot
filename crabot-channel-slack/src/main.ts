@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { mountChannel, type ChannelPluginContext } from 'crabot-shared'
+import { mountChannel, type ChannelPluginContext } from '@crabot/channel-sdk'
 import { SlackChannel } from './slack-channel.js'
 
 export const name = 'crabot-channel-slack'

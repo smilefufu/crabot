@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { mountChannel, parseMarkdownFormat, type ChannelPluginContext } from 'crabot-shared'
+import { mountChannel, parseMarkdownFormat, type ChannelPluginContext } from '@crabot/channel-sdk'
 import { TelegramChannel, type TelegramChannelInitConfig } from './telegram-channel.js'
 
 export const name = 'crabot-channel-telegram'

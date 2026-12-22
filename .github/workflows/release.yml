@@ -75,6 +75,7 @@ jobs:
           # pnpm 对 file: 依赖在 install 时做快照复制，所以其他模块必须在
           # crabot-shared 已有 dist/ 之后再 install，否则拿到的是空快照。
           (cd crabot-shared && pnpm install && pnpm run build)
+          (cd crabot-channel-sdk && pnpm install && pnpm run build)
 
           # 其他模块并行 install（pnpm store 缓存共享，并发安全）
           pids=()
@@ -126,6 +127,7 @@ jobs:
           # file: 消费者在 install 时做快照，先准备本地 SDK 和 Shared。
           (cd crabot-client && rm -rf node_modules && pnpm install "${prod_flags[@]}")
           (cd crabot-shared && rm -rf node_modules && pnpm install "${prod_flags[@]}")
+          (cd crabot-channel-sdk && rm -rf node_modules && pnpm install "${prod_flags[@]}")
 
           # 其他模块和 root 并行 prune
           pids=()

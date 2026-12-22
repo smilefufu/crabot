@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { ProxyManager } from 'crabot-shared'
+import { ProxyManager } from '@crabot/channel-sdk'
 import { SlackOnboarder } from '../src/onboard.js'
 import { SLACK_MANIFEST } from '../src/cli-project.js'
 import { CLI_ASSETS, OnboardingError, cliEnvironment, ensureCli, resolveCliAsset, resolveHiddenConsolePath, resolveWindowsPowerShell, type CliJob } from '../src/cli-tools.js'
@@ -389,5 +389,25 @@ describe('local Slack onboarding contract', () => {
       timeoutMs: 15000,
       extraEnv: {},
     })
+  })
+
+  it.skipIf(process.platform === 'win32')('uses native Windows ACL tools when PATH contains a conflicting whoami', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'slack-native-acl-')); roots.push(dir)
+    const system = path.join(dir, 'windows'), tools = path.join(system, 'System32'), shadow = path.join(dir, 'shadow')
+    await fs.mkdir(tools, { recursive: true }); await fs.mkdir(shadow)
+    const marker = path.join(dir, 'shadow-invoked')
+    await fs.writeFile(path.join(shadow, 'whoami'), `#!/bin/sh\nprintf wrong > '${marker}'\nexit 1\n`, { mode: 0o700 })
+    await fs.writeFile(path.join(tools, 'whoami.exe'), `#!/bin/sh\nprintf '"fixture","S-1-5-21-123"\\n'\n`, { mode: 0o700 })
+    await fs.writeFile(path.join(tools, 'icacls.exe'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
+    const { privateDirectory } = await import('../src/cli-tools.js')
+    const { ConfigStore } = await import('../src/config.js')
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
+    vi.stubEnv('SystemRoot', system); vi.stubEnv('PATH', `${shadow}${path.delimiter}${process.env.PATH}`)
+    try {
+      await privateDirectory(path.join(dir, 'authorization'))
+      new ConfigStore(path.join(dir, 'runtime'), { SLACK_BOT_TOKEN: 'xoxb-fixture', SLACK_APP_TOKEN: 'xapp-fixture' })
+      expect(JSON.parse(await fs.readFile(path.join(dir, 'runtime/config.json'), 'utf8')).config.credentials.bot_token).toBe('xoxb-fixture')
+      await expect(fs.access(marker)).rejects.toMatchObject({ code: 'ENOENT' })
+    } finally { platform.mockRestore(); vi.unstubAllEnvs() }
   })
 })

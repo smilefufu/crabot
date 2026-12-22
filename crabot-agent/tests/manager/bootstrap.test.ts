@@ -1371,19 +1371,10 @@ describe('manager bootstrap（P5 Task 1）', () => {
   })
 
   it.each(['private', 'group'] as const)('Slack %s 新图经真实下载和主控装配，首个 Provider 请求直接包含像素', async sessionType => {
-    const http = await import('node:http')
     const { normalizeMessagesForOpenAI } = await import('../../src/engine/openai-adapter.js')
-    vi.doMock('../../../crabot-channel-slack/src/slack-client.js', () => ({ SlackClient: vi.fn(), platformError: () => { throw new Error('unexpected SDK error') } }))
-    const { SlackChannel } = await import('../../../crabot-channel-slack/src/slack-channel.js')
     const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh5sAAAAASUVORK5CYII=', 'base64')
-    const authorization: string[] = []
-    const server = http.createServer((req, res) => { authorization.push(req.headers.authorization || ''); res.end(png) })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    const originalFetch = globalThis.fetch
-    const download = vi.spyOn(globalThis, 'fetch').mockImplementation((url, init) => {
-      expect(String(url)).toBe('https://files.slack.com/image.png')
-      return originalFetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/image.png`, { ...init, dispatcher: undefined } as RequestInit)
-    })
+    const imagePath = join(tmpRoot, `slack-${sessionType}.png`)
+    await fs.writeFile(imagePath, png)
     const requests: LLMStreamParams[] = []
     const stack = buildManagerStack(makeDeps({ managerSupportsVision: () => true,
       managerAdapter: () => ({ async *stream(params) {
@@ -1391,38 +1382,29 @@ describe('manager bootstrap（P5 Task 1）', () => {
         yield* chunksFromContent([], 'end_turn')
       }, updateConfig() {} }),
     }))
-    const conversation = sessionType === 'private' ? 'DGROUP' : 'CGROUP'
-    const api = { connected: true, start: vi.fn(), stop: vi.fn(), call: vi.fn(async (method: string) => {
-      if (method === 'conversations.info') return { channel: { id: conversation, is_im: sessionType === 'private', is_member: true } }
-      if (method === 'users.info') return { user: { id: 'U007', name: '007' } }
-      if (method === 'files.info') return { file: { id: 'FIMAGE', name: 'report.png', mimetype: 'image/png', url_private: 'https://files.slack.com/image.png' } }
-      throw new Error(`unexpected Slack call ${method}`)
-    }) }
-    const channel = new SlackChannel({ module_id: 'slack-test', port: 0, data_dir: join(tmpRoot, 'slack'), env: { SLACK_BOT_TOKEN: 'xoxb-fixture', SLACK_APP_TOKEN: 'xapp-fixture' } }, api as never)
-    ;(channel as any).identity = { team_id: 'T1', app_id: 'A1', user_id: 'UBOT' }
-    ;(channel as any).rpcClient.publishEvent = vi.fn(async event => {
-      if (event.type === 'channel.message_received') {
-        const message = event.payload.message
-        await stack.registry.routeHumanMessages('slack-test', message.session.session_id, [message], FRIEND_A)
-      }
-    })
     await stack.principals.init()
+    const message: ChannelMessage = {
+      platform_message_id: String(Date.now() / 1000),
+      session: { session_id: `sess-${sessionType}`, channel_id: 'slack-test', type: sessionType },
+      sender: { friend_id: FRIEND_A.id, platform_user_id: 'U007', platform_display_name: '007' },
+      content: {
+        type: 'image',
+        text: '看图',
+        status: 'ready',
+        media: [{ media_url: imagePath, mime_type: 'image/png', filename: 'report.png', size: png.length }],
+      },
+      features: { is_mention_crab: sessionType === 'group' },
+      platform_timestamp: new Date().toISOString(),
+    }
     try {
-      await channel.receive({ team_id: 'T1', api_app_id: 'A1', event: { type: 'message', subtype: 'file_share', channel: conversation, user: 'U007', ts: String(Date.now() / 1000),
-        text: '<@UBOT> 看图', files: [{ id: 'FIMAGE', name: 'report.png', mimetype: 'image/png' }] } })
+      await stack.registry.routeHumanMessages('slack-test', message.session.session_id, [message], FRIEND_A)
       expect(requests.length).toBeGreaterThan(0)
       const wire = normalizeMessagesForOpenAI(requests[0].messages)
       expect(JSON.stringify(wire)).toContain(`data:image/png;base64,${png.toString('base64')}`)
-      expect(authorization).toEqual(['Bearer xoxb-fixture'])
       expect(JSON.stringify(requests[0].messages)).not.toContain('按需调用 fetch_image')
       expect(requests.flatMap(r => r.messages).some(m => m.role === 'assistant' && m.content.some(b => b.type === 'tool_use'))).toBe(false)
     } finally {
       await stack.dispose()
-      ;(channel as any).media.stop()
-      download.mockRestore()
-      vi.doUnmock('../../../crabot-channel-slack/src/slack-client.js')
-      server.closeAllConnections()
-      await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
 

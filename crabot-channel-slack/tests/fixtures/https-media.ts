@@ -7,7 +7,7 @@ import tls from 'node:tls'
 import { createPrivateKey, webcrypto } from 'node:crypto'
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from 'undici'
 import { vi } from 'vitest'
-import { proxyManager, ProxyManager } from 'crabot-shared'
+import { proxyManager, ProxyManager } from '@crabot/channel-sdk'
 
 export async function mediaServer(mode: 'custom' | 'system' | 'none', handler: http.RequestListener) {
   cryptoProvider.set(webcrypto as never)

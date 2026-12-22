@@ -8,7 +8,7 @@ const run = promisify(execFile)
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const platforms = ['feishu', 'wechat', 'telegram', 'dingtalk', 'slack', 'voice']
 
-/** Bundle unpublished Shared and Slack's patched SDK; resolve other dependencies through npm. */
+/** Depend on published @crabot/channel-sdk and bundle Slack's patched SDK only. */
 export async function pack(platform, destination) {
   if (!platforms.includes(platform)) throw new Error('Unknown official Channel')
   const stage = await fs.mkdtemp(path.join(os.tmpdir(), `cordis-${platform}-pack-`))
@@ -16,17 +16,21 @@ export async function pack(platform, destination) {
     await fs.mkdir(destination, { recursive: true })
     const source = path.join(repo, `crabot-channel-${platform}`)
     const manifest = JSON.parse(await fs.readFile(path.join(source, 'package.json'), 'utf8'))
-    const sharedSource = path.join(repo, 'crabot-shared')
-    const shared = JSON.parse(await fs.readFile(path.join(sharedSource, 'package.json'), 'utf8'))
-    manifest.dependencies = { ...shared.dependencies, ...manifest.dependencies, 'crabot-shared': shared.version }
+    const sdk = JSON.parse(await fs.readFile(path.join(repo, 'crabot-channel-sdk/package.json'), 'utf8'))
+    manifest.dependencies = { ...manifest.dependencies, '@crabot/channel-sdk': `^${sdk.version}` }
+    delete manifest.dependencies['crabot-shared']
+    if (Array.isArray(manifest.bundleDependencies)) {
+      manifest.bundleDependencies = manifest.bundleDependencies.filter(name => name !== 'crabot-shared')
+      if (manifest.bundleDependencies.length === 0) delete manifest.bundleDependencies
+    }
     manifest.crabot = { ...(manifest.crabot && typeof manifest.crabot === 'object' ? manifest.crabot : {}), host_api: 1 }
     delete manifest.pnpm
     if (platform === 'slack') {
       const sdkSource = await fs.realpath(path.join(source, 'node_modules/@slack/socket-mode'))
-      const sdk = JSON.parse(await fs.readFile(path.join(sdkSource, 'package.json'), 'utf8'))
+      const slackSdk = JSON.parse(await fs.readFile(path.join(sdkSource, 'package.json'), 'utf8'))
       const code = await fs.readFile(path.join(sdkSource, 'dist/src/SocketModeClient.js'), 'utf8')
       if (!code.includes('cb.apply(this).then(res, rej)') || !code.includes('this.delayReconnectAttempt(this.start).catch(')) throw new Error('Slack SDK patch is missing')
-      manifest.dependencies = { ...sdk.dependencies, ...manifest.dependencies, undici: '7.30.1' }
+      manifest.dependencies = { ...slackSdk.dependencies, ...manifest.dependencies, undici: '7.30.1' }
       const sdkTarget = path.join(stage, 'node_modules/@slack/socket-mode')
       await fs.mkdir(sdkTarget, { recursive: true })
       for (const file of ['package.json', 'LICENSE', 'dist']) {
@@ -36,10 +40,6 @@ export async function pack(platform, destination) {
     await fs.writeFile(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2))
     await fs.cp(path.join(source, 'dist'), path.join(stage, 'dist'), { recursive: true })
     await fs.copyFile(path.join(source, 'crabot-module.yaml'), path.join(stage, 'crabot-module.yaml'))
-    const sharedTarget = path.join(stage, 'node_modules/crabot-shared')
-    await fs.mkdir(sharedTarget, { recursive: true })
-    await fs.writeFile(path.join(sharedTarget, 'package.json'), JSON.stringify(shared, null, 2))
-    await fs.cp(path.join(sharedSource, 'dist'), path.join(sharedTarget, 'dist'), { recursive: true })
     let npm
     for (const candidate of [
       path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
@@ -53,7 +53,7 @@ export async function pack(platform, destination) {
       cwd: stage, maxBuffer: 4 * 1024 * 1024,
     })
     const [{ files, ...summary }] = JSON.parse(result.stdout)
-    if (files.some(file => /(^|\/)src\//.test(file.path.replace('node_modules/@slack/socket-mode/dist/src/', 'sdk/')) || file.path.includes('.test.') || file.path.includes('.pnpm/'))) throw new Error('Development files leaked into npm artifact')
+    if (files.some(file => /(^|\/)src\//.test(file.path.replace('node_modules/@slack/socket-mode/dist/src/', 'sdk/')) || file.path.includes('.test.') || file.path.includes('.pnpm/') || file.path.includes('node_modules/crabot-shared'))) throw new Error('Development files leaked into npm artifact')
     return summary
   } finally { await fs.rm(stage, { recursive: true, force: true }) }
 }

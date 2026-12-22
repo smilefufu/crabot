@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
-vi.mock('crabot-shared', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(960)) }))
+vi.mock('@crabot/channel-sdk', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(960)) }))
 import { GuidedPlayback } from './guided-playback.js'
-import { synthesizeAudio } from 'crabot-shared'
+import { synthesizeAudio } from '@crabot/channel-sdk'
 afterEach(() => vi.useRealTimers())
 
 const connection = { provider_id: 'fixture', format: 'mlx-audio-http' as const, endpoint: 'http://fixture', model_id: 'fixture' }

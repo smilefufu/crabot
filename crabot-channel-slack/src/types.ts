@@ -1,5 +1,5 @@
-import type { MessageContent, MessageFeatures, SenderRef, SessionType } from 'crabot-shared'
-export type { ChannelMessage, MessageContent, MessageFeatures, SenderRef } from 'crabot-shared'
+import type { MessageContent, MessageFeatures, SenderRef, SessionType } from '@crabot/channel-sdk'
+export type { ChannelMessage, MessageContent, MessageFeatures, SenderRef } from '@crabot/channel-sdk'
 
 // base-protocol §5. Session authority is subsequently resolved by Admin.
 export interface DirectoryStoragePermission { workspace_path: string; access: 'read' | 'readwrite' }

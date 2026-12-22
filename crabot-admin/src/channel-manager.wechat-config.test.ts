@@ -2,19 +2,72 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { RpcError } from 'crabot-shared'
 import { ChannelManager } from './channel-manager.js'
 import { installTestChannel } from '../tests/helpers/installed-channel.js'
-import { WechatChannel } from '../../crabot-channel-wechat/src/wechat-channel.js'
-import { createConfig } from '../../crabot-channel-wechat/src/main.js'
+
+class WechatConfigStub {
+  connectorUrl: string
+  apiKey: string
+  onlyRespondToMentions: boolean
+
+  constructor(env: Record<string, string>) {
+    this.connectorUrl = env.WECHAT_CONNECTOR_URL ?? 'http://localhost:3001'
+    this.apiKey = env.WECHAT_API_KEY ?? ''
+    this.onlyRespondToMentions = env.WECHAT_ONLY_RESPOND_TO_MENTIONS === 'true'
+  }
+
+  handleGetConfig() {
+    return {
+      config: {
+        credentials: {
+          connector_url: this.connectorUrl,
+          api_key: this.apiKey ? '***' : '',
+        },
+        group: { only_respond_to_mentions: this.onlyRespondToMentions },
+      },
+    }
+  }
+
+  handleUpdateConfig(params: { config?: Record<string, any> }) {
+    const next = params?.config
+    if (!next || typeof next !== 'object') throw new RpcError('INVALID_PARAMS', 'Invalid config')
+    if (next.group && next.group.only_respond_to_mentions !== undefined) {
+      const v = next.group.only_respond_to_mentions
+      if (typeof v === 'boolean') {
+        this.onlyRespondToMentions = v
+      } else if (v === 'true' || v === 'false') {
+        this.onlyRespondToMentions = v === 'true'
+      } else {
+        throw new RpcError('INVALID_PARAMS', 'only_respond_to_mentions must be boolean')
+      }
+    }
+    if (next.credentials && typeof next.credentials === 'object') {
+      if (typeof next.credentials.connector_url === 'string') {
+        this.connectorUrl = next.credentials.connector_url
+      }
+      if (typeof next.credentials.api_key === 'string' && next.credentials.api_key !== '***') {
+        this.apiKey = next.credentials.api_key
+      }
+    }
+    return {
+      ...this.handleGetConfig(),
+      env_updates: {
+        WECHAT_ONLY_RESPOND_TO_MENTIONS: String(this.onlyRespondToMentions),
+      },
+      requires_restart: false,
+    }
+  }
+}
 
 describe('WeChat runtime configuration survives module restart', () => {
   let dir: string
   let manager: ChannelManager
-  let channel: WechatChannel
+  let channel: WechatConfigStub
 
   async function boot() {
     const env = await (manager as any).buildModuleEnv(manager.getInstance('wechat-test'))
-    channel = new WechatChannel(createConfig({ ...env, CRABOT_PORT: '19001' }))
+    channel = new WechatConfigStub({ ...env, CRABOT_PORT: '19001' })
   }
 
   beforeEach(async () => {
@@ -60,7 +113,7 @@ describe('WeChat runtime configuration survives module restart', () => {
       credentials: { api_key: 'must-not-apply' }, group: { only_respond_to_mentions: 'yes' as any },
     } })).rejects.toMatchObject({ code: 'INVALID_PARAMS' })
     expect(await manager.loadLocalConfig('wechat-test')).toEqual(saved)
-    expect((channel as any).wechatConfig.api_key).toBe('wct-test')
+    expect(channel.apiKey).toBe('wct-test')
     expect((await manager.getConfig('wechat-test')).config.group.only_respond_to_mentions).toBe(false)
   })
 

@@ -4,8 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-// @ts-expect-error ESM release helper script
-import { signRegistryPayload } from '../../scripts/pack-channel-registry.mjs'
+import { signRegistryPayload } from '../tests/helpers/signed-registry.js'
 import { RpcCallError, RpcError } from 'crabot-shared'
 import { ChannelManager, DEFAULT_STOP_TIMEOUT_MS, type ChannelManagerOptions } from './channel-manager.js'
 import { CHANNEL_NPM_REGISTRY, ChannelPackageStore } from './channel-package.js'
@@ -503,8 +502,7 @@ describe('ChannelManager independent upgrade and rollback', () => {
   })
 
   it('discovers matrix via signed @crabot/channel-registry, enforces revoked_versions, and degrades gracefully on checkPluginUpdates', async () => {
-    // @ts-expect-error ESM release helper script
-    const { generateRegistryKeys, packRegistry } = await import('../../scripts/pack-channel-registry.mjs')
+    const { generateRegistryKeys, packRegistry } = await import('../tests/helpers/signed-registry.js')
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-registry-mgr-'))
     const work = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-registry-work-'))
     roots.push(root, work)

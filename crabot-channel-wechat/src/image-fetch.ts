@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import type { FetchImageParams, FetchImageResult } from 'crabot-shared'
+import type { FetchImageParams, FetchImageResult } from '@crabot/channel-sdk'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const FORMATS = [

@@ -12,7 +12,7 @@
 
 import * as lark from '@larksuiteoapi/node-sdk'
 import { Readable } from 'node:stream'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 import type { FeishuDomain } from './types.js'
 
 export interface SendReceive {

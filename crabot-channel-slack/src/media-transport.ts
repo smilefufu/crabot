@@ -3,7 +3,7 @@ import { promises as fsp } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { proxyManager, RpcError } from 'crabot-shared'
+import { proxyManager, RpcError } from '@crabot/channel-sdk'
 
 export const MAX_FILE_BYTES = 100 * 1024 * 1024
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024

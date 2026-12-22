@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { MediaHandleStore, MediaFetchManager, MediaCleaner, RpcError, type FetchImageParams, type FetchImageResult, type MediaHandleRecord, type MediaItem, type MessageContent, type Event } from 'crabot-shared'
+import { MediaHandleStore, MediaFetchManager, MediaCleaner, RpcError, type FetchImageParams, type FetchImageResult, type MediaHandleRecord, type MediaItem, type MessageContent, type Event } from '@crabot/channel-sdk'
 import type { SlackApi, SlackFile, SlackHistoryMessage } from './types.js'
 import { platformError } from './slack-client.js'
 import { MediaTransport, MAX_FILE_BYTES, MAX_IMAGE_BYTES, type Downloaded } from './media-transport.js'

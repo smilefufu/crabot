@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { assertVoiceUuid, type VoiceDeliveryBinding, type VoicePlaybackReceipt, type VoicePlaybackReport } from 'crabot-shared'
+import { assertVoiceUuid, type VoiceDeliveryBinding, type VoicePlaybackReceipt, type VoicePlaybackReport } from '@crabot/channel-sdk'
 
 interface StoredReceipt {
   storage_version: 1 | 2

@@ -19,7 +19,7 @@ import type {
   OnboarderEvent,
   OnboarderFactory,
   OnboarderFinishResult,
-} from 'crabot-shared'
+} from '@crabot/channel-sdk'
 import { SUBSCRIBED_EVENTS } from './feishu-channel.js'
 
 type Brand = 'feishu' | 'lark'

@@ -7,7 +7,7 @@
  * - crabot protocol-channel.md §3 的 Channel 接口
  */
 
-import type { ModuleId, SessionId } from 'crabot-shared'
+import type { ModuleId, SessionId } from '@crabot/channel-sdk'
 
 export type { ModuleId, SessionId }
 
@@ -60,7 +60,7 @@ export type ChannelFeature = 'mention' | 'quote' | 'reaction' | 'thread'
 
 export interface MessageContent {
   /** 微信图片质量；存在时按需读取，不自动注入模型。 */
-  image_quality?: import('crabot-shared').ImageQuality
+  image_quality?: import('@crabot/channel-sdk').ImageQuality
   type: MessageType
   text?: string
   media_url?: string

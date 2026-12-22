@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-vi.mock('crabot-shared', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(960)) }))
-import { synthesizeAudio } from 'crabot-shared'
+vi.mock('@crabot/channel-sdk', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(960)) }))
+import { synthesizeAudio } from '@crabot/channel-sdk'
 import { ReplyPlayback, SentenceBuffer } from './reply-playback.js'
 
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks() })

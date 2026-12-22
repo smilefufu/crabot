@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-vi.mock('crabot-shared', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(1200)) }))
+vi.mock('@crabot/channel-sdk', () => ({ synthesizeAudio: vi.fn(async () => Buffer.alloc(1200)) }))
 import { ReplyPlayback, SentenceBuffer } from './reply-playback.js'
 
 describe('continuous sentence playback', () => {

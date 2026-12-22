@@ -27,7 +27,9 @@ test('all six actual npm artifacts install independently, retain exports and res
       assert.ok(plugin.inject.includes('crabotChannels'))
       assert.equal(await new ChannelPackageStore(root).ensure(definition, { execute: async () => { throw new Error('Offline startup must not run npm') } }), directory)
       const manifest = load('./package.json')
-      assert.equal(manifest.dependencies['crabot-shared'].startsWith('file:'), false)
+      assert.equal(manifest.dependencies['crabot-shared'], undefined)
+      assert.ok(manifest.dependencies['@crabot/channel-sdk'])
+      assert.equal(manifest.dependencies['@crabot/channel-sdk'].startsWith('file:'), false)
       if (platform === 'slack') {
         const sdk = await fs.readFile(path.join(directory, 'node_modules/@slack/socket-mode/dist/src/SocketModeClient.js'), 'utf8')
         assert.ok(sdk.includes('cb.apply(this).then(res, rej)'))

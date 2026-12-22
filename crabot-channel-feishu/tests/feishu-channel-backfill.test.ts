@@ -13,7 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { formatHandlerError } from 'crabot-shared/dist/module-base.js'
+import { formatHandlerError } from '@crabot/channel-sdk'
 
 vi.mock('@larksuiteoapi/node-sdk', () => {
   return {

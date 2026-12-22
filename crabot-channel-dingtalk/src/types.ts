@@ -10,7 +10,7 @@
  * 换成「钉钉事件类型子集」，并把 FeishuChannelConfig 换成 DingtalkChannelConfig。
  */
 
-import type { ModuleId, SessionId, MarkdownFormat } from 'crabot-shared'
+import type { ModuleId, SessionId, MarkdownFormat } from '@crabot/channel-sdk'
 
 export type { ModuleId, SessionId, MarkdownFormat }
 

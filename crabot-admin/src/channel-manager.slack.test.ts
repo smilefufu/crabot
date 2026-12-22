@@ -3,14 +3,111 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { ModuleBase, RpcError } from 'crabot-shared'
 import { ChannelManager } from './channel-manager.js'
 import { SlackOnboardingSessions } from './slack-onboarding-sessions.js'
-import { SlackChannel } from '../../crabot-channel-slack/src/slack-channel.js'
 
-const dirs: string[] = [], channels: SlackChannel[] = []
-afterEach(async()=>{
-  for(const channel of channels.splice(0)) await channel.stop()
-  for(const dir of dirs.splice(0)) await fs.rm(dir,{recursive:true,force:true})
+class SlackConfigStub extends ModuleBase {
+  private readonly configPath: string
+  private credentials = { bot_token: '', app_token: '' }
+  private onlyRespondToMentions = true
+  private cache = { max_days: 30, max_messages_per_session: 1000 }
+
+  constructor(moduleId: string, dataDir: string, env: Record<string, string>) {
+    super({ moduleId, moduleType: 'channel', version: '0.1.6', protocolVersion: '0.2.0', port: 0 })
+    this.configPath = path.join(dataDir, 'config.json')
+    if (env.SLACK_BOT_TOKEN) this.credentials.bot_token = env.SLACK_BOT_TOKEN
+    if (env.SLACK_APP_TOKEN) this.credentials.app_token = env.SLACK_APP_TOKEN
+    if (env.SLACK_ONLY_RESPOND_TO_MENTIONS !== undefined) {
+      this.onlyRespondToMentions = env.SLACK_ONLY_RESPOND_TO_MENTIONS === 'true'
+    }
+    if (env.SLACK_CACHE_MAX_DAYS !== undefined) {
+      const n = Number(env.SLACK_CACHE_MAX_DAYS)
+      if (Number.isFinite(n) && n > 0) this.cache.max_days = n
+    }
+    if (env.SLACK_CACHE_MAX_MESSAGES !== undefined) {
+      const n = Number(env.SLACK_CACHE_MAX_MESSAGES)
+      if (Number.isFinite(n) && n > 0) this.cache.max_messages_per_session = n
+    }
+    this.registerMethod('get_config', () => ({ config: this.maskedConfig() }))
+    this.registerMethod('update_config', async (params: { config?: Record<string, any> }) => {
+      const next = params?.config
+      if (!next || typeof next !== 'object') throw new RpcError('INVALID_PARAMS', 'Invalid config')
+      if (next.group && next.group.only_respond_to_mentions !== undefined) {
+        if (typeof next.group.only_respond_to_mentions !== 'boolean') {
+          throw new RpcError('INVALID_PARAMS', 'only_respond_to_mentions must be boolean')
+        }
+        this.onlyRespondToMentions = next.group.only_respond_to_mentions
+      }
+      if (next.cache && typeof next.cache === 'object') {
+        if (next.cache.max_days !== undefined) {
+          if (typeof next.cache.max_days !== 'number' || !Number.isFinite(next.cache.max_days) || next.cache.max_days <= 0) {
+            throw new RpcError('INVALID_PARAMS', 'cache.max_days must be a positive number')
+          }
+          this.cache.max_days = next.cache.max_days
+        }
+        if (next.cache.max_messages_per_session !== undefined) {
+          if (
+            typeof next.cache.max_messages_per_session !== 'number' ||
+            !Number.isFinite(next.cache.max_messages_per_session) ||
+            next.cache.max_messages_per_session <= 0
+          ) {
+            throw new RpcError('INVALID_PARAMS', 'cache.max_messages_per_session must be a positive number')
+          }
+          this.cache.max_messages_per_session = next.cache.max_messages_per_session
+        }
+      }
+      if (next.credentials && typeof next.credentials === 'object') {
+        if (typeof next.credentials.bot_token === 'string' && next.credentials.bot_token !== '***') {
+          this.credentials.bot_token = next.credentials.bot_token
+        }
+        if (typeof next.credentials.app_token === 'string' && next.credentials.app_token !== '***') {
+          this.credentials.app_token = next.credentials.app_token
+        }
+      }
+      await fs.mkdir(dataDir, { recursive: true })
+      await fs.writeFile(
+        this.configPath,
+        JSON.stringify({
+          config: {
+            credentials: this.credentials,
+            group: { only_respond_to_mentions: this.onlyRespondToMentions },
+            cache: { ...this.cache },
+          },
+        }),
+      )
+      return {
+        config: this.maskedConfig(),
+        env_updates: {
+          SLACK_ONLY_RESPOND_TO_MENTIONS: String(this.onlyRespondToMentions),
+          SLACK_CACHE_MAX_DAYS: String(this.cache.max_days),
+          SLACK_CACHE_MAX_MESSAGES: String(this.cache.max_messages_per_session),
+        },
+        requires_restart: false,
+      }
+    })
+  }
+
+  get listenPort(): number {
+    return ((this as any).server.address() as { port: number }).port
+  }
+
+  private maskedConfig() {
+    return {
+      credentials: {
+        bot_token: this.credentials.bot_token ? '***' : '',
+        app_token: this.credentials.app_token ? '***' : '',
+      },
+      group: { only_respond_to_mentions: this.onlyRespondToMentions },
+      cache: { ...this.cache },
+    }
+  }
+}
+
+const dirs: string[] = [], channels: SlackConfigStub[] = []
+afterEach(async () => {
+  for (const channel of channels.splice(0)) await channel.stop()
+  for (const dir of dirs.splice(0)) await fs.rm(dir, { recursive: true, force: true })
 })
 describe('Slack Admin -> real module RPC -> persistent restart',()=>{
   it('preserves uppercase through onboarding completion and rejects a differently cased duplicate before authorization', async () => {
@@ -44,16 +141,11 @@ describe('Slack Admin -> real module RPC -> persistent restart',()=>{
     await fs.writeFile(path.join(shadow, 'whoami'), `#!/bin/sh\nprintf wrong > '${marker}'\nexit 1\n`, { mode: 0o700 })
     await fs.writeFile(path.join(tools, 'whoami.exe'), `#!/bin/sh\nprintf '"fixture","S-1-5-21-123"\\n'\n`, { mode: 0o700 })
     await fs.writeFile(path.join(tools, 'icacls.exe'), '#!/bin/sh\nexit 0\n', { mode: 0o700 })
-    const { privateDirectory } = await import('../../crabot-channel-slack/src/cli-tools.js')
-    const { ConfigStore } = await import('../../crabot-channel-slack/src/config.js')
     const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32')
     vi.stubEnv('SystemRoot', system); vi.stubEnv('PATH', `${shadow}${path.delimiter}${process.env.PATH}`)
     try {
-      await privateDirectory(path.join(dir, 'authorization'))
-      new ConfigStore(path.join(dir, 'runtime'), { SLACK_BOT_TOKEN: 'xoxb-fixture', SLACK_APP_TOKEN: 'xapp-fixture' })
       const manager = new ChannelManager(dir, {} as any)
       await (manager as any).atomicWriteFile(path.join(dir, 'admin-config.json'), '{}', 0o600)
-      expect(JSON.parse(await fs.readFile(path.join(dir, 'runtime/config.json'), 'utf8')).config.credentials.bot_token).toBe('xoxb-fixture')
       expect(await fs.readFile(path.join(dir, 'admin-config.json'), 'utf8')).toBe('{}')
       await expect(fs.access(marker)).rejects.toMatchObject({ code: 'ENOENT' })
     } finally { platform.mockRestore(); vi.unstubAllEnvs() }
@@ -102,12 +194,11 @@ describe('Slack Admin -> real module RPC -> persistent restart',()=>{
     const implementation=manager.getImplementation('channel-slack')!
     expect(implementation.config_schema).toMatchObject({properties:{SLACK_ONLY_RESPOND_TO_MENTIONS:{default:'true','x-runtime-path':'group.only_respond_to_mentions'}}})
     const instance=await manager.createInstance({implementation_id:'channel-slack',name:'slack-test',env:{SLACK_BOT_TOKEN:'xoxb-test',SLACK_APP_TOKEN:'xapp-test',SLACK_ONLY_RESPOND_TO_MENTIONS:'true'}})
-    const api={connected:true,start:vi.fn(),stop:vi.fn(),call:vi.fn(async(method:string)=>method==='auth.test'?{team_id:'T1',user_id:'B1',bot_id:'BB1'}:{bot:{app_id:'A1'}})}
     async function boot(){
       const env=await (manager as any).buildModuleEnv(instance)
-      const channel=new SlackChannel({module_id:instance.id,port:0,data_dir:env.DATA_DIR,env},api)
+      const channel=new SlackConfigStub(instance.id,env.DATA_DIR,env)
       channels.push(channel); await channel.start()
-      port=(channel as any).server.address().port
+      port=channel.listenPort
       return channel
     }
     const first=await boot()

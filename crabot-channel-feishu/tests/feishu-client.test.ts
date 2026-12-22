@@ -5,7 +5,7 @@
  */
 
 import { describe, it, expect, vi } from 'vitest'
-import { RpcError } from 'crabot-shared'
+import { RpcError } from '@crabot/channel-sdk'
 
 // 必须在 import FeishuClient 之前 mock 整个 lark SDK
 vi.mock('@larksuiteoapi/node-sdk', () => {

@@ -3,7 +3,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
-import { ProxyManager } from 'crabot-shared'
+import { ProxyManager } from '@crabot/channel-sdk'
 // Exercise the actual compiled supervisor, not a mock child_process.
 import { startCli } from '../dist/cli-tools.js'
 let root: string

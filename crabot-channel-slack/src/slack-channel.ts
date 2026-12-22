@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { ModuleBase, RpcError, generateId, generateTimestamp, type Event, type FetchImageParams } from 'crabot-shared'
+import { ModuleBase, RpcError, generateId, generateTimestamp, type Event, type FetchImageParams } from '@crabot/channel-sdk'
 import { messageFeatures } from './event-mapper.js'
 import { formatSlackText } from './format.js'
 import { SlackMedia } from './media.js'

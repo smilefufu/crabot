@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { fork, execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { ProxyManager, proxyManager, type ProxyConfig } from 'crabot-shared'
+import { ProxyManager, proxyManager, type ProxyConfig } from '@crabot/channel-sdk'
 const execute = promisify(execFile)
 export class OnboardingError extends Error {
   constructor(readonly code: string, readonly status: number, message: string) { super(message) }

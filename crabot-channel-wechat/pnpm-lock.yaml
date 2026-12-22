@@ -8,12 +8,12 @@ importers:
 
   .:
     dependencies:
+      '@crabot/channel-sdk':
+        specifier: file:../crabot-channel-sdk
+        version: file:../crabot-channel-sdk
       cordis:
         specifier: 4.0.0-rc.12
         version: 4.0.0-rc.12
-      crabot-shared:
-        specifier: file:../crabot-shared
-        version: file:../crabot-shared
       socket.io-client:
         specifier: ^4.8.0
         version: 4.8.3
@@ -56,6 +56,10 @@ packages:
 
   '@bcoe/v8-coverage@0.2.3':
     resolution: {integrity: sha512-0hYQ8SB4Db5zvZB4axdMHGwEaQjkZzFjQiN9LVYvIFB2nSUHW9tYpxWriPrWDASIxiaXax83REcLxuSdnGPZtw==}
+
+  '@crabot/channel-sdk@file:../crabot-channel-sdk':
+    resolution: {directory: ../crabot-channel-sdk, type: directory}
+    engines: {node: '>=22.12.0'}
 
   '@esbuild/aix-ppc64@0.21.5':
     resolution: {integrity: sha512-1SDgH6ZSPTlggy1yI6+Dbkiz8xzpHJEVAlF/AM1tHPLsf5STom9rwtjE4hKAF20FfXXNTFqEYXyJNWh1GiZedQ==}
@@ -446,9 +450,6 @@ packages:
 
   cosmokit@1.8.1:
     resolution: {integrity: sha512-PDBv4l90xZKrUsZ0vtoycgZpO/j4iFsqJXrAxsyBDsnQRI7ZMJXIjgDJsKNjd5L8jnVnnlrDCdhkFbTncgCVjQ==}
-
-  crabot-shared@file:../crabot-shared:
-    resolution: {directory: ../crabot-shared, type: directory}
 
   cross-spawn@7.0.6:
     resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
@@ -852,6 +853,13 @@ snapshots:
 
   '@bcoe/v8-coverage@0.2.3': {}
 
+  '@crabot/channel-sdk@file:../crabot-channel-sdk':
+    dependencies:
+      https-proxy-agent: 7.0.6
+      undici: 7.25.0
+    transitivePeerDependencies:
+      - supports-color
+
   '@esbuild/aix-ppc64@0.21.5':
     optional: true
 
@@ -1121,13 +1129,6 @@ snapshots:
       cosmokit: 1.8.1
 
   cosmokit@1.8.1: {}
-
-  crabot-shared@file:../crabot-shared:
-    dependencies:
-      https-proxy-agent: 7.0.6
-      undici: 7.25.0
-    transitivePeerDependencies:
-      - supports-color
 
   cross-spawn@7.0.6:
     dependencies:

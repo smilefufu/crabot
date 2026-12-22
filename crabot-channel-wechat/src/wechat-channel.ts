@@ -25,7 +25,7 @@ import {
   type FetchMediaResult,
   type FetchImageParams,
   type FetchImageResult,
-} from 'crabot-shared'
+} from '@crabot/channel-sdk'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { WechatImageFetcher } from './image-fetch.js'
 import { WechatClient } from './wechat-client.js'

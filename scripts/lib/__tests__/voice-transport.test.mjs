@@ -2,24 +2,29 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import path from 'node:path'
 import http from 'node:http'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createRequire } from 'node:module'
 import transport from '../voice-transport.cjs'
-const require = createRequire(new URL('../../../crabot-channel-voice/package.json', import.meta.url))
-const { WebSocket } = require('ws')
-const { voiceTransport } = await import('../../../crabot-channel-voice/dist/transport.js')
+const require = createRequire(new URL('../../../crabot-admin/package.json', import.meta.url))
+const { WebSocket, WebSocketServer } = require('ws')
 const { VoiceGateway } = await import('../../../crabot-admin/dist/voice-gateway.js')
 
 test('Voice relays binary frames over the verified private pipe with only the Admin TCP listener', { timeout: 15000 }, async t => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'crabot-voice-pipe-'))
+  const directory = await mkdtemp(pathJoin(tmpdir(), 'crabot-voice-pipe-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
-  const voice = voiceTransport((_req, res) => { res.writeHead(404); res.end() }, socket => {
+  const server = http.createServer((_req, res) => { res.writeHead(404); res.end() })
+  const wss = new WebSocketServer({ noServer: true })
+  wss.on('connection', socket => {
     socket.on('message', (bytes, binary) => socket.send(bytes, { binary }))
-  }, true)
+  })
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url === '/voice') wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req))
+    else socket.destroy()
+  })
+  const voice = { server, close: () => { wss.close(); server.close() } }
   console.log('VOICE_PIPE_STAGE creating listener')
   const listener = await transport.listenVoiceTransport(directory, voice.server)
   t.after(async () => { voice.close(); await listener.close() })
@@ -47,15 +52,51 @@ test('Voice relays binary frames over the verified private pipe with only the Ad
   console.log('VOICE_PIPE_STAGE closed')
 })
 
+function pathJoin(...parts) {
+  return parts.join('/').replace(/\/+/g, '/')
+}
+
 test('the actual managed Voice child starts its private transport and cleans it on IPC disconnect', { timeout: 15000 }, async t => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'crabot-voice-child-'))
+  const directory = await mkdtemp(pathJoin(tmpdir(), 'crabot-voice-child-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const root = fileURLToPath(new URL('../../../', import.meta.url))
   const { RuntimeRpcPeer } = await import('../../../crabot-shared/dist/runtime-rpc.js')
+  const adminPkgUrl = new URL('../../../crabot-admin/package.json', import.meta.url).href
+  const sharedUrl = new URL('../../../crabot-shared/dist/index.js', import.meta.url).href
+  const transportUrl = new URL('../voice-transport.cjs', import.meta.url).href
   const program = `
-    import {VoiceChannel} from ${JSON.stringify(new URL('../../../crabot-channel-voice/dist/voice-channel.js', import.meta.url).href)}
-    const channel=new VoiceChannel({moduleId:'voice-fixture',moduleType:'channel',version:'0.1.0',protocolVersion:'0.9.0',port:24001},process.env.DATA_DIR,'synthetic-runtime')
-    await channel.start();process.send({ready:true})
+    import http from 'node:http'
+    import { createRequire } from 'node:module'
+    import { getProcessRpcPeer, RpcClient } from ${JSON.stringify(sharedUrl)}
+    const req = createRequire(${JSON.stringify(adminPkgUrl)})
+    const { WebSocketServer } = req('ws')
+    const voicePipe = req(new URL(${JSON.stringify(transportUrl)}).pathname)
+    const rpc = new RpcClient()
+    const peer = getProcessRpcPeer()
+    const [admin] = await rpc.resolve({ module_type: 'admin' }, 'voice-fixture')
+    await rpc.callSensitive(admin.port, 'get_voice_config', { channel_id: 'voice-fixture' }, 'voice-fixture', { authorizationBearer: 'synthetic-runtime' })
+    const server = http.createServer((_req, res) => { res.writeHead(404); res.end() })
+    const wss = new WebSocketServer({ noServer: true })
+    wss.on('connection', socket => {
+      socket.on('message', () => socket.send(JSON.stringify({ type: 'error', code: 'VOICE_REJECTED', message: 'rejected' })))
+    })
+    server.on('upgrade', (request, socket, head) => {
+      if (request.url === '/voice') wss.handleUpgrade(request, socket, head, ws => wss.emit('connection', ws, request))
+      else socket.destroy()
+    })
+    const listener = await voicePipe.listenVoiceTransport(process.env.DATA_DIR, server)
+    peer.handle(async ({ target, method }) => {
+      if (target !== 24001 || method !== 'get_voice_transport') throw new Error('Unexpected target/method')
+      return listener.description
+    })
+    process.once('disconnect', async () => {
+      for (const client of wss.clients) client.terminate()
+      wss.close(); server.close()
+      await listener.close()
+      peer.close()
+      process.exit(0)
+    })
+    process.send({ ready: true })
   `
   const child = spawn(process.execPath, ['--input-type=module', '-e', program], { cwd: root,
     env: { ...process.env, DATA_DIR: directory, CRABOT_HOME: root, CRABOT_RPC_TRANSPORT: 'ipc', CRABOT_MM_PORT: '19000' },

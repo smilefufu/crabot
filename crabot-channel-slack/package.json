@@ -10,9 +10,9 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
+    "@crabot/channel-sdk": "file:../crabot-channel-sdk",
     "@slack/socket-mode": "3.1.0",
     "@slack/web-api": "8.2.0",
-    "crabot-shared": "file:../crabot-shared",
     "marked": "15.0.12"
   },
   "devDependencies": {
@@ -33,7 +33,6 @@
     "crabot-module.yaml"
   ],
   "bundleDependencies": [
-    "crabot-shared",
     "@slack/socket-mode"
   ],
   "engines": {
