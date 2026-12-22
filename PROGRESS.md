@@ -1,5 +1,11 @@
 # Crabot 项目进度
 
+### 国际化 Phase 1：Admin Web / Desktop / Admin 后端 / Agent 中英双语支持（2026-12-22，PR #314 已合并）
+
+- PR [#314](https://github.com/smilefufu/crabot/pull/314)（squash merge `03fa84cc`，`@claude` Approve [run `50974464688`](https://github.com/smilefufu/crabot/actions/runs/50974464688) 后自动合并）：依据 `crabot-docs` `d9ee409` / `6245370`（Spec `2026-12-22-i18n-phase1-design.md`、`protocol-admin.md` v0.5.30、`protocol-desktop.md` v1.17.2、`protocol-agent-v3.md` v3.23.32），落地 `crabot-shared` / `crabot-client` 共享 locale 契约、`GlobalModelConfig.locale`（`GET/PATCH /api/model-config/global`，纳入 `readCoreAgentSemanticSnapshot().global` 与 `'behavior'` 域修订）、Agent 语言跟随策略（保留单份核心中文 System Prompt）及双语 fail-loud/通知主语、`crabot-desktop` 零依赖词典（165 keys）+ `desktop-profile/locale.json` + `desktop:get-locale/set-locale` IPC 实时刷新托盘菜单、`crabot-admin/web` `i18next` + 13 个 namespace（3,224 keys）+ `utils/format.ts` + `Accept-Language` + 欢迎/登录/设密页切换器与全局设置语言卡片，以及 `scripts/check-i18n.mjs` / `.github/workflows/i18n-check.yml` 门禁（`50974464816` 通过）。
+- **Review 修复与发布提醒**：两轮 `@claude` review 捕获并修复了语义快照漏掉 `locale`、Desktop 先写后同步导致回滚漂移（`fd8c3fc50`）以及前端全局配置路由误写 `/config/global`（`16d049c1c`）。**发版提示**：`auto` 在 Admin/Agent 侧按宿主机 `LANG`/`LC_*` 解析，常见 Linux 服务器/容器为 `C`/`en_US` 时默认主动消息与 fail-loud 会输出英文，存量中文部署可在全局设置页显式选「简体中文」。
+- **后续 Phase**：Phase 2（后端错误码、厂商/渠道元数据、内置技能与中文 slash 指令）、Phase 3（NSIS 安装器、安装脚本/CLI、README 与官网）、Phase 4（`crabot-voice-android`）。
+
 ### Windows 11 ARM64 Slack 本地一键授权支持与 `crabot-channel-slack@0.1.6` 发布（2026-12-21，PR #312 已合并并双源发包）
 
 - PR [#312](https://github.com/smilefufu/crabot/pull/312)（squash merge `30bbe51c`，`@claude` Approve [run `50734741977`](https://github.com/smilefufu/crabot/actions/runs/50734741977) 后自动合并）：依据 `crabot-docs` `f7ef312`（Spec `2026-12-21-windows-arm64-slack-cli-onboarding-design.md`、协议 `protocol-desktop.md` `v1.17.1` §1，修订前序 D5b），在 `crabot-channel-slack` 启用 `win32-arm64` 复用官方 `win32-x64` `slack_cli_4.11.0_windows_64-bit.zip`（原 SHA-256 校验、独立缓存 `tools/slack-cli/4.11.0/win32-arm64` 与 Win11 Build `22000+` 门禁），透传不支持平台/系统的 `method_not_supported`（HTTP 400）及手动 Token 指引，同步修复 `channel-packages/` 热升级目录经 IPC 解析宿主机 `crabot-hidden-console.exe` 与 ARM64 遗留进程核验优先 `pwsh.exe`/放宽超时，并将版本升至 `0.1.6`（`registry/channel-registry.json` 兼容范围 `>=0.1.3 <0.2.0` 已覆盖，不重打桌面 `.exe`）。
