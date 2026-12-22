@@ -132,7 +132,7 @@ export function getCurrentLocale(): SupportedLocale {
 }
 
 export interface SetLocaleOptions {
-  /** Persist preference to backend PUT /api/config/global */
+  /** Persist preference to backend PATCH /api/model-config/global */
   persistRemote?: boolean
   /** Mark preference as explicitly chosen by user (for pre-login promotion) */
   userSelected?: boolean
@@ -149,7 +149,7 @@ export async function setLocalePreference(
 
   if (options.persistRemote) {
     const { api } = await import('../services/api')
-    await api.put('/config/global', { locale: valid })
+    await api.patch('/model-config/global', { locale: valid })
   }
 
   try {
@@ -184,7 +184,7 @@ export async function syncLocaleOnStartup(): Promise<void> {
 export async function syncLocaleAfterAuth(): Promise<void> {
   try {
     const { api } = await import('../services/api')
-    const response = await api.get<{ config?: { locale?: string } }>('/config/global')
+    const response = await api.get<{ config?: { locale?: string } }>('/model-config/global')
     const remoteParsed = LocalePreferenceSchema.safeParse(response?.config?.locale)
     const remotePref = remoteParsed.success ? remoteParsed.data : undefined
     const localPref = getLocalePreference()

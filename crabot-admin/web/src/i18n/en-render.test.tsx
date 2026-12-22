@@ -1,7 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import i18n from './index'
+import i18n, { syncLocaleAfterAuth } from './index'
 import { api } from '../services/api'
 import { Sidebar } from '../components/Layout/Sidebar'
 import { Header } from '../components/Layout/Header'
@@ -17,6 +17,7 @@ const CJK_RE = /[\u4e00-\u9fff]/
 vi.mock('../services/api', () => ({
   api: {
     get: vi.fn().mockResolvedValue({ config: { locale: 'en' } }),
+    patch: vi.fn().mockResolvedValue({ config: { locale: 'en' } }),
     put: vi.fn().mockResolvedValue({ config: { locale: 'en' } }),
   },
   getWebClient: () => ({
@@ -106,7 +107,7 @@ describe('English locale rendering smoke tests', () => {
   it('does not write failed remote locale to Desktop and keeps previous language on save error', async () => {
     const setDesktopLocale = vi.fn().mockResolvedValue('zh-CN')
     window.crabotDesktop = { setLocale: setDesktopLocale } as never
-    vi.mocked(api.put).mockRejectedValueOnce(new Error('network error'))
+    vi.mocked(api.patch).mockRejectedValueOnce(new Error('network error'))
     localStorage.setItem('crabot_locale', 'en')
     try {
       render(
@@ -118,11 +119,19 @@ describe('English locale rendering smoke tests', () => {
       await waitFor(() => {
         expect(screen.getByText('Failed to save language preference')).toBeInTheDocument()
       })
+      expect(api.patch).toHaveBeenCalledWith('/model-config/global', { locale: 'zh-CN' })
       expect(i18n.language).toBe('en')
       expect(localStorage.getItem('crabot_locale')).toBe('en')
       expect(setDesktopLocale).not.toHaveBeenCalledWith('zh-CN')
     } finally {
       delete window.crabotDesktop
     }
+  })
+
+  it('uses GET /model-config/global when syncing locale after auth', async () => {
+    vi.mocked(api.get).mockResolvedValueOnce({ config: { locale: 'zh-CN' } })
+    await syncLocaleAfterAuth()
+    expect(api.get).toHaveBeenCalledWith('/model-config/global')
+    expect(i18n.language).toBe('zh-CN')
   })
 })
