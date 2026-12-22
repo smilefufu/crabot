@@ -5,6 +5,7 @@
 import { storage } from '../utils/storage'
 import { HttpClient, z } from 'crabot-client'
 import { adminUrl, desktopBridge, desktopConnection, isDesktop } from './desktop-host'
+import { getCurrentLocale } from '../i18n'
 
 const API_BASE = '/api'
 
@@ -18,7 +19,9 @@ export function getWebClient(): HttpClient {
     signal: host?.signal,
     token: path => isDesktop || path === '/auth/login' ? null : storage.getToken(),
     fetch: async (url, options) => {
-      const response = await fetch(url, options)
+      const headers = new Headers(options?.headers)
+      if (!headers.has('Accept-Language')) headers.set('Accept-Language', getCurrentLocale())
+      const response = await fetch(url, { ...options, headers })
       if (response.status === 401) {
         if (isDesktop) void desktopBridge?.reconnect()
         else { storage.clearToken(); window.location.href = '/login' }
@@ -32,6 +35,7 @@ export function getWebClient(): HttpClient {
 // Binary uploads/downloads and SSE use the same verified direct Admin origin.
 export function fetchAdmin(relative: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers)
+  if (!headers.has('Accept-Language')) headers.set('Accept-Language', getCurrentLocale())
   const token = isDesktop ? null : storage.getToken()
   if (token) headers.set('Authorization', 'Bearer ' + token)
   const hostSignal = isDesktop ? desktopConnection().signal : undefined

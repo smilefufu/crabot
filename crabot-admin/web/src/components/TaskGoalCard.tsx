@@ -1,5 +1,7 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import type { TaskGoal, TaskGoalStatus } from '../types'
+import { formatNumber } from '../utils/format'
 
 /**
  * 把 task.goal 渲染成只读卡片。
@@ -9,24 +11,12 @@ import type { TaskGoal, TaskGoalStatus } from '../types'
  * spec: crabot-docs/superpowers/specs/2026-05-23-goal-mode-design.md §8.1
  */
 
-const STATUS_LABEL: Record<TaskGoalStatus, string> = {
-  active: '执行中',
-  complete: '已完成',
-  blocked: '已阻塞',
-  budget_limited: '预算耗尽',
-  cleared: '已清除',
-}
-
 const STATUS_COLOR: Record<TaskGoalStatus, string> = {
   active: '#3b82f6',
   complete: '#10b981',
   blocked: '#ef4444',
   budget_limited: '#f59e0b',
   cleared: '#6b7280',
-}
-
-function statusLabel(s: TaskGoalStatus): string {
-  return STATUS_LABEL[s] ?? s
 }
 
 export interface TaskGoalCardProps {
@@ -36,6 +26,7 @@ export interface TaskGoalCardProps {
 const AUDIT_HISTORY_MAX = 5
 
 export const TaskGoalCard: React.FC<TaskGoalCardProps> = ({ goal }) => {
+  const { t } = useTranslation('common')
   const recentAudits = goal.audit_history.slice(-AUDIT_HISTORY_MAX).reverse()
   const totalAudits = goal.audit_history.length
   const hasBudget = goal.token_budget !== undefined
@@ -44,10 +35,10 @@ export const TaskGoalCard: React.FC<TaskGoalCardProps> = ({ goal }) => {
     <section
       style={{ marginTop: 16 }}
       data-testid="task-goal-card"
-      aria-label="任务目标"
+      aria-label={t('taskGoal.ariaLabel')}
     >
       <h4 style={{ marginBottom: 8, fontSize: 14, fontWeight: 600 }}>
-        任务目标（agent 自定）
+        {t('taskGoal.heading')}
       </h4>
       <div
         style={{
@@ -63,29 +54,29 @@ export const TaskGoalCard: React.FC<TaskGoalCardProps> = ({ goal }) => {
         </div>
 
         <div style={{ fontSize: 12, color: 'var(--text-secondary, #666)', marginBottom: 10 }}>
-          <span>状态：</span>
+          <span>{t('taskGoal.statusLabel')}</span>
           <strong style={{ color: STATUS_COLOR[goal.status] ?? '#6b7280' }}>
-            {statusLabel(goal.status)}
+            {t(`taskGoal.status.${goal.status}`, { defaultValue: goal.status })}
           </strong>
           {hasBudget && (
             <span style={{ marginLeft: 12 }}>
-              Token：{goal.tokens_used.toLocaleString()} / {goal.token_budget!.toLocaleString()}
+              {t('taskGoal.tokenBudget', { used: formatNumber(goal.tokens_used), budget: formatNumber(goal.token_budget!) })}
             </span>
           )}
           {!hasBudget && goal.tokens_used > 0 && (
             <span style={{ marginLeft: 12 }}>
-              Token 已用：{goal.tokens_used.toLocaleString()}
+              {t('taskGoal.tokenUsed', { used: formatNumber(goal.tokens_used) })}
             </span>
           )}
         </div>
 
         <div style={{ marginBottom: 10 }}>
           <strong style={{ fontSize: 12 }}>
-            验收条件（{goal.acceptance_criteria.length} 条）
+            {t('taskGoal.acceptanceCriteria', { count: goal.acceptance_criteria.length })}
           </strong>
           {goal.acceptance_criteria.length === 0 ? (
             <div style={{ marginTop: 4, fontSize: 12, color: 'var(--text-muted)' }}>
-              （无）
+              {t('taskGoal.none')}
             </div>
           ) : (
             <ul style={{ fontSize: 12, paddingLeft: 20, margin: '4px 0 0 0' }}>
@@ -108,7 +99,9 @@ export const TaskGoalCard: React.FC<TaskGoalCardProps> = ({ goal }) => {
         {totalAudits > 0 && (
           <div style={{ marginBottom: 10 }}>
             <strong style={{ fontSize: 12 }}>
-              审计历史（{totalAudits} 次{totalAudits > AUDIT_HISTORY_MAX ? `，最近 ${AUDIT_HISTORY_MAX} 条` : ''}）
+              {totalAudits > AUDIT_HISTORY_MAX
+                ? t('taskGoal.auditHistoryTruncated', { total: totalAudits, max: AUDIT_HISTORY_MAX })
+                : t('taskGoal.auditHistory', { total: totalAudits })}
             </strong>
             <ul style={{ fontSize: 12, paddingLeft: 20, margin: '4px 0 0 0' }}>
               {recentAudits.map((h, i) => (
@@ -121,10 +114,10 @@ export const TaskGoalCard: React.FC<TaskGoalCardProps> = ({ goal }) => {
                   </span>
                   {': '}
                   {h.pass ? (
-                    <span>通过</span>
+                    <span>{t('taskGoal.auditPass')}</span>
                   ) : (
                     <span>
-                      未通过（{h.failed_criteria.length > 0 ? h.failed_criteria.join(', ') : '原因未指明'}）
+                      {t('taskGoal.auditFail', { reason: h.failed_criteria.length > 0 ? h.failed_criteria.join(', ') : t('taskGoal.reasonUnspecified') })}
                     </span>
                   )}
                 </li>

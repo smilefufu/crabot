@@ -1,6 +1,7 @@
 import { storagePermissionFromFields } from '../../components/storage-permission-form'
 import { StoragePermissionEditor } from '../../components/StoragePermissionEditor'
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Button } from '../../components/Common/Button'
 import { Tooltip } from '../../components/Common/Tooltip'
 import { useToast } from '../../contexts/ToastContext'
@@ -84,6 +85,7 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
   onSave,
   onCancel,
 }) => {
+  const { t } = useTranslation('social')
   const toast = useToast()
   const isEdit = !!template
   const isSystem = template?.is_system ?? false
@@ -117,7 +119,7 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
   const handleSave = async () => {
     const name = form.name.trim()
     if (!name) {
-      toast.error('模板名称不能为空')
+      toast.error(t('permissions.form.nameRequired'))
       return
     }
 
@@ -140,14 +142,14 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
 
       if (isEdit && template) {
         await permissionTemplateService.update(template.id, payload)
-        toast.success('模板已更新')
+        toast.success(t('permissions.form.updated'))
       } else {
         await permissionTemplateService.create(payload)
-        toast.success('模板已创建')
+        toast.success(t('permissions.form.created'))
       }
       onSave()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('permissions.form.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -156,7 +158,7 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       <h3 style={{ fontWeight: 600, fontSize: '1.125rem', margin: 0 }}>
-        {isEdit ? '编辑权限模板' : '创建权限模板'}
+        {isEdit ? t('permissions.form.titleEdit') : t('permissions.form.titleCreate')}
       </h3>
 
       {isSystem && (
@@ -168,37 +170,37 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
           fontSize: '0.85rem',
           color: 'var(--warning-text)',
         }}>
-          系统模板不可编辑
+          {t('permissions.form.systemReadonly')}
         </div>
       )}
 
       {/* Name */}
       <div>
-        <label style={labelStyle}>模板名称 *</label>
+        <label style={labelStyle}>{t('permissions.form.nameLabel')}</label>
         <input
           className="input"
           value={form.name}
           onChange={e => updateField('name', e.target.value)}
-          placeholder="例如：高级用户"
+          placeholder={t('permissions.form.namePlaceholder')}
           disabled={isSystem}
         />
       </div>
 
       {/* Description */}
       <div>
-        <label style={labelStyle}>描述</label>
+        <label style={labelStyle}>{t('permissions.form.descriptionLabel')}</label>
         <input
           className="input"
           value={form.description}
           onChange={e => updateField('description', e.target.value)}
-          placeholder="模板用途说明"
+          placeholder={t('permissions.form.descriptionPlaceholder')}
           disabled={isSystem}
         />
       </div>
 
       {/* Tool Access */}
       <div>
-        <label style={labelStyle}>工具访问权限</label>
+        <label style={labelStyle}>{t('permissions.form.toolAccessLabel')}</label>
         <div style={{
           display: 'grid',
           gridTemplateColumns: '1fr 1fr',
@@ -211,7 +213,7 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
             const isMasterPrivate = template?.id === 'master_private'
             const disabled = isSystem || (isDesktop && !isMasterPrivate)
             const hint = isDesktop && !isMasterPrivate
-              ? '桌面控制（computer-use）仅 Master 的个人授权可开启'
+              ? t('permissions.form.desktopMasterOnly')
               : TOOL_ENTRY_EXPLANATIONS[cat]
             return (
               <Tooltip key={cat} content={hint}>
@@ -245,9 +247,9 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
 
       {/* CLI Access */}
       <div>
-        <label style={labelStyle}>CLI 访问权限</label>
+        <label style={labelStyle}>{t('permissions.form.cliAccessLabel')}</label>
         <div style={{ ...hintStyle, marginBottom: '0.5rem' }}>
-          按 crabot CLI domain 控制粒度。none = 拦截所有该 domain 命令；read = 仅 list/show/doctor；write = 全部命令。
+          {t('permissions.form.cliAccessHint')}
         </div>
         <div style={{
           display: 'grid',
@@ -286,37 +288,37 @@ export const PermissionTemplateForm: React.FC<PermissionTemplateFormProps> = ({
       </div>
 
       {/* Storage */}
-      <div style={hintStyle}>file_io 开启后，宿主核验的任务自有默认目录可读写；以下配置仅限制额外目录。关闭 file_io 会同时关闭两类文件入口。</div>
+      <div style={hintStyle}>{t('permissions.form.storageHint')}</div>
       <StoragePermissionEditor value={storagePermissionFromFields(form.storage_enabled, form.storage_all, form.workspace_path, form.storage_access)}
         disabled={isSystem} onChange={storage => setForm({ ...form, storage_enabled: !!storage, storage_all: !!storage && 'scope' in storage,
           workspace_path: storage && 'workspace_path' in storage ? storage.workspace_path : form.workspace_path, storage_access: storage?.access ?? form.storage_access })} />
 
       {/* Memory Scopes */}
       <div>
-        <label style={labelStyle}>Memory Scopes</label>
+        <label style={labelStyle}>{t('permissions.form.memoryScopesLabel')}</label>
         <input
           className="input"
           value={form.memory_scopes_text}
           onChange={e => updateField('memory_scopes_text', e.target.value)}
-          placeholder="未设置范围"
+          placeholder={t('permissions.form.memoryScopesPlaceholder')}
           disabled={isSystem}
         />
-        <div style={hintStyle}>多个 scope 用逗号分隔；这是配置范围，后端数据过滤尚未核实。</div>
+        <div style={hintStyle}>{t('permissions.form.memoryScopesHint')}</div>
       </div>
 
       {/* Actions */}
       {!isSystem && (
         <div style={{ display: 'flex', gap: '0.75rem', marginTop: '0.5rem' }}>
           <Button variant="primary" onClick={handleSave} disabled={saving}>
-            {saving ? '保存中...' : '保存'}
+            {saving ? t('permissions.form.saving') : t('permissions.form.save')}
           </Button>
-          <Button variant="secondary" onClick={onCancel}>取消</Button>
+          <Button variant="secondary" onClick={onCancel}>{t('permissions.form.cancel')}</Button>
         </div>
       )}
 
       {isSystem && (
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <Button variant="secondary" onClick={onCancel}>关闭</Button>
+          <Button variant="secondary" onClick={onCancel}>{t('permissions.form.close')}</Button>
         </div>
       )}
     </div>

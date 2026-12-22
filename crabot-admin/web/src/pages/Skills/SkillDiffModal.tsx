@@ -1,4 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import ReactDiffViewer, { DiffMethod } from 'react-diff-viewer-continued'
 import { Button } from '../../components/Common/Button'
 import { Modal } from '../../components/Common/Modal'
@@ -17,7 +19,7 @@ interface FileEntry {
 }
 
 function decodeFile(value: string): { text: string; isBinary: boolean } {
-  if (value.startsWith('base64:')) return { text: '[二进制文件]', isBinary: true }
+  if (value.startsWith('base64:')) return { text: i18n.t('agents:skills.diff.binaryPlaceholder'), isBinary: true }
   return { text: value, isBinary: false }
 }
 
@@ -64,6 +66,7 @@ interface Props {
 }
 
 export const SkillDiffModal: React.FC<Props> = ({ skill, open, onClose }) => {
+  const { t } = useTranslation('agents')
   const [splitView, setSplitView] = useState(true)
   const [activePath, setActivePath] = useState<string>('SKILL.md')
   const [prevSnap, setPrevSnap] = useState<{ content: string; files: Record<string, string> } | null>(null)
@@ -76,9 +79,9 @@ export const SkillDiffModal: React.FC<Props> = ({ skill, open, onClose }) => {
     setPrevError(null)
     skillService.getPreviousContent(skill.id)
       .then(data => { if (!cancelled) setPrevSnap(data) })
-      .catch(err => { if (!cancelled) setPrevError(err instanceof Error ? err.message : '加载上一版失败') })
+      .catch(err => { if (!cancelled) setPrevError(err instanceof Error ? err.message : t('skills.diff.loadPrevFailed')) })
     return () => { cancelled = true }
-  }, [skill.id, skill.previous_snapshot, open])
+  }, [skill.id, skill.previous_snapshot, open, t])
 
   const entries = useMemo(
     () => (skill.previous_snapshot && prevSnap ? buildFileEntries(skill, prevSnap) : []),
@@ -95,14 +98,14 @@ export const SkillDiffModal: React.FC<Props> = ({ skill, open, onClose }) => {
       open={open}
       onClose={onClose}
       size="full"
-      ariaLabel={`${skill.name} 版本对比`}
+      ariaLabel={t('skills.diff.ariaLabel', { name: skill.name })}
       contentClassName="skill-diff-modal"
       hideCloseButton
       title={
         <span className="skill-diff__title">
           <strong className="skill-diff__name">{skill.name}</strong>
           <span className="skill-diff__versions">
-            对比上一版（v{snap.version} → v{skill.version}）
+            {t('skills.diff.comparingPrev', { prev: snap.version, curr: skill.version })}
           </span>
           <span className="skill-diff__title-spacer" />
           <label className="skill-diff__split-toggle">
@@ -111,19 +114,19 @@ export const SkillDiffModal: React.FC<Props> = ({ skill, open, onClose }) => {
               checked={splitView}
               onChange={(e) => setSplitView(e.target.checked)}
             />
-            <span>并排显示</span>
+            <span>{t('skills.diff.splitView')}</span>
           </label>
-          <Button variant="secondary" onClick={onClose}>关闭</Button>
+          <Button variant="secondary" onClick={onClose}>{t('skills.diff.close')}</Button>
         </span>
       }
     >
       {prevError ? (
-        <div className="skill-diff__notice">加载上一版失败：{prevError}</div>
+        <div className="skill-diff__notice">{t('skills.diff.errorWithMsg', { error: prevError })}</div>
       ) : !prevSnap ? (
-        <div className="skill-diff__notice">加载上一版...</div>
+        <div className="skill-diff__notice">{t('skills.diff.loadingPrev')}</div>
       ) : (
       <div className="skill-diff__layout">
-        <aside className="skill-diff__filelist" aria-label="文件列表">
+        <aside className="skill-diff__filelist" aria-label={t('skills.diff.fileListAria')}>
           {entries.map(e => (
             <Tooltip key={e.path} content={e.path}>
               <button
@@ -138,17 +141,17 @@ export const SkillDiffModal: React.FC<Props> = ({ skill, open, onClose }) => {
           ))}
         </aside>
 
-        <section className="skill-diff__viewer" aria-label="差异内容">
+        <section className="skill-diff__viewer" aria-label={t('skills.diff.diffContentAria')}>
           {!activeEntry ? null : activeEntry.isBinary ? (
-            <div className="skill-diff__notice">二进制文件，不显示 diff</div>
+            <div className="skill-diff__notice">{t('skills.diff.binaryNotice')}</div>
           ) : activeEntry.currContent === null ? (
             <div className="skill-diff__notice">
-              <div>文件已从快照中删除（或当前版本不含此文件）。</div>
+              <div>{t('skills.diff.deletedNotice')}</div>
               <pre className="skill-diff__raw">{activeEntry.prevContent ?? ''}</pre>
             </div>
           ) : activeEntry.prevContent === null ? (
             <div className="skill-diff__notice">
-              <div>此文件为新增（快照中不存在）。</div>
+              <div>{t('skills.diff.addedNotice')}</div>
               <pre className="skill-diff__raw">{activeEntry.currContent}</pre>
             </div>
           ) : (

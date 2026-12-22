@@ -10,13 +10,15 @@
     "test": "vitest"
   },
   "dependencies": {
-    "crabot-client": "file:../../crabot-client",
     "@novnc/novnc": "1.7.0",
     "@tanstack/react-query": "5.104.3",
+    "crabot-client": "file:../../crabot-client",
+    "i18next": "^27.2.16",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-diff-viewer-continued": "^4.2.2",
     "react-dom": "^19.1.0",
+    "react-i18next": "^18.0.4",
     "react-markdown": "^10.1.0",
     "react-router-dom": "^6.28.0",
     "remark-gfm": "^4.0.1"

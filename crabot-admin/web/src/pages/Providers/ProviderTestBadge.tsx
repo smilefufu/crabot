@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 
 export type ProviderTestState = {
   status: 'pending' | 'success' | 'error'
@@ -22,10 +23,11 @@ export const ProviderTestBadge: React.FC<ProviderTestBadgeProps> = ({
   successTooltip,
   showErrorText,
 }) => {
+  const { t } = useTranslation('providers')
   if (!result) return <>{idleButton}</>
 
   if (result.status === 'pending') {
-    return <span className="provider-test-result pending">测速中...</span>
+    return <span className="provider-test-result pending">{t('badge.testing')}</span>
   }
 
   if (result.status === 'success') {

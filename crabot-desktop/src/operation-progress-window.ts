@@ -3,20 +3,23 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import { OperationProgressSchema } from './operation-progress.js'
+import type { SupportedLocale } from 'crabot-client'
+import { tDesktop } from './i18n.js'
 const directory = path.dirname(fileURLToPath(import.meta.url))
 // Fixed display/cancellation only; this component owns no install/removal work.
-export function createOperationProgressWindow(kind: 'installation' | 'removal' | 'admission', abort: AbortController) {
+export function createOperationProgressWindow(kind: 'installation' | 'removal' | 'admission', abort: AbortController, locale: SupportedLocale = 'zh-CN') {
   if (kind !== 'installation' && kind !== 'removal' && kind !== 'admission') throw new Error('Unknown progress operation')
+  const t = (key: Parameters<typeof tDesktop>[1]) => tDesktop(locale, key)
   const removal = kind === 'removal', prefix = removal ? 'removal' : 'installer'
   const admission = kind === 'admission'
-  const title = admission ? '接入已有数据' : removal ? '卸载 Crabot' : '安装 Crabot'
-  const heading = admission ? '正在接入已有 Crabot 数据' : removal ? '正在卸载 Crabot' : '正在安装 Crabot'
-  const initialMessage = admission ? '正在核对旧部署，程序保留在当前 App 中…' : removal ? '正在核验原安装，用户数据将保留…' : '正在核验离线安装组件…'
+  const title = admission ? t('progress.admissionTitle') : removal ? t('progress.removalTitle') : t('progress.installTitle')
+  const heading = admission ? t('progress.admissionHeading') : removal ? t('progress.removalHeading') : t('progress.installHeading')
+  const initialMessage = admission ? t('progress.admissionMessage') : removal ? t('progress.removalMessage') : t('progress.installMessage')
   const bridge = removal ? 'crabotRemove' : 'crabotInstall'
 
   const nonce = randomBytes(24).toString('base64url')
   const html = `<!doctype html>
-<html lang="zh-CN"><meta charset="utf-8">
+<html lang="${locale}"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'">
 <title>${title}</title>
 <style>
@@ -26,7 +29,7 @@ button{font:inherit;float:right;padding:8px 24px;border:1px solid #bbb;border-ra
 progress{width:100%;margin:20px 0}
 </style>
 <h1>${heading}</h1><p id="message">${initialMessage}</p>
-<progress></progress><button id="cancel">取消</button>
+<progress></progress><button id="cancel">${t('common.cancel')}</button>
 <script nonce="${nonce}">
 const button=document.getElementById('cancel');
 button.onclick=()=>window.${bridge}.cancel();
@@ -44,7 +47,7 @@ window.${bridge}.subscribe(state=>{
     cancellable = allowCancel
     if (!window.isDestroyed()) window.webContents.send(prefix + ':progress', OperationProgressSchema.parse({ message, cancellable: allowCancel }))
   }
-  const cancel = () => { if (cancellable) { abort.abort(); update('正在取消并等待文件操作结束…', false) } }
+  const cancel = () => { if (cancellable) { abort.abort(); update(t('progress.cancelling'), false) } }
   ipcMain.handle(prefix + ':cancel', (event, argument) => {
     const frame = event.senderFrame, main = window.webContents.mainFrame
     if (argument !== undefined || event.sender.id !== window.webContents.id || !frame || frame.parent || frame.url !== url

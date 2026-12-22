@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import type { MemoryEntryV2 } from '../../../../services/memoryV2'
 import { AuthorBadge } from './AuthorBadge'
 import { TrashRowActions } from './TrashRowActions'
@@ -47,7 +48,10 @@ function HeaderButton({
 
 export const EntryListTable: React.FC<EntryListTableProps> = ({
   entries, selectedIds, onToggleSelect, onRowClick, sort, onSortChange, trashMode, onTrashRestore,
-}) => (
+}) => {
+  const { t } = useTranslation('memory')
+
+  return (
   <table className="mem-table">
     <thead>
       <tr>
@@ -59,16 +63,16 @@ export const EntryListTable: React.FC<EntryListTableProps> = ({
             onChange={() => onToggleSelect('__all__')}
           />
         </th>
-        <th>作者</th>
-        <th>摘要</th>
-        <th>标签</th>
+        <th>{t('table.author')}</th>
+        <th>{t('table.brief')}</th>
+        <th>{t('table.tags')}</th>
         <th>
-          <HeaderButton column="confidence" label="置信度" sort={sort} onSortChange={onSortChange} />
+          <HeaderButton column="confidence" label={t('table.confidence')} sort={sort} onSortChange={onSortChange} />
         </th>
         <th>
-          <HeaderButton column="ingestion_time" label={trashMode ? '移入回收站' : '入库时间'} sort={sort} onSortChange={onSortChange} />
+          <HeaderButton column="ingestion_time" label={trashMode ? t('table.trashedAt') : t('table.ingestionTime')} sort={sort} onSortChange={onSortChange} />
         </th>
-        {trashMode && <th>操作</th>}
+        {trashMode && <th>{t('table.actions')}</th>}
       </tr>
     </thead>
     <tbody>
@@ -106,4 +110,5 @@ export const EntryListTable: React.FC<EntryListTableProps> = ({
       })}
     </tbody>
   </table>
-)
+  )
+}

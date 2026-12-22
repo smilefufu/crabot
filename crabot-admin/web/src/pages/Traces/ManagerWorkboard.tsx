@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useParams } from 'react-router-dom'
 import { Loading } from '../../components/Common/Loading'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { useToast } from '../../contexts/ToastContext'
+import i18n from '../../i18n'
+import { formatDateTime } from '../../utils/format'
 import {
   agentObservabilityService,
   type ArchivedWorkboardItem,
@@ -43,15 +46,12 @@ type ArchiveEditor =
 
 type Editor = ObjectiveEditor | WorkItemEditor | ArchiveEditor
 
-const STATUS_LABEL: Record<WorkboardItemStatus, string> = {
-  ready: '待开始',
-  in_progress: '进行中',
-  blocked: '已阻塞',
+function statusLabel(status: WorkboardItemStatus): string {
+  return i18n.t(`tasks:workboard.status.${status}`)
 }
 
-const ARCHIVE_LABEL: Record<WorkboardArchiveOutcome, string> = {
-  completed: '已完成',
-  abandoned: '已废弃',
+function archiveLabel(outcome: WorkboardArchiveOutcome): string {
+  return i18n.t(`tasks:workboard.archiveOutcome.${outcome}`)
 }
 
 const STATUS_ORDER: Record<WorkboardItemStatus, number> = {
@@ -79,8 +79,8 @@ function workItemDraftOf(item: WorkboardItem): WorkboardItemDraft {
   }
 }
 
-function formatTime(iso: string): string {
-  return new Date(iso).toLocaleString('zh-CN', {
+function formatWorkboardTime(iso: string): string {
+  return formatDateTime(iso, {
     month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
   })
 }
@@ -189,23 +189,24 @@ function WorkboardItemCard({ item, projectLabel, onEdit, onArchive }: {
   onEdit: () => void
   onArchive: () => void
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className={`manager-workboard__item manager-workboard__item--${item.status}`}>
       <header>
         <h4 title={item.title}>{item.title}</h4>
-        <span className={`manager-workboard__status manager-workboard__status--${item.status}`}>{STATUS_LABEL[item.status]}</span>
+        <span className={`manager-workboard__status manager-workboard__status--${item.status}`}>{statusLabel(item.status)}</span>
       </header>
       {item.project_root && <span className="manager-workboard__project" title={item.project_root}>{projectLabel}</span>}
       <dl>
-        {item.current_judgement && <div><dt>当前判断</dt><dd title={item.current_judgement}>{item.current_judgement}</dd></div>}
-        <div><dt>下一步</dt><dd title={item.next_action}>{item.next_action}</dd></div>
-        {item.blocker && <div className="manager-workboard__blocker"><dt>主要阻塞</dt><dd title={item.blocker}>{item.blocker}</dd></div>}
+        {item.current_judgement && <div><dt>{t('workboard.currentJudgement')}</dt><dd title={item.current_judgement}>{item.current_judgement}</dd></div>}
+        <div><dt>{t('workboard.nextAction')}</dt><dd title={item.next_action}>{item.next_action}</dd></div>
+        {item.blocker && <div className="manager-workboard__blocker"><dt>{t('workboard.blocker')}</dt><dd title={item.blocker}>{item.blocker}</dd></div>}
       </dl>
       <footer>
-        <time title={new Date(item.updated_at).toLocaleString('zh-CN')}>更新于 {formatTime(item.updated_at)}</time>
+        <time title={formatDateTime(item.updated_at)}>{t('workboard.updatedAt', { time: formatWorkboardTime(item.updated_at) })}</time>
         <div>
-          <button type="button" onClick={onEdit}>编辑</button>
-          <button type="button" className="manager-workboard__archive-action" onClick={onArchive}>归档</button>
+          <button type="button" onClick={onEdit}>{t('common.edit')}</button>
+          <button type="button" className="manager-workboard__archive-action" onClick={onArchive}>{t('workboard.archive')}</button>
         </div>
       </footer>
     </article>
@@ -221,6 +222,7 @@ function ObjectiveSection({ objective, labels, onEdit, onArchive, onCreateItem, 
   onEditItem: (item: WorkboardItem) => void
   onArchiveItem: (item: WorkboardItem) => void
 }) {
+  const { t } = useTranslation('tasks')
   const blocked = objective.work_items.filter((item) => item.status === 'blocked').length
   return (
     <section className="manager-workboard__objective">
@@ -228,28 +230,28 @@ function ObjectiveSection({ objective, labels, onEdit, onArchive, onCreateItem, 
         <div>
           <h2>{objective.title}</h2>
           <div className="manager-workboard__objective-meta">
-            {objective.work_items.length} 项{blocked > 0 ? ` · ${blocked} 项阻塞` : ''}
+            {t('workboard.itemCount', { count: objective.work_items.length })}{blocked > 0 ? ` · ${t('workboard.itemBlocked', { count: blocked })}` : ''}
           </div>
         </div>
         <div className="manager-workboard__objective-actions">
-          <button type="button" onClick={onCreateItem}>新建事项</button>
-          <button type="button" onClick={onEdit}>编辑目标</button>
-          <button type="button" onClick={onArchive}>归档目标</button>
+          <button type="button" onClick={onCreateItem}>{t('workboard.newItem')}</button>
+          <button type="button" onClick={onEdit}>{t('workboard.editObjective')}</button>
+          <button type="button" onClick={onArchive}>{t('workboard.archiveObjective')}</button>
         </div>
       </header>
       <div className="manager-workboard__criteria">
-        <h3>完成条件</h3>
+        <h3>{t('workboard.criteria')}</h3>
         <ul>{objective.completion_criteria.map((criterion, index) => <li key={`${index}-${criterion}`}>{criterion}</li>)}</ul>
       </div>
       {objective.work_items.length === 0 ? (
-        <div className="manager-workboard__objective-empty">当前没有待办事项；目标是否达成需结合完成条件确认。</div>
+        <div className="manager-workboard__objective-empty">{t('workboard.emptyItems')}</div>
       ) : (
         <div className="manager-workboard__columns">
           {(['ready', 'in_progress', 'blocked'] as const).map((status) => {
             const items = objective.work_items.filter((item) => item.status === status)
             return (
               <section key={status} className={`manager-workboard__column manager-workboard__column--${status}`}>
-                <h3>{STATUS_LABEL[status]}<span>{items.length}</span></h3>
+                <h3>{statusLabel(status)}<span>{items.length}</span></h3>
                 <div>{items.map((item) => (
                   <WorkboardItemCard
                     key={item.work_item_id}
@@ -274,10 +276,11 @@ function DialogShell({ title, busy, onClose, children }: {
   onClose: () => void
   children: React.ReactNode
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <div className="manager-workboard__overlay" onMouseDown={(event) => { if (event.target === event.currentTarget && !busy) onClose() }}>
       <section className="manager-workboard__dialog" role="dialog" aria-modal="true" aria-label={title}>
-        <header><h2>{title}</h2><button type="button" aria-label="关闭" onClick={onClose} disabled={busy}>关闭</button></header>
+        <header><h2>{title}</h2><button type="button" aria-label={t('common.close')} onClick={onClose} disabled={busy}>{t('common.close')}</button></header>
         {children}
       </section>
     </div>
@@ -290,8 +293,9 @@ function ObjectiveEditorDialog({ editor, busy, onClose, onSubmit }: {
   onClose: () => void
   onSubmit: (mutation: ChangeWorkboardMutation) => void
 }) {
+  const { t } = useTranslation('tasks')
   const [draft, setDraft] = useState(editor.draft)
-  const title = editor.mode === 'create' ? '新建目标' : '编辑目标'
+  const title = editor.mode === 'create' ? t('workboard.newObjective') : t('workboard.editObjective')
   const submit = (event: React.FormEvent): void => {
     event.preventDefault()
     const objective = {
@@ -306,8 +310,8 @@ function ObjectiveEditorDialog({ editor, busy, onClose, onSubmit }: {
     <DialogShell title={title} busy={busy} onClose={onClose}>
       <form onSubmit={submit}>
         <div className="manager-workboard__form-grid">
-          <label className="manager-workboard__form-wide">目标<input required maxLength={200} placeholder="例如：让棉花糖会话能准确回顾已发生事件" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-          <label className="manager-workboard__form-wide">完成条件（每行一项，最多五项）<textarea required placeholder="例如：连续三轮追问时，事件回顾前后一致" value={draft.completion_criteria.join('\n')} onChange={(event) => setDraft({ ...draft, completion_criteria: event.target.value.split('\n') })} /></label>
+          <label className="manager-workboard__form-wide">{t('workboard.form.objectiveTitle')}<input required maxLength={200} placeholder={t('workboard.form.objectiveTitlePlaceholder')} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
+          <label className="manager-workboard__form-wide">{t('workboard.form.criteria')}<textarea required placeholder={t('workboard.form.criteriaPlaceholder')} value={draft.completion_criteria.join('\n')} onChange={(event) => setDraft({ ...draft, completion_criteria: event.target.value.split('\n') })} /></label>
         </div>
         <DialogActions busy={busy} onClose={onClose} />
       </form>
@@ -327,11 +331,12 @@ function WorkItemEditorDialog({ editor, objectives, busy, onClose, onSubmit }: {
   onClose: () => void
   onSubmit: (mutation: ChangeWorkboardMutation) => void
 }) {
+  const { t } = useTranslation('tasks')
   const [draft, setDraft] = useState(editor.draft)
   const [targetObjectiveId, setTargetObjectiveId] = useState(
     editor.mode === 'create' ? editor.objectiveId : editor.targetObjectiveId,
   )
-  const title = editor.mode === 'create' ? '新建事项' : '编辑事项'
+  const title = editor.mode === 'create' ? t('workboard.newItem') : t('workboard.editItem')
   const submit = (event: React.FormEvent): void => {
     event.preventDefault()
     const projectRoot = optionalValue(draft.project_root ?? '')
@@ -358,17 +363,17 @@ function WorkItemEditorDialog({ editor, objectives, busy, onClose, onSubmit }: {
     <DialogShell title={title} busy={busy} onClose={onClose}>
       <form onSubmit={submit}>
         <div className="manager-workboard__form-grid">
-          <label>标题<input required maxLength={200} placeholder="例如：核查消息进入模型前的上下文" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-          <label>状态<select value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value as WorkboardItemStatus })}>
-            <option value="ready">待开始</option><option value="in_progress">进行中</option><option value="blocked">已阻塞</option>
+          <label>{t('workboard.form.itemTitle')}<input required maxLength={200} placeholder={t('workboard.form.itemTitlePlaceholder')} value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
+          <label>{t('workboard.form.status')}<select value={draft.status} onChange={(event) => setDraft({ ...draft, status: event.target.value as WorkboardItemStatus })}>
+            <option value="ready">{statusLabel('ready')}</option><option value="in_progress">{statusLabel('in_progress')}</option><option value="blocked">{statusLabel('blocked')}</option>
           </select></label>
-          {editor.mode === 'revise' && <label className="manager-workboard__form-wide">所属目标<select value={targetObjectiveId} onChange={(event) => setTargetObjectiveId(event.target.value)}>
+          {editor.mode === 'revise' && <label className="manager-workboard__form-wide">{t('workboard.form.parentObjective')}<select value={targetObjectiveId} onChange={(event) => setTargetObjectiveId(event.target.value)}>
             {objectives.map((objective) => <option key={objective.objective_id} value={objective.objective_id}>{objective.title}</option>)}
           </select></label>}
-          <label className="manager-workboard__form-wide">项目根目录（可选）<input placeholder="例如：/workspace/crabot" value={draft.project_root ?? ''} onChange={(event) => setDraft({ ...draft, project_root: event.target.value })} /></label>
-          <label className="manager-workboard__form-wide">当前判断{draft.status === 'ready' ? '（可选）' : ''}<textarea required={draft.status !== 'ready'} placeholder="例如：已确认历史输入存在缺口" value={draft.current_judgement ?? ''} onChange={(event) => setDraft({ ...draft, current_judgement: event.target.value })} /></label>
-          <label className="manager-workboard__form-wide">下一步<textarea required placeholder="例如：核对缺口是否影响用户可见结论" value={draft.next_action} onChange={(event) => setDraft({ ...draft, next_action: event.target.value })} /></label>
-          {draft.status === 'blocked' && <label className="manager-workboard__form-wide">主要阻塞<textarea required placeholder="例如：需要人类确认是否保留旧行为" value={draft.blocker ?? ''} onChange={(event) => setDraft({ ...draft, blocker: event.target.value })} /></label>}
+          <label className="manager-workboard__form-wide">{t('workboard.form.projectRoot')}<input placeholder={t('workboard.form.projectRootPlaceholder')} value={draft.project_root ?? ''} onChange={(event) => setDraft({ ...draft, project_root: event.target.value })} /></label>
+          <label className="manager-workboard__form-wide">{t('workboard.currentJudgement')}{draft.status === 'ready' ? t('workboard.form.optionalSuffix') : ''}<textarea required={draft.status !== 'ready'} placeholder={t('workboard.form.currentJudgementPlaceholder')} value={draft.current_judgement ?? ''} onChange={(event) => setDraft({ ...draft, current_judgement: event.target.value })} /></label>
+          <label className="manager-workboard__form-wide">{t('workboard.nextAction')}<textarea required placeholder={t('workboard.form.nextActionPlaceholder')} value={draft.next_action} onChange={(event) => setDraft({ ...draft, next_action: event.target.value })} /></label>
+          {draft.status === 'blocked' && <label className="manager-workboard__form-wide">{t('workboard.blocker')}<textarea required placeholder={t('workboard.form.blockerPlaceholder')} value={draft.blocker ?? ''} onChange={(event) => setDraft({ ...draft, blocker: event.target.value })} /></label>}
         </div>
         <DialogActions busy={busy} onClose={onClose} />
       </form>
@@ -377,10 +382,11 @@ function WorkItemEditorDialog({ editor, objectives, busy, onClose, onSubmit }: {
 }
 
 function DialogActions({ busy, onClose }: { busy: boolean; onClose: () => void }) {
+  const { t } = useTranslation('tasks')
   return (
     <div className="manager-workboard__dialog-actions">
-      <button type="button" onClick={onClose} disabled={busy}>取消</button>
-      <button type="submit" className="is-primary" disabled={busy}>{busy ? '保存中…' : '保存'}</button>
+      <button type="button" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
+      <button type="submit" className="is-primary" disabled={busy}>{busy ? t('common.saving') : t('common.save')}</button>
     </div>
   )
 }
@@ -391,8 +397,9 @@ function ArchiveDialog({ editor, busy, onClose, onSubmit }: {
   onClose: () => void
   onSubmit: (mutation: ChangeWorkboardMutation) => void
 }) {
+  const { t } = useTranslation('tasks')
   const isObjective = editor.kind === 'objective'
-  const title = isObjective ? '归档目标' : '归档事项'
+  const title = isObjective ? t('workboard.archiveObjective') : t('workboard.archiveItem')
   const target = editor.title
   const archive = (archivedAs: WorkboardArchiveOutcome): void => {
     onSubmit(isObjective
@@ -405,11 +412,11 @@ function ArchiveDialog({ editor, busy, onClose, onSubmit }: {
   }
   return (
     <DialogShell title={title} busy={busy} onClose={onClose}>
-      <p>“{target}”将从当前任务板移入归档。</p>
+      <p>{t('workboard.archiveDialog.confirm', { title: target })}</p>
       <div className="manager-workboard__dialog-actions">
-        <button type="button" onClick={onClose} disabled={busy}>取消</button>
-        <button type="button" onClick={() => archive('abandoned')} disabled={busy}>标为已废弃</button>
-        <button type="button" className="is-primary" onClick={() => archive('completed')} disabled={busy}>标为已完成</button>
+        <button type="button" onClick={onClose} disabled={busy}>{t('common.cancel')}</button>
+        <button type="button" onClick={() => archive('abandoned')} disabled={busy}>{t('workboard.archiveDialog.markAbandoned')}</button>
+        <button type="button" className="is-primary" onClick={() => archive('completed')} disabled={busy}>{t('workboard.archiveDialog.markCompleted')}</button>
       </div>
     </DialogShell>
   )
@@ -432,28 +439,30 @@ function EditorDialog({ editor, objectives, busy, onClose, onSubmit }: {
 }
 
 function ArchiveOutcome({ outcome }: { outcome: WorkboardArchiveOutcome }) {
-  return <span className={`manager-workboard__archive-outcome manager-workboard__archive-outcome--${outcome}`}>{ARCHIVE_LABEL[outcome]}</span>
+  return <span className={`manager-workboard__archive-outcome manager-workboard__archive-outcome--${outcome}`}>{archiveLabel(outcome)}</span>
 }
 
 function ArchivedObjectiveView({ objective }: { objective: ArchivedWorkboardObjective }) {
+  const { t } = useTranslation('tasks')
   return (
     <article>
       <header><h3>{objective.title}</h3><ArchiveOutcome outcome={objective.archived_as} /></header>
-      <div className="manager-workboard__archive-criteria"><strong>完成条件</strong><ul>{objective.completion_criteria.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul></div>
-      <time>归档于 {formatTime(objective.archived_at)}</time>
+      <div className="manager-workboard__archive-criteria"><strong>{t('workboard.criteria')}</strong><ul>{objective.completion_criteria.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul></div>
+      <time>{t('workboard.archivedAt', { time: formatWorkboardTime(objective.archived_at) })}</time>
     </article>
   )
 }
 
 function ArchivedWorkItemView({ item }: { item: ArchivedWorkboardItem }) {
+  const { t } = useTranslation('tasks')
   return (
     <article>
       <header><h3>{item.title}</h3><ArchiveOutcome outcome={item.archived_as} /></header>
-      <p><strong>原目标</strong>{item.objective.title}</p>
-      <div className="manager-workboard__archive-criteria"><strong>原目标完成条件</strong><ul>{item.objective.completion_criteria.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul></div>
-      {item.current_judgement && <p><strong>归档时判断</strong>{item.current_judgement}</p>}
-      <p><strong>归档时下一步</strong>{item.next_action}</p>
-      <time>归档于 {formatTime(item.archived_at)}</time>
+      <p><strong>{t('workboard.originalObjective')}</strong>{item.objective.title}</p>
+      <div className="manager-workboard__archive-criteria"><strong>{t('workboard.originalCriteria')}</strong><ul>{item.objective.completion_criteria.map((line, index) => <li key={`${index}-${line}`}>{line}</li>)}</ul></div>
+      {item.current_judgement && <p><strong>{t('workboard.archivedJudgement')}</strong>{item.current_judgement}</p>}
+      <p><strong>{t('workboard.archivedNextAction')}</strong>{item.next_action}</p>
+      <time>{t('workboard.archivedAt', { time: formatWorkboardTime(item.archived_at) })}</time>
     </article>
   )
 }
@@ -464,6 +473,7 @@ function editorKey(editor: Editor): string {
 }
 
 const ManagerWorkboardContent: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const { managerKey = '' } = useParams()
   const toast = useToast()
   const [view, setView] = useState<WorkboardView>('active')
@@ -543,15 +553,15 @@ const ManagerWorkboardContent: React.FC = () => {
       setBoard(applyMutation(current, mutation, result))
       setEditor(undefined)
       setRemoteUpdate(false)
-      toast.success('任务板已保存')
+      toast.success(t('workboard.toast.saved'))
     } catch (error) {
       const detail = error as Error & { status?: number }
       if (detail.status === 409) {
         setRemoteUpdate(true)
         try { await loadBoard(false) } catch { /* 保留现有草稿，下一次可见轮询会继续尝试读取。 */ }
-        toast.warning('任务板已更新，草稿仍保留，请核对后重新保存。')
+        toast.warning(t('workboard.toast.conflict'))
       } else {
-        toast.error(detail.message || '任务板保存失败')
+        toast.error(detail.message || t('workboard.toast.saveFailed'))
       }
     } finally {
       setSaving(false)
@@ -563,31 +573,31 @@ const ManagerWorkboardContent: React.FC = () => {
   const archiveEntries = board?.view === 'archive' ? board.entries : []
   const archivedObjectives = archiveEntries.filter((entry): entry is ArchivedWorkboardObjective => !isArchivedWorkItem(entry))
   const archivedWorkItems = archiveEntries.filter(isArchivedWorkItem)
-  const title = manager?.display_name && manager.display_name !== managerKey ? manager.display_name : '会话任务板'
+  const title = manager?.display_name && manager.display_name !== managerKey ? manager.display_name : t('workboard.defaultTitle')
 
   return (
     <div className="manager-workboard">
       <header className="manager-workboard__heading">
         <div>
-          <Link to="/traces" className="manager-workboard__back">返回会话列表</Link>
+          <Link to="/traces" className="manager-workboard__back">{t('workboard.backToList')}</Link>
           <h1>{title}</h1>
-          <div className="manager-workboard__key">会话标识：{managerKey}</div>
+          <div className="manager-workboard__key">{t('workboard.sessionId', { key: managerKey })}</div>
         </div>
-        <Link className="manager-workboard__detail-link" to={`/traces/managers/${encodeURIComponent(managerKey)}`}>前往会话详情</Link>
+        <Link className="manager-workboard__detail-link" to={`/traces/managers/${encodeURIComponent(managerKey)}`}>{t('workboard.goToDetail')}</Link>
       </header>
       <div className="manager-workboard__toolbar">
-        <div className="manager-workboard__tabs" role="tablist" aria-label="任务板视图">
-          <button type="button" role="tab" aria-selected={view === 'active'} className={view === 'active' ? 'is-active' : ''} onClick={() => { setView('active'); setRemoteUpdate(false) }}>当前任务{board ? `（${board.counts.current_objectives} 个目标）` : ''}</button>
-          <button type="button" role="tab" aria-selected={view === 'archive'} className={view === 'archive' ? 'is-active' : ''} onClick={() => { setView('archive'); setRemoteUpdate(false) }}>归档{board ? `（${board.counts.archive_entries}）` : ''}</button>
+        <div className="manager-workboard__tabs" role="tablist" aria-label={t('workboard.tabsAria')}>
+          <button type="button" role="tab" aria-selected={view === 'active'} className={view === 'active' ? 'is-active' : ''} onClick={() => { setView('active'); setRemoteUpdate(false) }}>{board ? t('workboard.tabActiveCount', { count: board.counts.current_objectives }) : t('workboard.tabActive')}</button>
+          <button type="button" role="tab" aria-selected={view === 'archive'} className={view === 'archive' ? 'is-active' : ''} onClick={() => { setView('archive'); setRemoteUpdate(false) }}>{board ? t('workboard.tabArchiveCount', { count: board.counts.archive_entries }) : t('workboard.tabArchive')}</button>
         </div>
-        {view === 'active' && <button type="button" className="manager-workboard__new" onClick={() => setEditor({ kind: 'objective', mode: 'create', draft: emptyObjectiveDraft() })}>新建目标</button>}
+        {view === 'active' && <button type="button" className="manager-workboard__new" onClick={() => setEditor({ kind: 'objective', mode: 'create', draft: emptyObjectiveDraft() })}>{t('workboard.newObjective')}</button>}
       </div>
-      {remoteUpdate && <div className="manager-workboard__remote-update" role="status">任务板已更新，当前草稿未被覆盖。</div>}
+      {remoteUpdate && <div className="manager-workboard__remote-update" role="status">{t('workboard.remoteUpdate')}</div>}
       {!board && !loadError && <Loading />}
-      {loadError && !board && <div className="manager-workboard__empty">任务板暂不可用：{loadError}</div>}
+      {loadError && !board && <div className="manager-workboard__empty">{t('workboard.unavailable', { error: loadError })}</div>}
       {board && view === 'active' && (
-        objectives.length === 0 ? <div className="manager-workboard__empty">当前没有目标。</div> :
-          <div className="manager-workboard__objectives" role="tabpanel" aria-label="当前任务">
+        objectives.length === 0 ? <div className="manager-workboard__empty">{t('workboard.emptyObjectives')}</div> :
+          <div className="manager-workboard__objectives" role="tabpanel" aria-label={t('workboard.tabActive')}>
             {objectives.map((objective) => (
               <ObjectiveSection
                 key={objective.objective_id}
@@ -603,10 +613,10 @@ const ManagerWorkboardContent: React.FC = () => {
           </div>
       )}
       {board && view === 'archive' && (
-        archiveEntries.length === 0 ? <div className="manager-workboard__empty">归档中没有内容。</div> :
-          <div className="manager-workboard__archive" role="tabpanel" aria-label="归档">
-            {archivedObjectives.length > 0 && <section><h2>已归档目标 <span>{archivedObjectives.length}</span></h2>{archivedObjectives.map((objective) => <ArchivedObjectiveView key={objective.objective_id} objective={objective} />)}</section>}
-            {archivedWorkItems.length > 0 && <section><h2>已归档事项 <span>{archivedWorkItems.length}</span></h2>{archivedWorkItems.map((item) => <ArchivedWorkItemView key={item.work_item_id} item={item} />)}</section>}
+        archiveEntries.length === 0 ? <div className="manager-workboard__empty">{t('workboard.emptyArchive')}</div> :
+          <div className="manager-workboard__archive" role="tabpanel" aria-label={t('workboard.tabArchive')}>
+            {archivedObjectives.length > 0 && <section><h2>{t('workboard.archivedObjectives')} <span>{archivedObjectives.length}</span></h2>{archivedObjectives.map((objective) => <ArchivedObjectiveView key={objective.objective_id} objective={objective} />)}</section>}
+            {archivedWorkItems.length > 0 && <section><h2>{t('workboard.archivedItems')} <span>{archivedWorkItems.length}</span></h2>{archivedWorkItems.map((item) => <ArchivedWorkItemView key={item.work_item_id} item={item} />)}</section>}
           </div>
       )}
       {editor && <EditorDialog key={editorKey(editor)} editor={editor} objectives={objectives} busy={saving} onClose={() => setEditor(undefined)} onSubmit={(mutation) => { void save(mutation) }} />}

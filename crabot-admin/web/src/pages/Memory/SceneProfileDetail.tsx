@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -13,13 +14,8 @@ import {
   type SceneProfile,
 } from '../../services/memory'
 import { memoryV2Service, type MemoryEntryV2 } from '../../services/memoryV2'
+import { formatDateTime } from '../../utils/format'
 import { buildMemoryEntriesHref } from './memoryContextQuery'
-
-const SCENE_TYPE_LABELS: Record<string, string> = {
-  friend: '好友',
-  group_session: '群聊',
-  global: '全局',
-}
 
 const SCENE_TYPE_COLORS: Record<string, { bg: string; color: string }> = {
   friend: { bg: 'rgba(59, 130, 246, 0.12)', color: '#3b82f6' },
@@ -65,6 +61,7 @@ function renderDocumentValue(value: string, emptyText: string) {
 }
 
 export const SceneProfileDetail: React.FC = () => {
+  const { t } = useTranslation('memory')
   const { key = '' } = useParams<{ key: string }>()
   const navigate = useNavigate()
   const location = useLocation()
@@ -101,7 +98,7 @@ export const SceneProfileDetail: React.FC = () => {
     try {
       draftProfile = buildDraftProfile()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '场景 key 无效'
+      const msg = err instanceof Error ? err.message : t('sceneDetail.invalidKey')
       setProfile(null)
       setProfileExists(false)
       setServiceError(msg)
@@ -118,13 +115,13 @@ export const SceneProfileDetail: React.FC = () => {
       setMode('view')
       setServiceError('')
     } catch (err) {
-      const msg = 'Memory 服务未运行，请确认 Memory 模块已启动'
+      const msg = t('common.serviceNotRunning')
       setProfile(null)
       setProfileExists(false)
       setServiceError(msg)
       toast.error(err instanceof Error ? err.message : msg)
     }
-  }, [buildDraftProfile, key, toast])
+  }, [buildDraftProfile, key, t, toast])
 
   useEffect(() => {
     load()
@@ -161,7 +158,7 @@ export const SceneProfileDetail: React.FC = () => {
     }
 
     if (!normalizedDraft.content) {
-      const message = '描述不能为空'
+      const message = t('sceneDetail.contentRequired')
       setValidationError(message)
       toast.error(message)
       return
@@ -176,13 +173,13 @@ export const SceneProfileDetail: React.FC = () => {
       setDraft(toDraft(result.profile))
       setValidationError('')
       setMode('view')
-      toast.success(profileExists ? '已保存' : '场景画像已创建')
+      toast.success(profileExists ? t('sceneDetail.saved') : t('sceneDetail.created'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('sceneDetail.saveFailed'))
     } finally {
       setSaving(false)
     }
-  }, [draft, key, profileExists, toast])
+  }, [draft, key, profileExists, t, toast])
 
   useEffect(() => {
     let cancelled = false
@@ -211,7 +208,7 @@ export const SceneProfileDetail: React.FC = () => {
         }
       } catch (err) {
         if (!cancelled) {
-          toast.error(err instanceof Error ? err.message : '加载来源记忆失败')
+          toast.error(err instanceof Error ? err.message : t('sceneDetail.loadSourcesFailed'))
           setSourceMemories([])
         }
       }
@@ -221,7 +218,7 @@ export const SceneProfileDetail: React.FC = () => {
     return () => {
       cancelled = true
     }
-  }, [profile?.source_memory_ids, profileExists, toast])
+  }, [profile?.source_memory_ids, profileExists, t, toast])
 
   const handleDelete = useCallback(async () => {
     if (!profileExists) {
@@ -231,13 +228,13 @@ export const SceneProfileDetail: React.FC = () => {
     setDeleting(true)
     try {
       await sceneProfileService.delete(key)
-      toast.success('已删除')
+      toast.success(t('sceneDetail.deleted'))
       navigate('/memory/scenes')
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('sceneDetail.deleteFailed'))
       setDeleting(false)
     }
-  }, [key, navigate, profileExists, toast])
+  }, [key, navigate, profileExists, t, toast])
 
   if (profile === undefined) {
     return (
@@ -251,7 +248,7 @@ export const SceneProfileDetail: React.FC = () => {
     return (
       <MainLayout>
         <div style={{ marginBottom: '2rem' }}>
-          <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>场景画像详情</h1>
+          <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>{t('sceneDetail.title')}</h1>
         </div>
         <Card>
           <div style={{ color: 'var(--danger)', textAlign: 'center', padding: '2rem' }}>
@@ -267,7 +264,7 @@ export const SceneProfileDetail: React.FC = () => {
     return (
       <MainLayout>
         <Card>
-          <div style={{ color: 'var(--text-secondary)' }}>无法解析当前场景画像。</div>
+          <div style={{ color: 'var(--text-secondary)' }}>{t('sceneDetail.parseError')}</div>
         </Card>
       </MainLayout>
     )
@@ -283,14 +280,14 @@ export const SceneProfileDetail: React.FC = () => {
   return (
     <MainLayout>
       <div style={{ marginBottom: '2rem' }}>
-        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>场景画像详情</h1>
+        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>{t('sceneDetail.title')}</h1>
         <p style={{ color: 'var(--text-secondary)' }}>{activeProfile.label || key}</p>
       </div>
 
       <Card>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '1.25rem', flexWrap: 'wrap' }}>
           <Button variant="secondary" onClick={() => navigate('/memory/scenes')}>
-            ← 返回
+            {t('common.back')}
           </Button>
           <span
             style={{
@@ -302,16 +299,16 @@ export const SceneProfileDetail: React.FC = () => {
               color: badgeStyle.color,
             }}
           >
-            {SCENE_TYPE_LABELS[sceneType] ?? sceneType}
+            {t(`sceneTypes.${sceneType}`, { defaultValue: sceneType })}
           </span>
         </div>
 
         <div style={{ marginBottom: '0.75rem' }}>
           <div style={{ fontSize: '0.95rem', fontWeight: 600, marginBottom: '0.35rem' }}>
-            场景画像是 Agent 进入该场景前优先读取的稳定文档。
+            {t('sceneDetail.introTitle')}
           </div>
           <div style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-            用一段描述说明这个场景的身份、稳定规则与协作边界。
+            {t('sceneDetail.introSubtitle')}
           </div>
         </div>
 
@@ -325,12 +322,12 @@ export const SceneProfileDetail: React.FC = () => {
               color: 'var(--text-secondary)',
             }}
           >
-            你当前查看的是“{contextLabel}”的场景画像入口。
+            {t('sceneDetail.contextBanner', { label: contextLabel })}
           </div>
         )}
 
         <div style={{ marginBottom: '0.75rem' }}>
-          <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>原始 scene：</span>
+          <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>{t('sceneDetail.rawScene')}</span>
           <span style={{ fontSize: '0.8rem', color: 'var(--text-secondary)', marginLeft: '0.5rem', fontFamily: 'var(--font-mono)' }}>
             {JSON.stringify(activeProfile.scene)}
           </span>
@@ -339,28 +336,32 @@ export const SceneProfileDetail: React.FC = () => {
         <div style={{ display: 'flex', gap: '1.5rem', fontSize: '0.85rem', color: 'var(--text-secondary)', flexWrap: 'wrap', marginBottom: '0.5rem' }}>
           {profileExists ? (
             <>
-              <span>创建时间：{new Date(activeProfile.created_at).toLocaleString('zh-CN')}</span>
-              <span>更新时间：{new Date(activeProfile.updated_at).toLocaleString('zh-CN')}</span>
+              <span>{t('sceneDetail.createdAt', { time: formatDateTime(activeProfile.created_at) })}</span>
+              <span>{t('sceneDetail.updatedAt', { time: formatDateTime(activeProfile.updated_at) })}</span>
               {activeProfile.last_declared_at && (
-                <span>最近声明：{new Date(activeProfile.last_declared_at).toLocaleString('zh-CN')}</span>
+                <span>{t('sceneDetail.lastDeclaredAt', { time: formatDateTime(activeProfile.last_declared_at) })}</span>
               )}
             </>
           ) : (
-            <span>状态：尚未创建</span>
+            <span>{t('sceneDetail.notCreatedStatus')}</span>
           )}
         </div>
 
         <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>
-          来源记忆 ID：
-          {profileExists && activeProfile.source_memory_ids && activeProfile.source_memory_ids.length > 0
-            ? activeProfile.source_memory_ids.join('、')
-            : profileExists ? '—' : '尚未创建'}
+          {t('sceneDetail.sourceMemoryIds', {
+            value:
+              profileExists && activeProfile.source_memory_ids && activeProfile.source_memory_ids.length > 0
+                ? activeProfile.source_memory_ids.join(t('common.listSeparator'))
+                : profileExists
+                  ? '—'
+                  : t('sceneDetail.notCreated'),
+          })}
         </div>
 
         <div style={{ marginTop: '1rem' }}>
-          <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>来源长期记忆</div>
+          <div style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', marginBottom: '0.5rem' }}>{t('sceneDetail.sourceLongTermTitle')}</div>
           {sourceMemories.length === 0 ? (
-            <div style={{ color: 'var(--text-secondary)' }}>暂无来源记忆</div>
+            <div style={{ color: 'var(--text-secondary)' }}>{t('sceneDetail.noSourceMemories')}</div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
               {sourceMemories.map((memory) => (
@@ -380,40 +381,40 @@ export const SceneProfileDetail: React.FC = () => {
       {mode === 'view' ? (
         <>
           {profileExists ? (
-            <Card title="当前内容">
+            <Card title={t('sceneDetail.currentContentTitle')}>
               <div style={{ display: 'grid', gap: '1rem' }}>
                 <div>
-                  <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>标签</div>
-                  {renderDocumentValue(activeProfile.label, '暂无标签。')}
+                  <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>{t('sceneDetail.labelField')}</div>
+                  {renderDocumentValue(activeProfile.label, t('sceneDetail.noLabel'))}
                 </div>
                 <div>
-                  <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>描述</div>
-                  {renderDocumentValue(activeProfile.content, '暂无描述。')}
+                  <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>{t('sceneDetail.contentField')}</div>
+                  {renderDocumentValue(activeProfile.content, t('sceneDetail.noContent'))}
                 </div>
               </div>
             </Card>
           ) : (
-            <Card title="创建建议">
+            <Card title={t('sceneDetail.createHintTitle')}>
               <div style={{ display: 'grid', gap: '0.65rem' }}>
                 <div style={{ color: 'var(--text-secondary)' }}>
-                  当前还没有场景画像。只有当这个场景存在长期稳定规则、身份约束或协作边界时，才建议创建。
+                  {t('sceneDetail.createHint1')}
                 </div>
-                <div style={{ color: 'var(--text-secondary)' }}>用一段描述说明这个场景的身份定位、稳定规则和协作边界。</div>
+                <div style={{ color: 'var(--text-secondary)' }}>{t('sceneDetail.createHint2')}</div>
               </div>
             </Card>
           )}
 
           <div style={{ display: 'flex', gap: '1rem', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
             <Button variant="primary" onClick={enterEditMode}>
-              {profileExists ? '编辑画像' : '创建画像'}
+              {profileExists ? t('sceneDetail.editProfile') : t('sceneDetail.createProfile')}
             </Button>
             {profileExists ? (
               <Button variant="danger" onClick={() => setConfirmOpen(true)}>
-                删除画像
+                {t('sceneDetail.deleteProfile')}
               </Button>
             ) : (
               <div style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-                尚未创建的画像无需删除。
+                {t('sceneDetail.noDeleteNeeded')}
               </div>
             )}
           </div>
@@ -422,7 +423,7 @@ export const SceneProfileDetail: React.FC = () => {
         <>
           <Card>
             <div style={{ color: 'var(--text-secondary)' }}>
-              你正在编辑会影响 Agent 进入该场景时读取的描述文档。
+              {t('sceneDetail.editingNotice')}
             </div>
           </Card>
 
@@ -434,28 +435,28 @@ export const SceneProfileDetail: React.FC = () => {
 
           <div style={{ marginTop: '1.5rem', marginBottom: '1.5rem' }}>
             <label htmlFor="scene-profile-label" style={{ display: 'block', fontWeight: 500, marginBottom: '0.5rem', fontSize: '0.9rem' }}>
-              标签（label）
+              {t('sceneDetail.labelInputLabel')}
             </label>
             <input
               id="scene-profile-label"
-              aria-label="标签（label）"
+              aria-label={t('sceneDetail.labelInputLabel')}
               value={draft.label}
               onChange={(event) => updateDraft('label', event.target.value)}
-              placeholder="场景标签"
+              placeholder={t('sceneDetail.labelPlaceholder')}
               style={inputStyle}
             />
           </div>
 
           <div style={{ marginBottom: '1.5rem' }}>
             <label htmlFor="scene-profile-content" style={{ display: 'block', fontWeight: 500, marginBottom: '0.5rem', fontSize: '0.9rem' }}>
-              描述
+              {t('sceneDetail.contentInputLabel')}
             </label>
             <textarea
               id="scene-profile-content"
-              aria-label="描述"
+              aria-label={t('sceneDetail.contentInputLabel')}
               value={draft.content}
               onChange={(event) => updateDraft('content', event.target.value)}
-              placeholder="用一段文字描述这个场景的身份、稳定规则和协作边界"
+              placeholder={t('sceneDetail.contentPlaceholder')}
               rows={12}
               style={{ ...inputStyle, resize: 'vertical' }}
             />
@@ -464,19 +465,21 @@ export const SceneProfileDetail: React.FC = () => {
           <div style={{ display: 'flex', gap: '1rem', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               <Button variant="primary" onClick={handleSave} disabled={saving}>
-                {saving ? (profileExists ? '保存中...' : '创建中...') : (profileExists ? '保存' : '创建画像')}
+                {saving
+                  ? (profileExists ? t('common.savingDots') : t('sceneDetail.creatingDots'))
+                  : (profileExists ? t('common.save') : t('sceneDetail.createProfile'))}
               </Button>
               <Button variant="secondary" onClick={exitEditMode} disabled={saving}>
-                取消
+                {t('common.cancel')}
               </Button>
             </div>
             {profileExists ? (
               <Button variant="danger" onClick={() => setConfirmOpen(true)}>
-                删除画像
+                {t('sceneDetail.deleteProfile')}
               </Button>
             ) : (
               <div style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-                尚未创建的画像无需删除。
+                {t('sceneDetail.noDeleteNeeded')}
               </div>
             )}
           </div>
@@ -485,9 +488,9 @@ export const SceneProfileDetail: React.FC = () => {
 
       <ConfirmModal
         open={confirmOpen}
-        title="删除场景画像"
-        message="此操作不可撤销。画像内容将被永久删除。"
-        confirmText="删除"
+        title={t('sceneDetail.confirmDeleteTitle')}
+        message={t('sceneDetail.confirmDeleteMessage')}
+        confirmText={t('common.delete')}
         confirmVariant="danger"
         loading={deleting}
         onConfirm={handleDelete}

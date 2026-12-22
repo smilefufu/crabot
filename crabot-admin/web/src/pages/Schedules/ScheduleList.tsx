@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
+import { formatDateTime } from '../../utils/format'
 import {
   scheduleService,
   type CreateScheduleData,
@@ -30,25 +33,24 @@ import { useToast } from '../../contexts/ToastContext'
 function formatTrigger(trigger: ScheduleTrigger): string {
   switch (trigger.type) {
     case 'cron':
-      return `Cron: ${trigger.expression}${trigger.timezone ? ` (${trigger.timezone})` : ''}`
+      return i18n.t('tasks:schedules.trigger.cron', {
+        expression: trigger.expression,
+        timezone: trigger.timezone ? ` (${trigger.timezone})` : '',
+      })
     case 'interval': {
       const s = trigger.seconds
-      if (s >= 86400 && s % 86400 === 0) return `${s / 86400} 天`
-      if (s >= 3600 && s % 3600 === 0) return `${s / 3600} 小时`
-      if (s >= 60 && s % 60 === 0) return `${s / 60} 分钟`
-      return `${s} 秒`
+      if (s >= 86400 && s % 86400 === 0) return i18n.t('tasks:schedules.trigger.days', { count: s / 86400 })
+      if (s >= 3600 && s % 3600 === 0) return i18n.t('tasks:schedules.trigger.hours', { count: s / 3600 })
+      if (s >= 60 && s % 60 === 0) return i18n.t('tasks:schedules.trigger.minutes', { count: s / 60 })
+      return i18n.t('tasks:schedules.trigger.seconds', { count: s })
     }
     case 'once':
-      return `单次: ${new Date(trigger.execute_at).toLocaleString()}`
+      return i18n.t('tasks:schedules.trigger.once', { time: formatDateTime(trigger.execute_at) })
   }
 }
 
 function triggerTypeLabel(type: ScheduleTriggerType): string {
-  switch (type) {
-    case 'cron': return 'Cron'
-    case 'interval': return '定时'
-    case 'once': return '单次'
-  }
+  return i18n.t(`tasks:schedules.triggerType.${type}`)
 }
 
 function triggerTypeColor(type: ScheduleTriggerType): string {
@@ -61,21 +63,23 @@ function triggerTypeColor(type: ScheduleTriggerType): string {
 
 function priorityLabel(p: string): string {
   switch (p) {
-    case 'urgent': return '紧急'
-    case 'high': return '高'
-    case 'normal': return '普通'
-    case 'low': return '低'
-    default: return p
+    case 'urgent':
+    case 'high':
+    case 'normal':
+    case 'low':
+      return i18n.t(`tasks:schedules.priority.${p}`)
+    default:
+      return p
   }
 }
 
 function relativeTime(iso?: string): string {
-  if (!iso) return '从未'
+  if (!iso) return i18n.t('tasks:schedules.never')
   const diff = Date.now() - new Date(iso).getTime()
-  if (diff < 60_000) return '刚刚'
-  if (diff < 3600_000) return `${Math.floor(diff / 60_000)} 分钟前`
-  if (diff < 86400_000) return `${Math.floor(diff / 3600_000)} 小时前`
-  return `${Math.floor(diff / 86400_000)} 天前`
+  if (diff < 60_000) return i18n.t('tasks:common.justNow')
+  if (diff < 3600_000) return i18n.t('tasks:common.minutesAgo', { count: Math.floor(diff / 60_000) })
+  if (diff < 86400_000) return i18n.t('tasks:common.hoursAgo', { count: Math.floor(diff / 3600_000) })
+  return i18n.t('tasks:common.daysAgo', { count: Math.floor(diff / 86400_000) })
 }
 
 // ---------------------------------------------------------------------------
@@ -112,14 +116,14 @@ export type ScriptDeliveryMode = 'none' | ScheduleScriptDeliverCondition
 export function formatScriptDeliveryLabel(
   script: Pick<ScheduleScript, 'deliver_result' | 'deliver_condition'>,
 ): string {
-  if (!script.deliver_result) return '不投递'
+  if (!script.deliver_result) return i18n.t('tasks:schedules.delivery.none')
   switch (script.deliver_condition) {
     case 'non_empty':
-      return '投递(非空/异常)'
+      return i18n.t('tasks:schedules.delivery.non_empty')
     case 'on_error':
-      return '投递(仅异常)'
+      return i18n.t('tasks:schedules.delivery.on_error')
     default:
-      return '投递(始终)'
+      return i18n.t('tasks:schedules.delivery.always')
   }
 }
 
@@ -314,6 +318,7 @@ const sectionTitle: React.CSSProperties = {
 // ---------------------------------------------------------------------------
 
 export const ScheduleList: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const toast = useToast()
   const [schedules, setSchedules] = useState<Schedule[]>([])
   const [loading, setLoading] = useState(true)
@@ -351,11 +356,11 @@ export const ScheduleList: React.FC = () => {
       })
       setSchedules(result.items)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.loadFailed'))
     } finally {
       setLoading(false)
     }
-  }, [toast, search, triggerFilter, enabledFilter])
+  }, [toast, search, triggerFilter, enabledFilter, t])
 
   useEffect(() => {
     loadSchedules()
@@ -416,43 +421,43 @@ export const ScheduleList: React.FC = () => {
       setForm(scheduleToForm(schedule))
       setShowForm(true)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载计划失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.loadScheduleFailed'))
     }
   }
 
   const handleSave = async () => {
-    if (!form.name.trim()) { toast.error('名称不能为空'); return }
+    if (!form.name.trim()) { toast.error(t('schedules.toast.nameRequired')); return }
     if (form.contentType === 'instruction' && !form.taskTitle.trim()) {
-      toast.error('任务标题不能为空'); return
+      toast.error(t('schedules.toast.taskTitleRequired')); return
     }
     if (form.contentType === 'script') {
       const timeout = Number(form.scriptTimeoutSeconds)
-      if (!form.scriptSource.trim()) { toast.error('脚本不能为空'); return }
+      if (!form.scriptSource.trim()) { toast.error(t('schedules.toast.scriptRequired')); return }
       if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
-        toast.error('脚本超时必须是 1 到 600 秒'); return
+        toast.error(t('schedules.toast.scriptTimeoutInvalid')); return
       }
     }
     if (form.triggerType === 'interval') {
       const s = parseInt(form.intervalSeconds, 10)
-      if (!s || s < 1) { toast.error('间隔秒数必须大于 0'); return }
+      if (!s || s < 1) { toast.error(t('schedules.toast.intervalInvalid')); return }
     }
-    if (form.triggerType === 'once' && !form.onceAt) { toast.error('请选择执行时间'); return }
+    if (form.triggerType === 'once' && !form.onceAt) { toast.error(t('schedules.toast.executeAtRequired')); return }
 
     setSaving(true)
     try {
       if (editingId) {
         await scheduleService.update(editingId, buildScheduleUpdateData(form, editingSchedule!))
-        toast.success('更新成功')
+        toast.success(t('schedules.toast.updated'))
       } else {
         await scheduleService.create(formToPayload(form, sessions))
-        toast.success('创建成功')
+        toast.success(t('schedules.toast.created'))
       }
       setShowForm(false)
       setEditingId(null)
       setEditingSchedule(null)
       await loadSchedules()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -461,10 +466,10 @@ export const ScheduleList: React.FC = () => {
   const handleToggleEnabled = async (s: Schedule) => {
     try {
       await scheduleService.update(s.id, { enabled: !s.enabled })
-      toast.success(s.enabled ? '已禁用' : '已启用')
+      toast.success(s.enabled ? t('schedules.toast.disabled') : t('schedules.toast.enabled'))
       await loadSchedules()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.actionFailed'))
     }
   }
 
@@ -473,11 +478,11 @@ export const ScheduleList: React.FC = () => {
     setDeleting(true)
     try {
       await scheduleService.delete(deleteTarget.id)
-      toast.success('已删除')
+      toast.success(t('schedules.toast.deleted'))
       setDeleteTarget(null)
       await loadSchedules()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.deleteFailed'))
     } finally {
       setDeleting(false)
     }
@@ -487,10 +492,10 @@ export const ScheduleList: React.FC = () => {
     setTriggering(s.id)
     try {
       await scheduleService.triggerNow(s.id)
-      toast.success('已触发，CRABOT 正在处理')
+      toast.success(t('schedules.toast.triggered'))
       await loadSchedules()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '触发失败')
+      toast.error(err instanceof Error ? err.message : t('schedules.toast.triggerFailed'))
     } finally {
       setTriggering(null)
     }
@@ -517,20 +522,20 @@ export const ScheduleList: React.FC = () => {
             fontFamily: 'var(--font-display)',
             letterSpacing: '-0.02em',
           }}>
-            Schedule
+            {t('schedules.title')}
           </h1>
           <p style={{
             fontSize: '0.85rem',
             color: 'var(--text-secondary)',
             marginTop: '0.25rem',
           }}>
-            {schedules.length} 个计划任务
-            {schedules.filter(s => s.enabled).length > 0 &&
-              ` / ${schedules.filter(s => s.enabled).length} 个活跃`}
+            {schedules.filter(s => s.enabled).length > 0
+              ? t('schedules.activeCount', { total: schedules.length, active: schedules.filter(s => s.enabled).length })
+              : t('schedules.count', { total: schedules.length })}
           </p>
         </div>
         <Button variant="primary" onClick={openCreate}>
-          + 新建计划
+          {t('schedules.newButton')}
         </Button>
       </div>
 
@@ -538,7 +543,7 @@ export const ScheduleList: React.FC = () => {
       <div className="sched-filter-bar">
         <input
           className="input"
-          placeholder="搜索名称或描述..."
+          placeholder={t('schedules.searchPlaceholder')}
           value={search}
           onChange={e => setSearch(e.target.value)}
           style={{ flex: 1, maxWidth: 280 }}
@@ -548,19 +553,19 @@ export const ScheduleList: React.FC = () => {
           value={triggerFilter}
           onChange={e => setTriggerFilter(e.target.value as ScheduleTriggerType | '')}
         >
-          <option value="">全部类型</option>
-          <option value="cron">Cron</option>
-          <option value="interval">定时</option>
-          <option value="once">单次</option>
+          <option value="">{t('schedules.allTypes')}</option>
+          <option value="cron">{t('schedules.triggerType.cron')}</option>
+          <option value="interval">{t('schedules.triggerType.interval')}</option>
+          <option value="once">{t('schedules.triggerType.once')}</option>
         </select>
         <select
           className="select"
           value={enabledFilter}
           onChange={e => setEnabledFilter(e.target.value as '' | 'true' | 'false')}
         >
-          <option value="">全部状态</option>
-          <option value="true">启用</option>
-          <option value="false">禁用</option>
+          <option value="">{t('schedules.allStatuses')}</option>
+          <option value="true">{t('schedules.enabled')}</option>
+          <option value="false">{t('schedules.disabled')}</option>
         </select>
       </div>
 
@@ -573,7 +578,7 @@ export const ScheduleList: React.FC = () => {
               fontSize: '1.1rem',
               fontWeight: 600,
             }}>
-              {editingId ? '编辑计划' : '新建计划'}
+              {editingId ? t('schedules.form.editTitle') : t('schedules.form.createTitle')}
             </h3>
             <button
               className="sched-form-close"
@@ -585,49 +590,49 @@ export const ScheduleList: React.FC = () => {
 
           <div className="sched-form-body">
             {/* Basic info */}
-            <div style={sectionTitle}>基本信息</div>
+            <div style={sectionTitle}>{t('schedules.form.basicInfo')}</div>
             <div className="sched-form-grid-2">
               <div>
-                <label style={labelStyle}>名称 *</label>
+                <label style={labelStyle}>{t('schedules.form.name')}</label>
                 <input
                   className="input"
                   value={form.name}
                   onChange={e => updateForm({ name: e.target.value })}
-                  placeholder="例: 每日反思"
+                  placeholder={t('schedules.form.namePlaceholder')}
                 />
               </div>
               <div>
-                <label style={labelStyle}>描述</label>
+                <label style={labelStyle}>{t('schedules.form.description')}</label>
                 <input
                   className="input"
                   value={form.description}
                   onChange={e => updateForm({ description: e.target.value })}
-                  placeholder="可选"
+                  placeholder={t('schedules.form.descriptionPlaceholder')}
                 />
               </div>
             </div>
 
             {/* Trigger config */}
-            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>触发方式</div>
+            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>{t('schedules.form.triggerMethod')}</div>
             <div className="sched-trigger-tabs">
-              {(['interval', 'cron', 'once'] as ScheduleTriggerType[]).map(t => (
+              {(['interval', 'cron', 'once'] as ScheduleTriggerType[]).map(type => (
                 <button
-                  key={t}
-                  className={`sched-trigger-tab ${form.triggerType === t ? 'active' : ''}`}
-                  onClick={() => updateForm({ triggerType: t })}
+                  key={type}
+                  className={`sched-trigger-tab ${form.triggerType === type ? 'active' : ''}`}
+                  onClick={() => updateForm({ triggerType: type })}
                 >
                   <span
                     className="sched-trigger-dot"
-                    style={{ background: triggerTypeColor(t) }}
+                    style={{ background: triggerTypeColor(type) }}
                   />
-                  {triggerTypeLabel(t)}
+                  {triggerTypeLabel(type)}
                 </button>
               ))}
             </div>
 
             {form.triggerType === 'interval' && (
               <div style={{ marginTop: '0.75rem' }}>
-                <label style={labelStyle}>间隔（秒）</label>
+                <label style={labelStyle}>{t('schedules.form.intervalSeconds')}</label>
                 <input
                   className="input"
                   type="number"
@@ -645,7 +650,7 @@ export const ScheduleList: React.FC = () => {
             {form.triggerType === 'cron' && (
               <div className="sched-form-grid-2" style={{ marginTop: '0.75rem' }}>
                 <div>
-                  <label style={labelStyle}>Cron 表达式</label>
+                  <label style={labelStyle}>{t('schedules.form.cronExpression')}</label>
                   <input
                     className="input mono"
                     value={form.cronExpression}
@@ -653,11 +658,11 @@ export const ScheduleList: React.FC = () => {
                     placeholder="0 9 * * *"
                   />
                   <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-                    分 时 日 月 周
+                    {t('schedules.form.cronHint')}
                   </div>
                 </div>
                 <div>
-                  <label style={labelStyle}>时区（可选）</label>
+                  <label style={labelStyle}>{t('schedules.form.timezone')}</label>
                   <input
                     className="input"
                     value={form.cronTimezone}
@@ -670,7 +675,7 @@ export const ScheduleList: React.FC = () => {
 
             {form.triggerType === 'once' && (
               <div style={{ marginTop: '0.75rem' }}>
-                <label style={labelStyle}>执行时间</label>
+                <label style={labelStyle}>{t('schedules.form.executeAt')}</label>
                 <input
                   className="input"
                   type="datetime-local"
@@ -682,7 +687,7 @@ export const ScheduleList: React.FC = () => {
             )}
 
             {/* Schedule content */}
-            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>执行内容</div>
+            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>{t('schedules.form.content')}</div>
             <div className="sched-trigger-tabs">
               {(['instruction', 'script'] as const).map(type => (
                 <button
@@ -691,7 +696,7 @@ export const ScheduleList: React.FC = () => {
                   className={`sched-trigger-tab ${form.contentType === type ? 'active' : ''}`}
                   onClick={() => updateForm({ contentType: type })}
                 >
-                  {type === 'instruction' ? '指令' : '脚本'}
+                  {t(`schedules.contentType.${type}`)}
                 </button>
               ))}
             </div>
@@ -700,53 +705,53 @@ export const ScheduleList: React.FC = () => {
               <>
                 <div className="sched-form-grid-2" style={{ marginTop: '0.75rem' }}>
                   <div>
-                    <label style={labelStyle}>任务标题 *</label>
+                    <label style={labelStyle}>{t('schedules.form.taskTitle')}</label>
                     <input
                       className="input"
                       value={form.taskTitle}
                       onChange={e => updateForm({ taskTitle: e.target.value })}
-                      placeholder="支持 {{date}} {{time}} {{schedule_name}}"
+                      placeholder={t('schedules.form.taskTitlePlaceholder', { vars: '{{date}} {{time}} {{schedule_name}}' })}
                     />
                   </div>
                   <div>
-                    <label style={labelStyle}>优先级</label>
+                    <label style={labelStyle}>{t('schedules.form.priority')}</label>
                     <select
                       className="select"
                       value={form.taskPriority}
                       onChange={e => updateForm({ taskPriority: e.target.value })}
                     >
-                      <option value="low">低</option>
-                      <option value="normal">普通</option>
-                      <option value="high">高</option>
-                      <option value="urgent">紧急</option>
+                      <option value="low">{t('schedules.priority.low')}</option>
+                      <option value="normal">{t('schedules.priority.normal')}</option>
+                      <option value="high">{t('schedules.priority.high')}</option>
+                      <option value="urgent">{t('schedules.priority.urgent')}</option>
                     </select>
                   </div>
                 </div>
                 <div style={{ marginTop: '0.75rem' }}>
-                  <label style={labelStyle}>任务描述</label>
+                  <label style={labelStyle}>{t('schedules.form.taskDescription')}</label>
                   <textarea
                     className="input"
                     value={form.taskDescription}
                     onChange={e => updateForm({ taskDescription: e.target.value })}
                     rows={3}
-                    placeholder="详细描述任务内容（支持模板变量）"
+                    placeholder={t('schedules.form.taskDescriptionPlaceholder')}
                     style={{ resize: 'vertical' }}
                   />
                 </div>
                 <div style={{ marginTop: '0.75rem' }}>
-                  <label style={labelStyle}>标签（逗号分隔）</label>
+                  <label style={labelStyle}>{t('schedules.form.tags')}</label>
                   <input
                     className="input"
                     value={form.taskTags}
                     onChange={e => updateForm({ taskTags: e.target.value })}
-                    placeholder="例: reflection, reminder, builtin"
+                    placeholder={t('schedules.form.tagsPlaceholder')}
                   />
                 </div>
               </>
             ) : (
               <>
                 <div style={{ marginTop: '0.75rem' }}>
-                  <label style={labelStyle}>Bash 脚本 *</label>
+                  <label style={labelStyle}>{t('schedules.form.bashScript')}</label>
                   <textarea
                     className="input mono"
                     value={form.scriptSource}
@@ -758,7 +763,7 @@ export const ScheduleList: React.FC = () => {
                 </div>
                 <div className="sched-form-grid-2" style={{ marginTop: '0.75rem' }}>
                   <div>
-                    <label style={labelStyle}>超时（秒）</label>
+                    <label style={labelStyle}>{t('schedules.form.timeoutSeconds')}</label>
                     <input
                       className="input"
                       type="number"
@@ -769,16 +774,16 @@ export const ScheduleList: React.FC = () => {
                     />
                   </div>
                   <div>
-                    <label style={labelStyle}>结果投递</label>
+                    <label style={labelStyle}>{t('schedules.form.resultDelivery')}</label>
                     <select
                       className="select"
                       value={form.scriptDeliveryMode}
                       onChange={e => updateForm({ scriptDeliveryMode: e.target.value as ScriptDeliveryMode })}
                     >
-                      <option value="none">不投递</option>
-                      <option value="always">始终投递</option>
-                      <option value="non_empty">仅非空输出或异常时投递</option>
-                      <option value="on_error">仅异常时投递</option>
+                      <option value="none">{t('schedules.form.deliveryNone')}</option>
+                      <option value="always">{t('schedules.form.deliveryAlways')}</option>
+                      <option value="non_empty">{t('schedules.form.deliveryNonEmpty')}</option>
+                      <option value="on_error">{t('schedules.form.deliveryOnError')}</option>
                     </select>
                   </div>
                 </div>
@@ -791,7 +796,7 @@ export const ScheduleList: React.FC = () => {
             )}
 
             {/* Target session */}
-            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>目标会话{editingId ? '' : '（可选）'}</div>
+            <div style={{ ...sectionTitle, marginTop: '1.25rem' }}>{t('schedules.form.targetSession')}{editingId ? '' : t('schedules.form.optionalSuffix')}</div>
             {editingId ? (
               <div className="mono" style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                 {form.targetChannelId}::{form.targetSessionId} [{form.targetSessionType}]
@@ -803,11 +808,11 @@ export const ScheduleList: React.FC = () => {
               marginBottom: '0.75rem',
               lineHeight: 1.5,
             }}>
-              未选择时使用 Admin 系统会话。
+              {t('schedules.form.targetSessionHint')}
             </div>
             <div className="sched-form-grid-2">
               <div>
-                <label style={labelStyle}>Channel</label>
+                <label style={labelStyle}>{t('schedules.form.channel')}</label>
                 <select
                   className="select"
                   value={form.targetChannelId}
@@ -817,7 +822,7 @@ export const ScheduleList: React.FC = () => {
                     targetSessionType: '',
                   })}
                 >
-                  <option value="">（无目标）</option>
+                  <option value="">{t('schedules.form.noTarget')}</option>
                   {channels.map(c => (
                     <option key={c.id} value={c.id}>
                       {c.name} ({c.platform})
@@ -827,7 +832,7 @@ export const ScheduleList: React.FC = () => {
               </div>
               {form.targetChannelId && (
                 <div>
-                  <label style={labelStyle}>Session</label>
+                  <label style={labelStyle}>{t('schedules.form.session')}</label>
                   <select
                     className="select"
                     value={form.targetSessionId}
@@ -842,7 +847,7 @@ export const ScheduleList: React.FC = () => {
                     disabled={sessionsLoading}
                   >
                     <option value="">
-                      {sessionsLoading ? '加载中...' : '（请选择）'}
+                      {sessionsLoading ? t('schedules.form.loadingSessions') : t('schedules.form.selectPlaceholder')}
                     </option>
                     {sessions.map(s => (
                       <option key={s.id} value={s.id}>
@@ -869,7 +874,7 @@ export const ScheduleList: React.FC = () => {
                     color: 'var(--text-secondary)',
                   }}
                 >
-                  清除目标会话
+                  {t('schedules.form.clearTarget')}
                 </button>
               </div>
             )}
@@ -886,17 +891,17 @@ export const ScheduleList: React.FC = () => {
                 <span className="sched-toggle-track" />
               </label>
               <span style={{ fontSize: '0.85rem', color: form.enabled ? 'var(--success)' : 'var(--text-muted)' }}>
-                {form.enabled ? '创建后立即启用' : '创建后暂不启用'}
+                {form.enabled ? t('schedules.form.enableNow') : t('schedules.form.enableLater')}
               </span>
             </div>
           </div>
 
           <div className="sched-form-footer">
             <Button variant="secondary" onClick={() => { setShowForm(false); setEditingId(null); setEditingSchedule(null) }}>
-              取消
+              {t('common.cancel')}
             </Button>
             <Button variant="primary" onClick={handleSave} disabled={saving}>
-              {saving ? '保存中...' : editingId ? '更新' : '创建'}
+              {saving ? t('schedules.form.saving') : editingId ? t('schedules.form.update') : t('schedules.form.create')}
             </Button>
           </div>
         </div>
@@ -906,9 +911,9 @@ export const ScheduleList: React.FC = () => {
       {schedules.length === 0 ? (
         <div className="sched-empty">
           <div className="sched-empty-icon">&#128197;</div>
-          <p>暂无计划任务</p>
+          <p>{t('schedules.empty.title')}</p>
           <p style={{ fontSize: '0.8rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-            创建一个计划来定时执行任务
+            {t('schedules.empty.hint')}
           </p>
         </div>
       ) : (
@@ -943,14 +948,14 @@ export const ScheduleList: React.FC = () => {
                       {triggerTypeLabel(s.trigger.type)}
                     </span>
                     <span className="sched-badge" style={{ background: 'var(--surface-raised)', color: 'var(--text-secondary)' }}>
-                      {s.script ? '脚本' : '指令'}
+                      {s.script ? t('schedules.contentType.script') : t('schedules.contentType.instruction')}
                     </span>
                     {s.is_builtin && (
                       <span className="sched-badge" style={{
                         background: 'rgba(139,92,246,0.15)',
                         color: '#8b5cf6',
                       }}>
-                        内置
+                        {t('schedules.builtinBadge')}
                       </span>
                     )}
                     {!s.enabled && (
@@ -958,44 +963,44 @@ export const ScheduleList: React.FC = () => {
                         background: 'var(--error-glow)',
                         color: 'var(--error)',
                       }}>
-                        已禁用
+                        {t('schedules.disabledBadge')}
                       </span>
                     )}
                   </div>
                   <div className="sched-card-actions">
-                    <Tooltip content={s.enabled ? '禁用' : '启用'}>
+                    <Tooltip content={s.enabled ? t('schedules.actions.disable') : t('schedules.actions.enable')}>
                     <button
                       className="sched-action-btn"
-                      aria-label={s.enabled ? '禁用计划' : '启用计划'}
+                      aria-label={s.enabled ? t('schedules.actions.disableAria') : t('schedules.actions.enableAria')}
                       onClick={() => handleToggleEnabled(s)}
                     >
                       {s.enabled ? '||' : '\u25B6'}
                       </button>
                     </Tooltip>
-                    <Tooltip content="立即触发">
+                    <Tooltip content={t('schedules.actions.triggerNow')}>
                       <button
                         className="sched-action-btn trigger"
-                        aria-label="立即触发计划"
+                        aria-label={t('schedules.actions.triggerNowAria')}
                         disabled={triggering === s.id}
                         onClick={() => handleTriggerNow(s)}
                       >
                       {triggering === s.id ? '...' : '\u26A1'}
                     </button>
                     </Tooltip>
-                    <Tooltip content="编辑">
+                    <Tooltip content={t('common.edit')}>
                       <button
                         className="sched-action-btn"
-                        aria-label="编辑计划"
+                        aria-label={t('schedules.actions.editAria')}
                         onClick={() => openEdit(s)}
                       >
                         &#9998;
                       </button>
                     </Tooltip>
                     {!s.is_builtin && (
-                      <Tooltip content="删除">
+                      <Tooltip content={t('common.delete')}>
                         <button
                           className="sched-action-btn danger"
-                          aria-label="删除计划"
+                          aria-label={t('schedules.actions.deleteAria')}
                           onClick={() => setDeleteTarget(s)}
                         >
                           &times;
@@ -1018,24 +1023,24 @@ export const ScheduleList: React.FC = () => {
                 {/* Stats row */}
                 <div className="sched-card-stats">
                   <div className="sched-stat">
-                    <span className="sched-stat-label">执行次数</span>
+                    <span className="sched-stat-label">{t('schedules.stats.executionCount')}</span>
                     <span className="sched-stat-value">{s.execution_count}</span>
                   </div>
                   <div className="sched-stat">
-                    <span className="sched-stat-label">上次触发</span>
+                    <span className="sched-stat-label">{t('schedules.stats.lastTriggered')}</span>
                     <span className="sched-stat-value">{relativeTime(s.last_triggered_at)}</span>
                   </div>
                   <div className="sched-stat">
-                    <span className="sched-stat-label">下次触发</span>
+                    <span className="sched-stat-label">{t('schedules.stats.nextTrigger')}</span>
                     <span className="sched-stat-value">
                       {s.enabled && s.next_trigger_at
-                        ? new Date(s.next_trigger_at).toLocaleString()
+                        ? formatDateTime(s.next_trigger_at)
                         : '--'}
                     </span>
                   </div>
                   {s.task_template ? (
                     <div className="sched-stat">
-                      <span className="sched-stat-label">指令</span>
+                      <span className="sched-stat-label">{t('schedules.stats.instruction')}</span>
                       <span className="sched-stat-value" style={{ fontSize: '0.75rem' }}>
                         {s.task_template.title.length > 30
                           ? s.task_template.title.slice(0, 30) + '...'
@@ -1047,7 +1052,7 @@ export const ScheduleList: React.FC = () => {
                     </div>
                   ) : s.script && (
                     <div className="sched-stat">
-                      <span className="sched-stat-label">脚本</span>
+                      <span className="sched-stat-label">{t('schedules.stats.script')}</span>
                       <span className="sched-stat-value mono" style={{ fontSize: '0.75rem' }}>
                         {s.script.source_sha256.slice(0, 12)} · {s.script.timeout_seconds}s · {formatScriptDeliveryLabel(s.script)}
                       </span>
@@ -1072,8 +1077,8 @@ export const ScheduleList: React.FC = () => {
       {/* Delete confirm */}
       <ConfirmModal
         open={!!deleteTarget}
-        title="删除计划"
-        message={`确定要删除「${deleteTarget?.name}」吗？此操作不可撤销。`}
+        title={t('schedules.deleteModal.title')}
+        message={t('schedules.deleteModal.message', { name: deleteTarget?.name })}
         confirmVariant="danger"
         loading={deleting}
         onConfirm={handleDelete}

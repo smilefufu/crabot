@@ -5,6 +5,8 @@
  */
 import React from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { Tooltip } from '../../components/Common/Tooltip'
 import type { ChatTaskSnapshot } from '../../types/chat'
 
@@ -15,29 +17,29 @@ import type { ChatTaskSnapshot } from '../../types/chat'
 function haltedPhrase(snapshot: ChatTaskSnapshot): string {
   const halt = snapshot.halt
   if (halt?.worker_self_report) {
-    return `已停止：自报${halt.worker_self_report.outcome === 'failed' ? '失败' : '完成'}（${halt.worker_self_report.summary}）`
+    return i18n.t(
+      halt.worker_self_report.outcome === 'failed'
+        ? 'chat:taskStatus.haltedSelfReportFailed'
+        : 'chat:taskStatus.haltedSelfReportCompleted',
+      { summary: halt.worker_self_report.summary },
+    )
   }
-  if (halt?.stop_unverified) return '已停止：停止未核验'
-  if (halt?.halt_reason === 'crashed') return '已停止：崩溃'
-  return '已停止：待处置'
+  if (halt?.stop_unverified) return i18n.t('chat:taskStatus.haltedUnverified')
+  if (halt?.halt_reason === 'crashed') return i18n.t('chat:taskStatus.haltedCrashed')
+  return i18n.t('chat:taskStatus.haltedDefault')
 }
 
-const STATUS_LABELS: Record<string, string> = {
-  pending: '排队中',
-  planning: '规划中',
-  executing: '执行中',
-  waiting: '等待中',
-  waiting_human: '等回复',
-  completed: '已完成',
-  failed: '失败',
-  cancelled: '已取消',
+const KNOWN_STATUSES = new Set([
+  'pending', 'planning', 'executing', 'waiting', 'waiting_human',
+  'completed', 'failed', 'cancelled',
   // protocol-agent-v3 §5.2(2026-08-31 状态机修正:4 态)
-  queued: '排队中',
-  running: '执行中',
-  halted: '已停止待处置',
-  closed: '已关闭',
+  'queued', 'running', 'halted', 'closed',
   // 旧值兼容(历史数据)
-  waiting_input: '等回复',
+  'waiting_input',
+])
+
+function getStatusLabel(status: string): string {
+  return KNOWN_STATUSES.has(status) ? i18n.t(`chat:taskStatus.labels.${status}`) : status
 }
 
 /** 运行中状态（显示 spinner） */
@@ -52,6 +54,7 @@ interface TaskStatusIconProps {
 }
 
 export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot }) => {
+  const { t } = useTranslation('chat')
   const navigate = useNavigate()
 
   const handleClick = (e: React.MouseEvent) => {
@@ -67,12 +70,18 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
       </div>
       {snapshot && (
         <div style={{ color: 'rgba(255,255,255,0.85)' }}>
-          状态：{snapshot.status === 'halted' ? haltedPhrase(snapshot) : STATUS_LABELS[snapshot.status] ?? snapshot.status}
+          {t('taskStatus.statusLabel', {
+            status: snapshot.status === 'halted' ? haltedPhrase(snapshot) : getStatusLabel(snapshot.status),
+          })}
         </div>
       )}
       {snapshot?.step && (
         <div style={{ color: 'rgba(255,255,255,0.75)', marginTop: 2 }}>
-          进度 {snapshot.step.index + 1}/{snapshot.step.total}：{snapshot.step.description}
+          {t('taskStatus.progress', {
+            current: snapshot.step.index + 1,
+            total: snapshot.step.total,
+            description: snapshot.step.description,
+          })}
         </div>
       )}
     </div>
@@ -101,7 +110,7 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
     icon = (
       <span
         style={{ fontSize: 14, lineHeight: 1, color: 'var(--warning)', userSelect: 'none' }}
-        aria-label="等待"
+        aria-label={t('taskStatus.aria.waiting')}
       >
         ⏸
       </span>
@@ -110,7 +119,7 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
     icon = (
       <span
         style={{ fontSize: 13, lineHeight: 1, color: 'var(--success)', fontWeight: 700, userSelect: 'none' }}
-        aria-label="已完成"
+        aria-label={t('taskStatus.aria.completed')}
       >
         ✓
       </span>
@@ -119,7 +128,7 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
     icon = (
       <span
         style={{ fontSize: 13, lineHeight: 1, color: 'var(--text-secondary)', fontWeight: 700, userSelect: 'none' }}
-        aria-label="已关闭"
+        aria-label={t('taskStatus.aria.closed')}
       >
         ■
       </span>
@@ -128,7 +137,7 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
     icon = (
       <span
         style={{ fontSize: 13, lineHeight: 1, color: 'var(--error)', fontWeight: 700, userSelect: 'none' }}
-        aria-label="失败"
+        aria-label={t('taskStatus.aria.failed')}
       >
         ✗
       </span>
@@ -162,7 +171,7 @@ export const TaskStatusIcon: React.FC<TaskStatusIconProps> = ({ taskId, snapshot
           flexShrink: 0,
         }}
         role="button"
-        aria-label={snapshot ? `任务：${snapshot.title}` : `任务 ${taskId.slice(0, 8)}`}
+        aria-label={snapshot ? t('taskStatus.aria.taskWithTitle', { title: snapshot.title }) : t('taskStatus.aria.taskWithId', { id: taskId.slice(0, 8) })}
       >
         {icon}
       </div>

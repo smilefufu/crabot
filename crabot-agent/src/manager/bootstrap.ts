@@ -220,6 +220,7 @@ export interface BootstrapDeps {
    * 缺省/空串 = 不装配该段。
    */
   readonly managerPersonality?: () => string | undefined
+  readonly locale?: () => import('crabot-shared').SupportedLocale | undefined
   readonly managerAdapter: () => LLMAdapter
   readonly managerModel: () => string
   /**
@@ -457,9 +458,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
         found?.worker.manager_key ?? SYSTEM_TASKS_MANAGER_KEY,
       )
       const title = found?.worker.task.title
+      const workerLabel = title ?? workerId
       deps.reportEpisodeFailure({
         target,
-        subject: `worker「${title ?? workerId}」的状态更新`,
+        subject: deps.locale?.() === 'en' ? `Status update for worker "${workerLabel}"` : `worker「${workerLabel}」的状态更新`,
         failure,
       })
     } catch (err) {
@@ -1337,10 +1339,12 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       const cached = principals.get(key)
       const dialogProfile = cached?.dialogProfile
       const adminPersonality = deps.managerPersonality?.()
+      const locale = deps.locale?.()
       return {
         ...(dialogProfile ? { dialogProfile } : {}),
         ...(cached?.principal.sessionType === 'group' ? { isGroup: true } : {}),
         ...(adminPersonality ? { adminPersonality } : {}),
+        ...(locale ? { locale } : {}),
       }
     },
   })

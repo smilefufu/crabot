@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 import { createPortal } from 'react-dom'
 
 type ModalSize = 'sm' | 'md' | 'lg' | 'xl' | 'full'
@@ -47,6 +48,7 @@ export const Modal: React.FC<ModalProps> = ({
   contentClassName = '',
   ariaLabel,
 }) => {
+  const { t } = useTranslation('common')
   const titleId = useId()
   const descId = useId()
   const contentRef = useRef<HTMLDivElement>(null)
@@ -153,7 +155,7 @@ export const Modal: React.FC<ModalProps> = ({
         {!hideCloseButton && (
           <button
             type="button"
-            aria-label="关闭"
+            aria-label={t('actions.close')}
             className="modal-close"
             onClick={onClose}
           >

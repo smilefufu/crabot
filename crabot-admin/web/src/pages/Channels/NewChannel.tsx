@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import i18n from '../../i18n'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Loading } from '../../components/Common/Loading'
 import { Button } from '../../components/Common/Button'
@@ -11,17 +13,18 @@ import './collaboration.css'
 
 function configurationActions(impl: ChannelImplementation) {
   const actions = (impl.onboarding_methods ?? []).map(method => ({
-    label: impl.id === 'channel-feishu' ? '扫码连接飞书' : method.name,
+    label: impl.id === 'channel-feishu' ? i18n.t('channels:newChannel.actions.scanFeishu') : method.name,
     to: `/channels/new/${encodeURIComponent(impl.id)}/${encodeURIComponent(method.id)}`,
   }))
   if (impl.id !== 'channel-feishu') actions.push({
-    label: impl.id === 'channel-voice' ? '设置语音协作' : '手动填写',
+    label: impl.id === 'channel-voice' ? i18n.t('channels:newChannel.actions.setupVoice') : i18n.t('channels:newChannel.actions.manualConfig'),
     to: impl.id === 'channel-voice' ? '/channels/new/voice' : `/channels/config?implementation_id=${encodeURIComponent(impl.id)}`,
   })
   return actions
 }
 
 export function NewChannel() {
+  const { t } = useTranslation('channels')
   const navigate = useNavigate()
   const [search] = useSearchParams()
   const requested = search.get('implementation_id')
@@ -90,7 +93,7 @@ export function NewChannel() {
       }
     } catch (failure) {
       if (mounted.current) {
-        setError(failure instanceof Error ? failure.message : '无法读取协作入口，请重试')
+        setError(failure instanceof Error ? failure.message : t('newChannel.loadFailed'))
       }
     } finally {
       if (mounted.current) setLoading(false)
@@ -118,10 +121,10 @@ export function NewChannel() {
         plugin => !plugin.installed && !impls.some(impl => impl.id === plugin.implementation_id),
       ).length
       if (unreadyCount > 0) setCatalogOpen(true)
-      setRefreshNotice(`已刷新官方平台目录（共 ${refreshed.items.length} 个官方插件）`)
+      setRefreshNotice(t('newChannel.refreshNotice', { count: refreshed.items.length }))
     } catch (failure) {
       if (mounted.current && refreshSeq.current === seq) {
-        setRefreshError(failure instanceof Error ? failure.message : '刷新目录失败，请重试')
+        setRefreshError(failure instanceof Error ? failure.message : t('newChannel.refreshFailed'))
       }
     } finally {
       if (mounted.current && refreshSeq.current === seq) setRefreshingCatalog(false)
@@ -137,23 +140,23 @@ export function NewChannel() {
       const { implementation } = await channelService.installPlugin(id)
       setPrepared(previous => ({ ...previous, [id]: implementation }))
     } catch (failure) {
-      setInstallErrors(previous => ({ ...previous, [id]: failure instanceof Error ? failure.message : '插件安装失败，请重试' }))
+      setInstallErrors(previous => ({ ...previous, [id]: failure instanceof Error ? failure.message : t('newChannel.installFailed') }))
     } finally {
       pending.current.delete(id)
       setInstalling(new Set(pending.current))
     }
   }
 
-  const actions = (impl: ChannelImplementation) => <div className="collaboration-actions" role="group" aria-label={`选择 ${impl.name} 的配置方式`}>
+  const actions = (impl: ChannelImplementation) => <div className="collaboration-actions" role="group" aria-label={t('newChannel.actions.groupAria', { name: impl.name })}>
     {configurationActions(impl).map((action, index) => <Button key={action.to} type="button" variant={index === 0 ? 'primary' : 'secondary'} onClick={() => navigate(action.to)}>{action.label}</Button>)}
   </div>
 
   const readyCard = (impl: ChannelImplementation) => {
     const meta = catalogMeta[impl.id]
-    return <section key={impl.id} aria-label={`${impl.name} 配置`} ref={impl.id === requested ? selected : undefined} tabIndex={impl.id === requested ? -1 : undefined} className={`collaboration-card${impl.id === requested ? ' collaboration-card--selected' : ''}`}>
+    return <section key={impl.id} aria-label={t('newChannel.card.configAria', { name: impl.name })} ref={impl.id === requested ? selected : undefined} tabIndex={impl.id === requested ? -1 : undefined} className={`collaboration-card${impl.id === requested ? ' collaboration-card--selected' : ''}`}>
       <h3>{impl.name}</h3>
       <p className="collaboration-description">{collaborationDescription(impl.platform, meta?.description)}</p>
-      <p className="collaboration-ready">插件已就绪，下一步设置账号</p>
+      <p className="collaboration-ready">{t('newChannel.card.readyHint')}</p>
       {actions(impl)}
     </section>
   }
@@ -163,18 +166,20 @@ export function NewChannel() {
     const impl = prepared[id]
     const busy = installing.has(id)
     const failed = installErrors[id]
-    let status = '接入前需要准备插件'
-    let label = id === 'channel-voice' ? '设置语音协作' : `接入${/^[A-Za-z]/.test(plugin.name) ? ' ' : ''}${plugin.name}`
+    let status = t('newChannel.card.needsPlugin')
+    let label = id === 'channel-voice'
+      ? t('newChannel.actions.setupVoice')
+      : t(/^[A-Za-z]/.test(plugin.name) ? 'newChannel.card.connectSpaced' : 'newChannel.card.connect', { name: plugin.name })
     let accessibleLabel = label
     if (busy) {
-      status = '正在安装所需插件，完成后继续设置'
-      label = '正在准备…'
-      accessibleLabel = `正在准备 ${plugin.name}`
+      status = t('newChannel.card.installing')
+      label = t('newChannel.card.preparing')
+      accessibleLabel = t('newChannel.card.preparingAria', { name: plugin.name })
     } else if (impl) {
-      status = '插件已就绪，下一步设置账号'
+      status = t('newChannel.card.readyHint')
     } else if (failed) {
-      label = '重试接入'
-      accessibleLabel = `重试接入 ${plugin.name}`
+      label = t('newChannel.card.retryConnect')
+      accessibleLabel = t('newChannel.card.retryConnectAria', { name: plugin.name })
     }
     return <article className="collaboration-card" key={id}>
       <h3>{plugin.name}</h3>
@@ -182,11 +187,11 @@ export function NewChannel() {
       <p className={impl ? 'collaboration-ready' : 'collaboration-muted'} role="status">{status}</p>
       {failed && <p role="alert" className="error-message">{failed}</p>}
       <div className="collaboration-actions">
-        {impl ? <Button type="button" aria-label={`继续设置 ${plugin.name}`} onClick={() => {
+        {impl ? <Button type="button" aria-label={t('newChannel.card.continueSetupAria', { name: plugin.name })} onClick={() => {
           const options = configurationActions(impl)
           if (options.length === 1) navigate(options[0].to)
           else setChoosing(id)
-        }}>继续设置 →</Button> : <Button type="button" variant="secondary" disabled={busy} aria-label={accessibleLabel} onClick={() => void install(id)}>
+        }}>{t('newChannel.card.continueSetup')}</Button> : <Button type="button" variant="secondary" disabled={busy} aria-label={accessibleLabel} onClick={() => void install(id)}>
           {label}
         </Button>}
       </div>
@@ -200,41 +205,41 @@ export function NewChannel() {
   const experimentalAvailable = plugins.filter(plugin => isExperimentalChannel(plugin))
 
   return <MainLayout><div className="collaboration-page">
-    <p className="collaboration-breadcrumb">协作入口 / 添加入口</p>
+    <p className="collaboration-breadcrumb">{t('newChannel.breadcrumb')}</p>
     <header className="collaboration-header">
       <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '1rem', flexWrap: 'wrap' }}>
         <div>
-          <h1>在哪里与 CRABOT 协作？</h1>
-          <p className="collaboration-description">连接你日常使用的平台，在熟悉的地方交流、处理任务。</p>
+          <h1>{t('newChannel.title')}</h1>
+          <p className="collaboration-description">{t('newChannel.subtitle')}</p>
         </div>
         {!loading && !error && (
           <Button type="button" variant="secondary" disabled={refreshingCatalog} onClick={() => void refreshCatalog()}>
-            {refreshingCatalog ? '刷新目录中…' : '刷新目录'}
+            {refreshingCatalog ? t('newChannel.refreshingCatalog') : t('newChannel.refreshCatalog')}
           </Button>
         )}
       </div>
       {refreshNotice && <p role="status" className="collaboration-muted">{refreshNotice}</p>}
       {refreshError && <p role="alert" className="error-message">{refreshError}</p>}
     </header>
-    {loading ? <Loading /> : error ? <div><p role="alert" className="error-message">{error}</p><Button variant="secondary" onClick={() => void load()}>重新加载</Button></div> : <>
-      {requested && !impls.some(impl => impl.id === requested) && <p role="status" className="collaboration-muted">指定的协作插件尚未就绪，请先选择平台完成接入。</p>}
-      {impls.length > 0 && <section aria-label="可直接设置的协作入口">
-        <h2>可直接设置</h2>
+    {loading ? <Loading /> : error ? <div><p role="alert" className="error-message">{error}</p><Button variant="secondary" onClick={() => void load()}>{t('newChannel.reload')}</Button></div> : <>
+      {requested && !impls.some(impl => impl.id === requested) && <p role="status" className="collaboration-muted">{t('newChannel.requestedNotReady')}</p>}
+      {impls.length > 0 && <section aria-label={t('newChannel.readySectionAria')}>
+        <h2>{t('newChannel.readySectionTitle')}</h2>
         <div className="collaboration-grid">{ready.map(readyCard)}</div>
         <ExperimentalChannels count={experimentalReady.length} initiallyOpen={experimentalReady.some(impl => impl.id === requested)}><div className="collaboration-grid">{experimentalReady.map(readyCard)}</div></ExperimentalChannels>
       </section>}
-      {impls.length === 0 && <p className="collaboration-muted">选择你常用的平台，准备插件后继续设置账号。</p>}
+      {impls.length === 0 && <p className="collaboration-muted">{t('newChannel.emptyImplsHint')}</p>}
       {plugins.length > 0 && <>
         <button type="button" className="btn btn-secondary collaboration-discover" aria-expanded={catalogOpen} aria-controls="collaboration-catalog" onClick={() => setCatalogOpen(!catalogOpen)}>
-          <span><strong>在其他平台上与 CRABOT 协作</strong><small>{catalogOpen ? '收起平台列表' : '选择平台，在这里完成接入和账号设置'}</small></span><span aria-hidden="true">{catalogOpen ? '⌃' : '⌄'}</span>
+          <span><strong>{t('newChannel.discoverTitle')}</strong><small>{catalogOpen ? t('newChannel.discoverCollapse') : t('newChannel.discoverExpand')}</small></span><span aria-hidden="true">{catalogOpen ? '⌃' : '⌄'}</span>
         </button>
-        {catalogOpen && <section id="collaboration-catalog" className="collaboration-catalog" aria-label="其他协作平台">
-          <p className="collaboration-muted">首次接入会安装所需插件，完成后继续设置账号。</p>
+        {catalogOpen && <section id="collaboration-catalog" className="collaboration-catalog" aria-label={t('newChannel.catalogSectionAria')}>
+          <p className="collaboration-muted">{t('newChannel.catalogHint')}</p>
           <div className="collaboration-grid">{available.map(pluginCard)}</div>
           <ExperimentalChannels count={experimentalAvailable.length}><div className="collaboration-grid">{experimentalAvailable.map(pluginCard)}</div></ExperimentalChannels>
         </section>}
       </>}
     </>}
-    <footer className="collaboration-footer"><p className="collaboration-muted">完成账号设置后，可在“协作入口”中查看连接状态、管理账号。</p><Button type="button" variant="secondary" onClick={() => navigate('/channels/config')}>← 返回协作入口</Button></footer>
+    <footer className="collaboration-footer"><p className="collaboration-muted">{t('newChannel.footerHint')}</p><Button type="button" variant="secondary" onClick={() => navigate('/channels/config')}>{t('newChannel.backToChannels')}</Button></footer>
   </div></MainLayout>
 }

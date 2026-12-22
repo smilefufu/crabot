@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { DesktopDirectorySelectionSchema, DesktopDiagnosticsSchema, DesktopHostStateSchema, WorkspaceIdSchema, z, type DesktopBridge } from 'crabot-client'
+import { DesktopDirectorySelectionSchema, DesktopDiagnosticsSchema, DesktopHostStateSchema, LocalePreferenceSchema, WorkspaceIdSchema, z, type DesktopBridge } from 'crabot-client'
 
 const stateCall = async (channel: string) => DesktopHostStateSchema.parse(await ipcRenderer.invoke(channel))
 const booleanCall = async (channel: string, value?: unknown) => z.boolean().parse(await ipcRenderer.invoke(channel, value))
@@ -25,5 +25,7 @@ const bridge: DesktopBridge = {
   selectWorkspaceDirectory: async () => DesktopDirectorySelectionSchema.parse(await ipcRenderer.invoke('desktop:select-workspace-directory')),
   getDiagnostics: async () => DesktopDiagnosticsSchema.parse(await ipcRenderer.invoke('desktop:diagnostics')),
   exportDiagnostics: id => booleanCall('desktop:export-diagnostics', z.uuid().parse(id)),
+  getLocale: async () => LocalePreferenceSchema.parse(await ipcRenderer.invoke('desktop:get-locale')),
+  setLocale: async locale => LocalePreferenceSchema.parse(await ipcRenderer.invoke('desktop:set-locale', LocalePreferenceSchema.parse(locale))),
 }
 contextBridge.exposeInMainWorld('crabotDesktop', Object.freeze(bridge))

@@ -1,0 +1,193 @@
+{
+  "loading": "Loading...",
+  "actions": {
+    "confirm": "Confirm",
+    "ok": "OK",
+    "cancel": "Cancel",
+    "close": "Close",
+    "processing": "Processing…",
+    "submitting": "Submitting…",
+    "copy": "Copy",
+    "open": "Open",
+    "recheck": "Recheck",
+    "recheckConfig": "Recheck configuration"
+  },
+  "toast": {
+    "regionLabel": "Notifications",
+    "closeLabel": "Dismiss notification"
+  },
+  "modelCapabilities": {
+    "ariaLabel": "Model capabilities",
+    "visionUnknown": "Vision support unknown",
+    "textAndImage": "Text + Vision",
+    "textOnly": "Text only",
+    "context": "Context {{value}}",
+    "contextUnknown": "Context window unknown"
+  },
+  "vendorLogo": {
+    "wordmarkLabel": "{{name}} mark"
+  },
+  "changePassword": {
+    "readError": "Unable to read browser password status. Close and try again.",
+    "minLength": "New password must be at least 4 characters",
+    "mismatch": "The two passwords do not match",
+    "browserSaved": "Browser access password saved",
+    "changedRelogin": "Password changed. Please sign in again with the new password",
+    "invalidOld": "Current password is incorrect",
+    "failed": "Failed to update password",
+    "browserTitle": "Browser Access Password",
+    "title": "Change Password",
+    "browserDescription": "Desktop does not require a password. Set a password here if you want to access CRABOT from a browser; changing an existing password requires verifying the current one.",
+    "description": "For account security, you will be signed out after changing your password. Please sign in again with the new password.",
+    "browserUrlLabel": "Local browser access URL",
+    "copyManual": "Please copy the URL manually",
+    "copySuccess": "Access URL copied",
+    "oldPassword": "Current Password",
+    "newPassword": "New Password",
+    "newPasswordPlaceholder": "At least 4 characters",
+    "confirmPassword": "Confirm New Password"
+  },
+  "configStatus": {
+    "readError": "Unable to read model configuration right now. Existing settings are preserved.",
+    "recheck": "Recheck configuration",
+    "incomplete": "Setup Incomplete",
+    "locate": "Go to setting",
+    "continueSetup": "Continue setting up model providers"
+  },
+  "executionProtection": {
+    "unavailable": "Unable to verify Execution Protection status for this instance right now.",
+    "sandboxNotReady": "The sandbox for this instance is not ready, so new tasks cannot start yet. Review the reason and administrator remediation steps.",
+    "viewReason": "View details",
+    "unverifiedSummary": "Execution Protection status cannot be verified right now",
+    "reverifyHint": "Open Execution Protection settings and select Re-verify to check the latest status.",
+    "openSettings": "Open Execution Protection settings"
+  },
+  "storagePermission": {
+    "authorizeExtra": "Allow extra directories",
+    "none": "No extra directories allowed",
+    "defaultWorkspaceHint": "; managed default workspace only: when file operations are enabled, tasks may access their own default directory.",
+    "mode": "Directory authorization mode",
+    "modeDirectory": "Specific directory",
+    "modeAll": "Allow all directories",
+    "extraPath": "Extra directory path",
+    "accessLevel": "Access level",
+    "accessRead": "Read-only",
+    "accessReadWrite": "Read & Write",
+    "allHint": "Allows all directories accessible to the current OS account; File and Shell toggles still apply separately."
+  },
+  "taskGoal": {
+    "ariaLabel": "Task objective",
+    "heading": "Task Objective (self-defined by agent)",
+    "statusLabel": "Status: ",
+    "status": {
+      "active": "Active",
+      "complete": "Complete",
+      "blocked": "Blocked",
+      "budget_limited": "Budget exhausted",
+      "cleared": "Cleared"
+    },
+    "tokenBudget": "Tokens: {{used}} / {{budget}}",
+    "tokenUsed": "Tokens used: {{used}}",
+    "acceptanceCriteria": "Acceptance Criteria ({{count}})",
+    "none": "(None)",
+    "auditHistory": "Audit History ({{total}})",
+    "auditHistoryTruncated": "Audit History ({{total}}, latest {{max}})",
+    "auditPass": "Passed",
+    "auditFail": "Failed ({{reason}})",
+    "reasonUnspecified": "reason not specified"
+  },
+  "bgStatus": {
+    "running": "Running",
+    "completed": "Completed",
+    "failed": "Failed",
+    "killed": "Stopped",
+    "stalled": "Stalled"
+  },
+  "backup": {
+    "exportFailed": "Export failed",
+    "parseFailed": "Failed to parse backup"
+  },
+  "computerUse": {
+    "status": {
+      "customBackend": "Using custom backend",
+      "disabled": "Disabled",
+      "managedDesktopRequired": "Managed desktop required",
+      "interactiveSessionRequired": "Graphical login session required",
+      "quarantined": "Temporarily unavailable, awaiting safe recovery",
+      "accessibilityMissing": "Accessibility permission required",
+      "screenRecordingMissing": "Screen Recording permission required",
+      "diagnosticsRechecking": "Re-checking desktop capabilities",
+      "diagnosticsChecking": "Checking desktop capabilities",
+      "diagnosticsFailed": "Desktop environment check failed",
+      "permissionsPending": "Checking system permissions",
+      "waitingPermissions": "Waiting for system authorization",
+      "verifyingCapture": "Verifying screen access",
+      "connecting": "Connecting desktop helper",
+      "cancelled": "Setup cancelled",
+      "captureFailed": "Screen access verification failed",
+      "captureUnverified": "Screen access not yet verified",
+      "ready": "Ready",
+      "notReady": "Desktop helper not ready"
+    },
+    "errors": {
+      "COMPUTER_USE_DISABLED": "Enable desktop control on the MCP page before starting setup.",
+      "COMPUTER_USE_CUSTOM_BACKEND": "A custom launch configuration is in use. Follow that backend's setup instructions.",
+      "COMPUTER_USE_MANAGED_DESKTOP_REQUIRED": "Ask an administrator to check this instance under Execution Protection and verify whether this release supports per-instance managed desktops.",
+      "COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED": "Sign in to a graphical desktop on the computer running CRABOT.",
+      "COMPUTER_USE_PLATFORM_UNSUPPORTED": "This operating system or processor does not yet support the desktop component.",
+      "COMPUTER_USE_RUNTIME_MISSING": "The desktop component is not fully installed. Install or upgrade CRABOT to repair it.",
+      "COMPUTER_USE_RUNTIME_INCOMPLETE": "Desktop component files are incomplete. Install or upgrade CRABOT to repair them.",
+      "COMPUTER_USE_RUNTIME_MISMATCH": "Desktop component version mismatch. Install or upgrade CRABOT to repair it.",
+      "COMPUTER_USE_RUNTIME_DAMAGED": "Desktop component file verification failed. Install or upgrade CRABOT to repair it.",
+      "COMPUTER_USE_RUNTIME_UNAVAILABLE": "The desktop component has not started yet. Complete setup, or check module status if it continues to fail.",
+      "COMPUTER_USE_APP_SIGNATURE_INVALID": "Desktop component signature verification failed. Install or upgrade CRABOT to repair it.",
+      "COMPUTER_USE_HELPER_IDENTITY_INVALID": "The application identity returned by the system does not match. Install or upgrade CRABOT to repair it.",
+      "COMPUTER_USE_HELPER_LAUNCH_FAILED": "Unable to launch the desktop component. Check the graphical login status on this computer.",
+      "COMPUTER_USE_HELPER_TIMEOUT": "System check timed out. You can restart setup.",
+      "COMPUTER_USE_HELPER_BUSY": "Another permission check is finishing. Please check again shortly.",
+      "COMPUTER_USE_PERMISSIONS_PENDING": "Checking system permissions. Please wait.",
+      "COMPUTER_USE_HELPER_STOP_UNCONFIRMED": "The previous check has not confirmed exit yet. Please check again shortly.",
+      "COMPUTER_USE_CAPTURE_FAILED": "The permission toggle is on, but screen access verification failed. Watch for a system confirmation prompt and try setup again.",
+      "COMPUTER_USE_AGENT_UNAVAILABLE": "CRABOT Agent is not available yet. Check module status or model configuration.",
+      "COMPUTER_USE_QUARANTINED": "Desktop control is still quarantined for safety. Setup will not replay actions or lift quarantine; verify actual state with a fresh observation.",
+      "COMPUTER_USE_NATIVE_CAPABILITY_UNAVAILABLE": "Native desktop capability check failed. Check the current graphical session and accessibility service.",
+      "COMPUTER_USE_AX_UNAVAILABLE": "Native UI control access failed. Make sure the desktop is unlocked and the accessibility service is responsive.",
+      "COMPUTER_USE_AX_TIMEOUT": "Native UI control access timed out; an app's accessibility service may be unresponsive. Try checking again shortly.",
+      "COMPUTER_USE_AX_BUSY": "Native UI control access is still waiting on an unfinished system check. Try checking again shortly.",
+      "COMPUTER_USE_SCREEN_CAPTURE_PREREQUISITE_FAILED": "Screen capture prerequisite check failed. Check the desktop session and graphics driver. This is not an actual screenshot verification result.",
+      "COMPUTER_USE_SESSION_UNAVAILABLE": "Native driver session check failed. Make sure this computer is signed in and the desktop is unlocked.",
+      "COMPUTER_USE_DIAGNOSTICS_PENDING": "Checking desktop capabilities. Results will appear here when finished.",
+      "COMPUTER_USE_DIAGNOSTICS_BUSY": "The desktop component is busy with another operation, so this check did not run. Please try again shortly.",
+      "COMPUTER_USE_DIAGNOSTICS_TIMEOUT": "Desktop capability check timed out; UI control and capture capabilities could not be confirmed. Please recheck.",
+      "COMPUTER_USE_DIAGNOSTICS_FAILED": "Unable to retrieve desktop capability check results. Recheck, or view module status if it continues to fail.",
+      "COMPUTER_USE_DIAGNOSTICS_INVALID": "The desktop component returned incomplete check results; capabilities cannot be confirmed yet. Please recheck.",
+      "COMPUTER_USE_SETUP_TIMEOUT": "The wait period ended. You can restart setup after granting system permissions.",
+      "COMPUTER_USE_SETUP_CANCELLED": "Setup was cancelled. Any system permissions already granted remain in place.",
+      "fallback": "The current check did not finish. Recheck, or view module status if it continues to fail."
+    }
+  },
+  "cliDomains": {
+    "provider": "Provider (Model Providers)",
+    "agent": "Agent (AI Instance)",
+    "mcp": "MCP (Tool Marketplace)",
+    "skill": "Skill",
+    "schedule": "Schedule",
+    "channel": "Channel",
+    "friend": "Contacts",
+    "permission": "Permission Templates",
+    "config": "Config (Global Settings)",
+    "undo": "Undo"
+  },
+  "toolCategories": {
+    "memory": "Memory Read/Write",
+    "messaging": "Messaging",
+    "task": "Task Management",
+    "mcp_skill": "MCP & Skills",
+    "file_io": "File Operations",
+    "browser": "Browser",
+    "shell": "Local Commands",
+    "remote_exec": "Remote Execution",
+    "desktop": "Desktop Control (Master DM only)"
+  },
+  "mcpSkillPermissionDescription": "Authorizes Workers to use MCP/Skills, and authorizes standard Managers to invoke all enabled non-desktop MCPs directly. Enabling an MCP server also trusts its tool metadata; this permission does not prompt on each call."
+}

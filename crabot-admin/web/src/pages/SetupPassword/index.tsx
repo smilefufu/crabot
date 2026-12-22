@@ -1,11 +1,14 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useAuth } from '../../contexts/AuthContext'
 import { authService } from '../../services/auth'
 import { useToast } from '../../contexts/ToastContext'
 import { Input } from '../../components/Common/Input'
 import { Button } from '../../components/Common/Button'
+import { LanguageSwitcher } from '../../components/Common/LanguageSwitcher'
 
 export const SetupPassword: React.FC = () => {
+  const { t } = useTranslation('welcome')
   const { logout } = useAuth()
   const toast = useToast()
   const [newPwd, setNewPwd] = useState('')
@@ -18,32 +21,35 @@ export const SetupPassword: React.FC = () => {
     setError('')
 
     if (newPwd.length < 4) {
-      setError('密码至少 4 位')
+      setError(t('setupPassword.minLength'))
       return
     }
     if (newPwd !== confirmPwd) {
-      setError('两次输入的密码不一致')
+      setError(t('setupPassword.mismatch'))
       return
     }
 
     setLoading(true)
     try {
       await authService.changePassword({ new_password: newPwd })
-      toast.success('密码修改成功，请用新密码重新登录')
+      toast.success(t('setupPassword.success'))
       logout()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '修改失败'
+      const msg = err instanceof Error ? err.message : t('setupPassword.failed')
       setError(msg)
       setLoading(false)
     }
   }
 
   return (
-    <div className="login-page">
+    <div className="login-page" style={{ position: 'relative' }}>
+      <div style={{ position: 'absolute', top: 16, right: 16, zIndex: 10 }}>
+        <LanguageSwitcher />
+      </div>
       <div className="login-container">
         <div className="login-brand">
-          <h1 className="login-title--cn">设置正式密码</h1>
-          <p className="login-subtitle--cn">您正在使用临时密码，请设置正式密码后再继续。</p>
+          <h1 className="login-title--cn">{t('setupPassword.title')}</h1>
+          <p className="login-subtitle--cn">{t('setupPassword.subtitle')}</p>
         </div>
 
         <div className="login-card">
@@ -52,9 +58,9 @@ export const SetupPassword: React.FC = () => {
 
             <Input
               type="password"
-              label="新密码"
+              label={t('setupPassword.newPasswordLabel')}
               autoComplete="new-password"
-              placeholder="至少 4 位"
+              placeholder={t('setupPassword.newPasswordPlaceholder')}
               value={newPwd}
               onChange={(e) => setNewPwd(e.target.value)}
               disabled={loading}
@@ -62,7 +68,7 @@ export const SetupPassword: React.FC = () => {
             />
             <Input
               type="password"
-              label="确认新密码"
+              label={t('setupPassword.confirmPasswordLabel')}
               autoComplete="new-password"
               value={confirmPwd}
               onChange={(e) => setConfirmPwd(e.target.value)}
@@ -76,7 +82,7 @@ export const SetupPassword: React.FC = () => {
               disabled={loading || !newPwd || !confirmPwd}
               className="setup-password__submit"
             >
-              {loading ? '提交中…' : '设置并继续'}
+              {loading ? t('setupPassword.submitting') : t('setupPassword.submit')}
             </Button>
 
             <Button
@@ -86,7 +92,7 @@ export const SetupPassword: React.FC = () => {
               disabled={loading}
               className="setup-password__logout"
             >
-              退出登录
+              {t('setupPassword.logout')}
             </Button>
           </form>
         </div>

@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import i18n from '../../i18n'
 import { channelService } from '../../services/channel'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Button } from '../../components/Common/Button'
@@ -16,27 +18,30 @@ import { useToast } from '../../contexts/ToastContext'
 import { VoiceConfigCard } from './VoiceConfigCard'
 
 const CHANNEL_ONBOARDING_STORAGE_KEY = 'crabot:channel-onboarding-dismissed:v1'
+const CLAIM_COMMAND = '/认主' // i18n-ignore protocol slash command
 
 const ChannelOnboardingCallout: React.FC<{ visible: boolean; onDismiss: () => void }> = ({
   visible,
   onDismiss,
 }) => {
+  const { t } = useTranslation('channels')
   if (!visible) return null
   return (
     <aside className="channel-onboarding" role="note">
-      <span className="channel-onboarding__eyebrow">下一步</span>
-      <h3 className="channel-onboarding__title">完成主人认证 (<code>/认主</code>)</h3>
+      <span className="channel-onboarding__eyebrow">{t('config.onboardingCallout.eyebrow')}</span>
+      <h3 className="channel-onboarding__title">
+        {t('config.onboardingCallout.titlePrefix')}<code>{CLAIM_COMMAND}</code>{t('config.onboardingCallout.titleSuffix')}
+      </h3>
       <p className="channel-onboarding__text">
-        新接入的协作入口启动后，需要在该平台的<strong>私聊</strong>或<strong>群聊</strong>中向 CRABOT 发送 <code>/认主</code>。
-        认证通过后你才会被识别为 Master，写命令、记忆与工具权限等才能正常使用。
+        {t('config.onboardingCallout.text1Prefix')}<strong>{t('config.onboardingCallout.text1Private')}</strong>{t('config.onboardingCallout.text1Middle')}<strong>{t('config.onboardingCallout.text1Group')}</strong>{t('config.onboardingCallout.text1BeforeCmd')}<code>{CLAIM_COMMAND}</code>{t('config.onboardingCallout.text1AfterCmd')}
       </p>
       <p className="channel-onboarding__text">
-        待审批的认主请求会出现在 <Link to="/dialog-objects">对话对象 → 申请队列</Link> 中。
+        {t('config.onboardingCallout.text2Prefix')}<Link to="/dialog-objects">{t('config.onboardingCallout.text2Link')}</Link>{t('config.onboardingCallout.text2Suffix')}
       </p>
       <div className="channel-onboarding__actions">
-        <Link to="/dialog-objects" className="channel-onboarding__cta">前往申请队列</Link>
+        <Link to="/dialog-objects" className="channel-onboarding__cta">{t('config.onboardingCallout.cta')}</Link>
         <button type="button" className="channel-onboarding__dismiss" onClick={onDismiss}>
-          我已了解
+          {t('config.onboardingCallout.dismiss')}
         </button>
       </div>
     </aside>
@@ -55,6 +60,7 @@ function SchemaField({ propKey, prop, value, required, onChange }: {
   required: boolean
   onChange: (key: string, value: string) => void
 }) {
+  const { t } = useTranslation('channels')
   const inputType = prop.format === 'password' ? 'password' : 'text'
   const isReadOnly = prop.readOnly === true
   const isBoolean = prop.type === 'boolean'
@@ -66,7 +72,7 @@ function SchemaField({ propKey, prop, value, required, onChange }: {
       <label className="form-label schema-field__label">
         {prop.title ?? propKey}
         {required && <span className="schema-field__required">*</span>}
-        {isReadOnly && <span className="schema-field__readonly">（只读）</span>}
+        {isReadOnly && <span className="schema-field__readonly">{t('config.schema.readOnly')}</span>}
       </label>
       {prop.description && (
         <p className="schema-field__desc">{prop.description}</p>
@@ -78,7 +84,7 @@ function SchemaField({ propKey, prop, value, required, onChange }: {
           onChange={(e) => onChange(propKey, e.target.value)}
           disabled={isReadOnly}
         >
-          {!required && <option value="">（未设置）</option>}
+          {!required && <option value="">{t('config.schema.unset')}</option>}
           {prop.enum.map((v, i) => {
             const label = prop.enum_titles?.[i] ?? String(v)
             return (
@@ -99,7 +105,7 @@ function SchemaField({ propKey, prop, value, required, onChange }: {
             <span className="toggle-track" />
           </label>
           <span className={`schema-field__bool-label${checked ? ' schema-field__bool-label--on' : ''}`}>
-            {checked ? '已启用' : '已禁用'}
+            {checked ? t('config.schema.enabled') : t('config.schema.disabled')}
           </span>
         </div>
       ) : (
@@ -122,12 +128,13 @@ function SchemaForm({ schema, values, onChange }: {
   values: Record<string, string>
   onChange: (key: string, value: string) => void
 }) {
+  const { t } = useTranslation('channels')
   const properties = schema.properties ?? {}
   const requiredSet = new Set(schema.required ?? [])
   const entries = Object.entries(properties).filter(([, prop]) => prop['x-ui-hidden'] !== true)
 
   if (entries.length === 0) {
-    return <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>该模块无配置项</p>
+    return <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>{t('config.schema.empty')}</p>
   }
 
   return (
@@ -152,19 +159,19 @@ function SchemaForm({ schema, values, onChange }: {
 
 function getStatusInfo(status?: string) {
   switch (status) {
-    case 'running':  return { label: '已启动', cls: 'badge-success', dotCls: 'status-dot-running' }
-    case 'starting': return { label: '启动中', cls: 'badge-warning', dotCls: 'status-dot-pending' }
-    case 'stopping': return { label: '停止中', cls: 'badge-warning', dotCls: 'status-dot-pending' }
-    case 'failed':   return { label: '失败',   cls: 'badge-error',   dotCls: 'status-dot-error' }
-    default:         return { label: '已停止', cls: 'badge-secondary', dotCls: 'status-dot-stopped' }
+    case 'running':  return { label: i18n.t('channels:config.status.running'), cls: 'badge-success', dotCls: 'status-dot-running' }
+    case 'starting': return { label: i18n.t('channels:config.status.starting'), cls: 'badge-warning', dotCls: 'status-dot-pending' }
+    case 'stopping': return { label: i18n.t('channels:config.status.stopping'), cls: 'badge-warning', dotCls: 'status-dot-pending' }
+    case 'failed':   return { label: i18n.t('channels:config.status.failed'),   cls: 'badge-error',   dotCls: 'status-dot-error' }
+    default:         return { label: i18n.t('channels:config.status.stopped'), cls: 'badge-secondary', dotCls: 'status-dot-stopped' }
   }
 }
 
 function getConnectionInfo(connected?: boolean) {
   if (connected === undefined) return null
   return connected
-    ? { label: '已连接', cls: 'badge-success' }
-    : { label: '未连接', cls: 'badge-warning' }
+    ? { label: i18n.t('channels:config.status.connected'), cls: 'badge-success' }
+    : { label: i18n.t('channels:config.status.disconnected'), cls: 'badge-warning' }
 }
 
 function setNestedValue(obj: any, path: string, value: any): any {
@@ -230,6 +237,7 @@ function hasRuntimePathMapping(schema?: JsonSchema): boolean {
 // ============================================================================
 
 export const ChannelConfig: React.FC = () => {
+  const { t } = useTranslation('channels')
   const toast = useToast()
   const navigate = useNavigate()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -347,7 +355,7 @@ export const ChannelConfig: React.FC = () => {
       // 异步拉取运行中实例的健康状态
       fetchHealthForRunning(response.items)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败')
+      setError(err instanceof Error ? err.message : t('config.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -391,12 +399,15 @@ export const ChannelConfig: React.FC = () => {
       const result = await channelService.upgradePlugin(item.implementation_id)
       setUpgradablePlugins((prev) => prev.filter((p) => p.implementation_id !== item.implementation_id))
       const notice = result.restarted_instances.length > 0
-        ? `已升级至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
-        : `已升级至 v${result.implementation.version}`
+        ? t('config.upgrade.successWithRestart', {
+            version: result.implementation.version,
+            instances: result.restarted_instances.join(t('config.upgrade.instanceSeparator')),
+          })
+        : t('config.upgrade.success', { version: result.implementation.version })
       toast.success(notice)
       await Promise.all([loadImplementations(), loadInstances()])
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '插件升级失败，请重试')
+      toast.error(err instanceof Error ? err.message : t('config.upgrade.failed'))
       await Promise.all([loadImplementations(), loadInstances()])
     } finally {
       setUpgradingPluginId(null)
@@ -429,12 +440,12 @@ export const ChannelConfig: React.FC = () => {
       setConfig(result.config)
       setEditingConfig(result.config)
       if (result.requires_restart) {
-        toast.info('配置已更新，需要重启模块才能生效')
+        toast.info(t('config.toast.runtimeUpdatedRestart'))
       } else {
-        toast.success('配置已更新并立即生效')
+        toast.success(t('config.toast.runtimeUpdatedImmediate'))
       }
     } catch (err) {
-      toast.error(`保存失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.saveFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     } finally {
       setSaving(false)
     }
@@ -462,9 +473,9 @@ export const ChannelConfig: React.FC = () => {
       setSaving(true)
       await channelService.saveLocalConfig(selectedInstanceId, editingLocalConfig)
       setLocalConfig(editingLocalConfig)
-      toast.success('配置已保存，启动模块后生效')
+      toast.success(t('config.toast.localSaved'))
     } catch (err) {
-      toast.error(`保存失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.saveFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     } finally {
       setSaving(false)
     }
@@ -497,10 +508,10 @@ export const ChannelConfig: React.FC = () => {
   const handleStart = async (instanceId: string) => {
     try {
       await channelService.startInstance(instanceId)
-      toast.success('协作入口已启动')
+      toast.success(t('config.toast.started'))
       loadInstances()
     } catch (err) {
-      toast.error(`启动失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.startFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     }
   }
 
@@ -508,11 +519,11 @@ export const ChannelConfig: React.FC = () => {
     try {
       const result = await channelService.stopInstance(instanceId)
       if (result.status === 'stopped') {
-        toast.success('协作入口已停止')
+        toast.success(t('config.toast.stopped'))
       } else if (['running', 'starting', 'stopping'].includes(result.status)) {
-        toast.info('停止请求已受理，正在等待进程退出')
+        toast.info(t('config.toast.stopPending'))
       } else {
-        toast.error('尚未确认协作入口停止，请检查模块状态')
+        toast.error(t('config.toast.stopUnconfirmed'))
       }
       setHealthMap((prev) => {
         const next = { ...prev }
@@ -521,25 +532,25 @@ export const ChannelConfig: React.FC = () => {
       })
       loadInstances()
     } catch (err) {
-      toast.error(`停止失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.stopFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     }
   }
 
   const handleRestart = async (instanceId: string) => {
     try {
       await channelService.restartInstance(instanceId)
-      toast.success('协作入口已重启')
+      toast.success(t('config.toast.restarted'))
       loadInstances()
     } catch (err) {
-      toast.error(`重启失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.restartFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     }
   }
 
   const handleDelete = async (instance: ChannelInstance) => {
-    if (!window.confirm(`确认删除协作入口 "${instance.name}"？此操作不可恢复。`)) return
+    if (!window.confirm(t('config.toast.deleteConfirm', { name: instance.name }))) return
     try {
       await channelService.deleteInstance(instance.id)
-      toast.success('协作入口已删除')
+      toast.success(t('config.toast.deleted'))
       if (selectedInstanceId === instance.id) {
         setSelectedInstanceId(null)
         setConfig(null)
@@ -547,17 +558,17 @@ export const ChannelConfig: React.FC = () => {
       }
       loadInstances()
     } catch (err) {
-      toast.error(`删除失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.deleteFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     }
   }
 
   const handleToggleAutoStart = async (instance: ChannelInstance) => {
     try {
       await channelService.updateInstance(instance.id, { auto_start: !instance.auto_start })
-      toast.success(instance.auto_start ? '已关闭自动启动' : '已开启自动启动')
+      toast.success(instance.auto_start ? t('config.toast.autoStartDisabled') : t('config.toast.autoStartEnabled'))
       loadInstances()
     } catch (err) {
-      toast.error(`更新失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.toast.updateFailed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     }
   }
 
@@ -578,7 +589,7 @@ export const ChannelConfig: React.FC = () => {
 
   const handleCreate = async () => {
     if (!createName.trim()) {
-      toast.error('请填写入口名称')
+      toast.error(t('config.create.nameRequired'))
       return
     }
     // 校验 config_schema 的 required 字段
@@ -588,7 +599,7 @@ export const ChannelConfig: React.FC = () => {
       for (const key of schema.required) {
         if (!createEnv[key]?.trim()) {
           const label = schema.properties?.[key]?.title ?? key
-          toast.error(`请填写 ${label}`)
+          toast.error(t('config.create.fieldRequired', { label }))
           return
         }
       }
@@ -605,7 +616,7 @@ export const ChannelConfig: React.FC = () => {
         ...(Object.keys(envToSave).length > 0 && { env: envToSave }),
         auto_start: false,
       })
-      toast.success('协作入口已创建。启动后请在该平台向 CRABOT 发送 /认主 完成主人认证')
+      toast.success(t('config.create.success', { command: CLAIM_COMMAND }))
       setShowCreateForm(false)
       setCreateName('')
       setCreatePlatform('')
@@ -617,7 +628,7 @@ export const ChannelConfig: React.FC = () => {
       setOnboardingDismissed(false)
       loadInstances()
     } catch (err) {
-      toast.error(`创建失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('config.create.failed', { error: err instanceof Error ? err.message : t('config.unknownError') }))
     } finally {
       setCreating(false)
     }
@@ -638,15 +649,15 @@ export const ChannelConfig: React.FC = () => {
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: '1.75rem' }}>
           <div>
             <h1 style={{ fontFamily: 'var(--font-display)', fontSize: '1.375rem', fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '0.02em' }}>
-              协作入口
+              {t('config.pageTitle')}
             </h1>
             <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)', marginTop: '0.25rem' }}>
-              在你熟悉的平台上与 CRABOT 交流、处理任务
+              {t('config.pageSubtitle')}
             </p>
           </div>
           <div style={{ display: 'flex', gap: '0.625rem' }}>
             <Button variant="primary" onClick={() => navigate('/channels/new')}>
-              + 添加协作入口
+              {t('config.addButton')}
             </Button>
           </div>
         </div>
@@ -654,7 +665,7 @@ export const ChannelConfig: React.FC = () => {
         {error && <div className="error-message">{error}</div>}
 
         {upgradablePlugins.length > 0 && (
-          <section aria-label="协作插件可升级提示" style={{ display: 'grid', gap: '0.5rem', marginBottom: '1rem' }}>
+          <section aria-label={t('config.upgrade.sectionAria')} style={{ display: 'grid', gap: '0.5rem', marginBottom: '1rem' }}>
             {upgradablePlugins.map((item) => {
               const pluginName = implementations.find((impl) => impl.id === item.implementation_id)?.name ?? item.implementation_id
               const busy = upgradingPluginId === item.implementation_id
@@ -666,7 +677,7 @@ export const ChannelConfig: React.FC = () => {
                   style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem', flexWrap: 'wrap', padding: '0.75rem 1rem', borderColor: 'var(--accent)' }}
                 >
                   <span style={{ fontSize: '0.875rem', color: 'var(--text-primary)' }}>
-                    <strong>{pluginName}</strong> 插件有新版本 <code>v{item.latest_compatible_version}</code>（当前 <code>v{item.installed_version}</code>）
+                    <strong>{pluginName}</strong>{t('config.upgrade.bannerPrefix')}<code>v{item.latest_compatible_version}</code>{t('config.upgrade.bannerCurrentOpen')}<code>v{item.installed_version}</code>{t('config.upgrade.bannerCurrentClose')}
                   </span>
                   <Button
                     type="button"
@@ -674,7 +685,7 @@ export const ChannelConfig: React.FC = () => {
                     disabled={Boolean(upgradingPluginId)}
                     onClick={() => void handleUpgradePlugin(item)}
                   >
-                    {busy ? '升级中…' : `升级到 v${item.latest_compatible_version}`}
+                    {busy ? t('config.upgrade.upgrading') : t('config.upgrade.button', { version: item.latest_compatible_version })}
                   </Button>
                 </div>
               )
@@ -690,11 +701,11 @@ export const ChannelConfig: React.FC = () => {
         {/* Create Form */}
         {showCreateForm && (
           <div className="channel-create-panel">
-            <h2 className="channel-create-panel__title">{selectedImpl?.id === 'channel-voice' ? '新建语音协作入口' : '新建协作入口'}</h2>
-            {selectedImpl?.id === 'channel-voice' && <p className="schema-field__desc">先填写协作入口名称并创建实例；启动后展开“配置”，生成一次性配对二维码，再用 Android App 扫码并核对两端配对码。</p>}
+            <h2 className="channel-create-panel__title">{selectedImpl?.id === 'channel-voice' ? t('config.create.titleVoice') : t('config.create.titleDefault')}</h2>
+            {selectedImpl?.id === 'channel-voice' && <p className="schema-field__desc">{t('config.create.voiceHint')}</p>}
             <div className="channel-create-grid">
               <div className="form-group form-group--flush">
-                <label className="form-label">实现（Implementation）</label>
+                <label className="form-label">{t('config.create.implementationLabel')}</label>
                 <select className="select" value={createImplId} onChange={(e) => handleImplChange(e.target.value)}>
                   {implementations.filter((impl) => impl.id !== 'channel-feishu').map((impl) => (
                     <option key={impl.id} value={impl.id}>{impl.name} ({impl.id})</option>
@@ -702,17 +713,17 @@ export const ChannelConfig: React.FC = () => {
                 </select>
               </div>
               <div className="form-group form-group--flush">
-                <label className="form-label">入口名称</label>
-                <input className="input" type="text" value={createName} onChange={(e) => setCreateName(e.target.value)} placeholder={selectedImpl?.id === 'channel-voice' ? '如：手机语音' : '如：飞书工作群'} />
+                <label className="form-label">{t('config.create.nameLabel')}</label>
+                <input className="input" type="text" value={createName} onChange={(e) => setCreateName(e.target.value)} placeholder={selectedImpl?.id === 'channel-voice' ? t('config.create.namePlaceholderVoice') : t('config.create.namePlaceholderDefault')} />
               </div>
               <div className="form-group form-group--flush">
-                <label className="form-label">平台</label>
+                <label className="form-label">{t('config.create.platformLabel')}</label>
                 <input
                   className="input"
                   type="text"
                   value={createPlatform}
                   onChange={(e) => setCreatePlatform(e.target.value)}
-                  placeholder="如：feishu、wechat、telegram"
+                  placeholder={t('config.create.platformPlaceholder')}
                   disabled={selectedImpl?.platform !== '*'}
                 />
               </div>
@@ -720,7 +731,7 @@ export const ChannelConfig: React.FC = () => {
 
             {createSchema && Object.keys(createSchema.properties ?? {}).length > 0 && (
               <div className="channel-create-panel__schema">
-                <p className="channel-create-panel__schema-label">模块配置</p>
+                <p className="channel-create-panel__schema-label">{t('config.create.moduleConfigLabel')}</p>
                 <SchemaForm
                   schema={createSchema}
                   values={createEnv}
@@ -730,9 +741,9 @@ export const ChannelConfig: React.FC = () => {
             )}
 
             <div className="channel-create-panel__actions">
-              <Button variant="secondary" onClick={() => setShowCreateForm(false)}>取消</Button>
+              <Button variant="secondary" onClick={() => setShowCreateForm(false)}>{t('config.create.cancel')}</Button>
               <Button variant="primary" onClick={handleCreate} disabled={creating}>
-                {creating ? '创建中…' : '创建协作入口'}
+                {creating ? t('config.create.creating') : t('config.create.submit')}
               </Button>
             </div>
           </div>
@@ -743,12 +754,12 @@ export const ChannelConfig: React.FC = () => {
           {instances.length === 0 ? (
             <div className="channel-empty-state">
               <div className="channel-empty-icon">⬡</div>
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9375rem', fontWeight: 500 }}>暂无协作入口</p>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.9375rem', fontWeight: 500 }}>{t('config.empty.title')}</p>
               <p style={{ color: 'var(--text-muted)', fontSize: '0.8125rem', marginTop: '0.375rem' }}>
-                添加一个协作入口，在日常使用的平台上与 CRABOT 协作
+                {t('config.empty.subtitle')}
               </p>
               <p style={{ color: 'var(--text-muted)', fontSize: '0.75rem', marginTop: '0.875rem', maxWidth: '420px', lineHeight: 1.55 }}>
-                创建并启动协作入口后，记得在该平台向 CRABOT 发送 <code>/认主</code> 完成主人认证——这是写命令、记忆与工具权限生效的前提。
+                {t('config.empty.hintPrefix')}<code>{CLAIM_COMMAND}</code>{t('config.empty.hintSuffix')}
               </p>
             </div>
           ) : (
@@ -779,7 +790,7 @@ export const ChannelConfig: React.FC = () => {
                         <span className={`badge ${statusInfo.cls}`}>
                           {statusInfo.label}
                         </span>
-                        {instance.voice_setup?.status === 'draft' && <span className="badge badge-secondary">待完成创建</span>}
+                        {instance.voice_setup?.status === 'draft' && <span className="badge badge-secondary">{t('config.status.draft')}</span>}
                         {connInfo && (
                           <span className={`badge ${connInfo.cls}`}>
                             {connInfo.label}
@@ -796,7 +807,7 @@ export const ChannelConfig: React.FC = () => {
                           <span className="toggle-track" />
                         </label>
                         <span style={{ fontSize: '0.75rem', color: instance.auto_start ? 'var(--text-secondary)' : 'var(--text-muted)' }}>
-                          自动启动
+                          {t('config.item.autoStart')}
                         </span>
                       </div>
                     </div>
@@ -805,21 +816,21 @@ export const ChannelConfig: React.FC = () => {
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0, paddingTop: '0.125rem' }}>
                       {isRunning ? (
                         <>
-                          <Button variant="secondary" onClick={() => handleRestart(instance.id)}>重启</Button>
-                          <Button variant="danger" onClick={() => handleStop(instance.id)}>停止</Button>
+                          <Button variant="secondary" onClick={() => handleRestart(instance.id)}>{t('config.item.restart')}</Button>
+                          <Button variant="danger" onClick={() => handleStop(instance.id)}>{t('config.item.stop')}</Button>
                         </>
                       ) : (
                         <>
-                          <Button variant="primary" onClick={() => handleStart(instance.id)}>启动</Button>
-                          <Button variant="danger" onClick={() => handleDelete(instance)}>删除</Button>
+                          <Button variant="primary" onClick={() => handleStart(instance.id)}>{t('config.item.start')}</Button>
+                          <Button variant="danger" onClick={() => handleDelete(instance)}>{t('config.item.delete')}</Button>
                         </>
                       )}
-                      {instance.implementation_id === 'channel-voice' && instance.voice_setup?.status !== 'complete' && <Button variant="secondary" onClick={() => navigate(`/channels/new/voice?instance_id=${encodeURIComponent(instance.id)}`)}>{instance.voice_setup?.status === 'draft' ? '继续配置' : '进入创建向导'}</Button>}
+                      {instance.implementation_id === 'channel-voice' && instance.voice_setup?.status !== 'complete' && <Button variant="secondary" onClick={() => navigate(`/channels/new/voice?instance_id=${encodeURIComponent(instance.id)}`)}>{instance.voice_setup?.status === 'draft' ? t('config.item.continueConfig') : t('config.item.openWizard')}</Button>}
                       <button
                         className={`btn channel-config-toggle ${isSelected ? 'channel-config-toggle--active' : ''}`}
                         onClick={() => handleSelectInstance(instance.id)}
                       >
-                        配置
+                        {t('config.item.configToggle')}
                         <span className="channel-config-toggle-arrow">{isSelected ? '▲' : '▼'}</span>
                       </button>
                     </div>
@@ -908,9 +919,9 @@ export const ChannelConfig: React.FC = () => {
                             </div>
                           )}
                           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.625rem', marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
-                            <Button variant="secondary" onClick={() => setEditingConfig(config)}>重置</Button>
+                            <Button variant="secondary" onClick={() => setEditingConfig(config)}>{t('config.item.reset')}</Button>
                             <Button variant="primary" onClick={handleSaveRuntimeConfig} disabled={saving}>
-                              {saving ? '保存中...' : '保存配置'}
+                              {saving ? t('config.item.saving') : t('config.item.save')}
                             </Button>
                           </div>
                         </>
@@ -918,7 +929,7 @@ export const ChannelConfig: React.FC = () => {
                         <>
                           {/* 模块未运行：根据 config_schema 编辑启动配置 */}
                           <p style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginBottom: '1rem' }}>
-                            模块未运行 — 编辑启动配置
+                            {t('config.item.stoppedEditHint')}
                           </p>
                           <SchemaForm
                             schema={schema}
@@ -926,15 +937,15 @@ export const ChannelConfig: React.FC = () => {
                             onChange={(key, value) => setEditingLocalConfig((prev) => ({ ...prev, [key]: value }))}
                           />
                           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.625rem', marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid var(--border)' }}>
-                            <Button variant="secondary" onClick={() => setEditingLocalConfig(localConfig)}>重置</Button>
+                            <Button variant="secondary" onClick={() => setEditingLocalConfig(localConfig)}>{t('config.item.reset')}</Button>
                             <Button variant="primary" onClick={handleSaveLocalConfig} disabled={saving}>
-                              {saving ? '保存中...' : '保存配置'}
+                              {saving ? t('config.item.saving') : t('config.item.save')}
                             </Button>
                           </div>
                         </>
                       ) : (
                         <p style={{ fontSize: '0.8125rem', color: 'var(--text-muted)' }}>
-                          协作插件未运行，无法读取配置。请先启动模块。
+                          {t('config.item.notRunningUnavailable')}
                         </p>
                       )}
                     </div>

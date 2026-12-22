@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { memoryV2Service, type ObservationPendingItem } from '../../../../services/memoryV2'
 import { Tooltip } from '../../../../components/Common/Tooltip'
-
-const TYPE_LABEL: Record<string, string> = { fact: '事实', lesson: '经验', concept: '概念' }
 
 function daysLeft(promotedAt: string, windowDays: number, now: Date = new Date()): number {
   const start = new Date(promotedAt).getTime()
@@ -12,6 +11,7 @@ function daysLeft(promotedAt: string, windowDays: number, now: Date = new Date()
 }
 
 export const ObservationPendingPanel: React.FC = () => {
+  const { t } = useTranslation('memory')
   const [items, setItems] = useState<ObservationPendingItem[]>([])
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
@@ -44,15 +44,15 @@ export const ObservationPendingPanel: React.FC = () => {
   }
 
   async function drop(id: string) {
-    if (!confirm('确认删除？将进入回收站。')) return
+    if (!confirm(t('observation.confirmDelete'))) return
     setBusyId(id)
     try { await memoryV2Service.deleteEntry(id); await refresh() }
     finally { setBusyId(null) }
   }
 
-  if (loading) return <div className="mem-observation-panel__state">加载中…</div>
+  if (loading) return <div className="mem-observation-panel__state">{t('common.loading')}</div>
   if (err) return <div className="mem-observation-panel__state mem-observation-panel__state--error">{err}</div>
-  if (items.length === 0) return <div className="mem-observation-panel__state">暂无观察期记忆</div>
+  if (items.length === 0) return <div className="mem-observation-panel__state">{t('observation.empty')}</div>
 
   return (
     <div className="mem-observation-panel">
@@ -64,16 +64,19 @@ export const ObservationPendingPanel: React.FC = () => {
             <div>
               <div className="mem-observation-card__brief">{item.brief}</div>
               <div className="mem-observation-card__meta">
-                <span>{TYPE_LABEL[item.type] ?? item.type}</span>
+                <span>{t(`types.${item.type}`, { defaultValue: item.type })}</span>
                 <span aria-hidden="true">·</span>
-                <span>观察期剩余 <em>{left}</em> 天 / 共 {item.observation_window_days} 天</span>
+                <span>
+                  {t('observation.remainingPrefix')} <em>{left}</em>{' '}
+                  {t('observation.remainingMiddle', { total: item.observation_window_days })}
+                </span>
                 <span aria-hidden="true">·</span>
-                <Tooltip content="用户在引用此记忆的任务上累计表达正向态度（pass）次数；strong_pass 计 2 次">
-                  <span>正反馈 <em>{item.observation_pass_count ?? 0}</em></span>
+                <Tooltip content={t('observation.passTooltip')}>
+                  <span>{t('observation.passLabel')} <em>{item.observation_pass_count ?? 0}</em></span>
                 </Tooltip>
                 <span aria-hidden="true">·</span>
-                <Tooltip content="用户在引用此记忆的任务上累计表达负向态度（fail）次数；strong_fail 计 2 次">
-                  <span>负反馈 <em>{item.observation_fail_count ?? 0}</em></span>
+                <Tooltip content={t('observation.failTooltip')}>
+                  <span>{t('observation.failLabel')} <em>{item.observation_fail_count ?? 0}</em></span>
                 </Tooltip>
               </div>
             </div>
@@ -83,19 +86,19 @@ export const ObservationPendingPanel: React.FC = () => {
                 disabled={busy}
                 className="mem-observation-card__btn mem-observation-card__btn--pass"
                 onClick={() => markPass(item.id)}
-              >标记通过</button>
+              >{t('observation.markPass')}</button>
               <button
                 type="button"
                 disabled={busy}
                 className="mem-observation-card__btn"
                 onClick={() => extend(item.id)}
-              >延长观察</button>
+              >{t('observation.extend')}</button>
               <button
                 type="button"
                 disabled={busy}
                 className="mem-observation-card__btn mem-observation-card__btn--drop"
                 onClick={() => drop(item.id)}
-              >删除</button>
+              >{t('common.delete')}</button>
             </div>
           </div>
         )

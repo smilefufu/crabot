@@ -1,6 +1,7 @@
 import { storagePermissionFromFields } from '../../../components/storage-permission-form'
 import { StoragePermissionEditor } from '../../../components/StoragePermissionEditor'
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import { Button } from '../../../components/Common/Button'
 import { Card } from '../../../components/Common/Card'
 import { Input } from '../../../components/Common/Input'
@@ -83,11 +84,12 @@ const PermissionSwitchRow: React.FC<{
   checked: boolean
   onChange: (cat: ToolCategory, checked: boolean) => void
 }> = ({ label, category, checked, onChange }) => {
+  const { t } = useTranslation('social')
   return (
     <label className="session-permission-switch-row" title={category in TOOL_ENTRY_EXPLANATIONS ? TOOL_ENTRY_EXPLANATIONS[category as keyof typeof TOOL_ENTRY_EXPLANATIONS] : undefined}>
       <span className="session-permission-switch-value">
         <span>{label}</span>
-        <span>{checked ? '开启' : '关闭'}</span>
+        <span>{checked ? t('friend.switchOn') : t('friend.switchOff')}</span>
       </span>
       <span className="toggle-switch">
         <input
@@ -142,10 +144,12 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
   onConfirmUnlink,
   onInitializeFromTemplate,
 }) => {
+  const { t } = useTranslation('social')
+
   if (!friend) {
     return (
-      <Card title="好友详情">
-        <div style={{ color: 'var(--text-secondary)' }}>请选择一个对象</div>
+      <Card title={t('friend.cardTitle')}>
+        <div style={{ color: 'var(--text-secondary)' }}>{t('friend.selectPrompt')}</div>
       </Card>
     )
   }
@@ -163,59 +167,59 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
   const memorySummary = summarizeFriendMemoryScopes(friend.id, friendMemoryMode === 'empty' ? [] : parsedMemoryScopes)
 
   return (
-    <Card title="好友详情">
+    <Card title={t('friend.cardTitle')}>
       <div style={{ display: 'grid', gap: '1rem' }}>
         <div style={{ display: 'grid', gap: '0.75rem' }}>
           <Input
-            label="显示名称"
-            aria-label="显示名称"
+            label={t('friend.displayNameLabel')}
+            aria-label={t('friend.displayNameLabel')}
             value={editName}
             onChange={(event) => onEditNameChange(event.target.value)}
           />
           <label style={{ display: 'grid', gap: '0.35rem' }}>
-            <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>权限</span>
+            <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>{t('friend.permissionLabel')}</span>
             <select
-              aria-label="权限"
+              aria-label={t('friend.permissionLabel')}
               value={editPerm}
               onChange={(event) => onEditPermChange(event.target.value as FriendPermission)}
               disabled={isLockedMaster}
               className="select"
             >
-              <option value="normal">Normal</option>
-              <option value="master">Master</option>
+              <option value="normal">{t('friend.permNormal')}</option>
+              <option value="master">{t('friend.permMaster')}</option>
             </select>
           </label>
           <div style={{ display: 'flex', gap: '1rem', fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-            <span>状态：{friend.status === 'active' ? '活跃' : '无聊天方式'}</span>
-            <span>权限等级：{friend.permission}</span>
+            <span>{t('friend.statusLabel', { status: friend.status === 'active' ? t('friend.statusActive') : t('friend.statusInactive') })}</span>
+            <span>{t('friend.permissionLevel', { level: friend.permission })}</span>
           </div>
           <Button
             variant="primary"
             onClick={onSaveMetadata}
             disabled={savingMetadata || !editName.trim() || !hasChanges}
           >
-            {savingMetadata ? '保存中...' : '保存基础信息'}
+            {savingMetadata ? t('friend.saving') : t('friend.saveMetadata')}
           </Button>
         </div>
 
         <div className="dialog-object-permission-panel">
           <div style={{ display: 'grid', gap: '0.35rem' }}>
-            <strong>好友权限</strong>
-            <p>用于该好友的私聊及其本人发起的群请求。群内按同一个完整授权来源执行，不与群权限逐字段拼接；其他人插话不会取得此权限。</p>
+            <strong>{t('friend.permissionTitle')}</strong>
+            <p>{t('friend.permissionDesc')}</p>
             <div style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
-              {friendPermissionSource === 'independent' ? '当前使用完整独立配置，不随模板变化。' : friendPermissionSource === 'directory_override' ? '升级保留的目录范围；其余权限继承模板。' : friendPermissionSource === 'template' ? '当前继承模板；保存后成为完整独立配置。' : '权限来源加载中。'}创建时的授权上限保留；请求 Worker 的后续动作还会复核当前授权。
+              {friendPermissionSource === 'independent' ? t('friend.sourceIndependent') : friendPermissionSource === 'directory_override' ? t('friend.sourceDirectoryOverride') : friendPermissionSource === 'template' ? t('friend.sourceTemplate') : t('friend.sourceLoading')}{t('friend.sourceCapSuffix')}
             </div>
           </div>
 
           {isLockedMaster ? (
             <div className="dialog-object-permission-readonly">
-              Master 好友权限保持锁定，不在这里编辑。
+              {t('friend.masterLocked')}
             </div>
           ) : friendPermissionLoading || friendPermissionState === 'loading' ? (
             <Loading />
           ) : !canEditPermissions ? (
             <div className="dialog-object-permission-readonly">
-              {friendPermissionUnavailableMessage ?? '好友权限暂时不可编辑，请先刷新或修复加载错误。'}
+              {friendPermissionUnavailableMessage ?? t('friend.permissionUnavailable')}
             </div>
           ) : (
             <div style={{ display: 'grid', gap: '1rem' }}>
@@ -224,11 +228,11 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
                   templates={availableTemplates}
                   onInitialize={onInitializeFromTemplate}
                 />
-                {onResetPermissions && <Button variant="secondary" disabled={savingPermissions} onClick={onResetPermissions}>重置为模板继承</Button>}
+                {onResetPermissions && <Button variant="secondary" disabled={savingPermissions} onClick={onResetPermissions}>{t('friend.resetToTemplate')}</Button>}
               </div>
 
               <div className="session-modal-section">
-                <div style={{ fontWeight: 600 }}>工具权限</div>
+                <div style={{ fontWeight: 600 }}>{t('friend.toolAccessTitle')}</div>
                 <div className="session-permission-switch-list">
                   {VISIBLE_TOOL_CATEGORIES.filter((category) => category !== 'desktop').map((category) => (
                     <PermissionSwitchRow
@@ -243,7 +247,7 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
               </div>
 
               <div className="session-modal-section">
-                <div style={{ fontWeight: 600 }}>CLI 权限</div>
+                <div style={{ fontWeight: 600 }}>{t('friend.cliAccessTitle')}</div>
                 <CliAccessEditor
                   value={friendCliAccess}
                   onChange={onFriendCliAccessChange}
@@ -251,53 +255,53 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
               </div>
 
               <div className="session-modal-section">
-                <div style={{ fontWeight: 600 }}>额外目录权限</div>
+                <div style={{ fontWeight: 600 }}>{t('friend.storageTitle')}</div>
                 <StoragePermissionEditor value={storagePermissionFromFields(friendStorageEnabled, friendStorageAll, friendStoragePath, friendStorageAccess)}
                   onChange={storage => { onFriendStorageEnabledChange(!!storage); onFriendStorageAllChange?.(!!storage && 'scope' in storage); if (storage) { onFriendStorageAccessChange(storage.access); if ('workspace_path' in storage) onFriendStoragePathChange(storage.workspace_path) } }} />
               </div>
 
               <div className="session-modal-section">
-                <div style={{ fontWeight: 600 }}>记忆范围</div>
-                <small>配置范围；后端数据过滤尚未核实。</small>
-                <div className="session-segmented-control" role="radiogroup" aria-label="记忆范围模式">
+                <div style={{ fontWeight: 600 }}>{t('friend.memoryScopesTitle')}</div>
+                <small>{t('friend.memoryScopesDisclaimer')}</small>
+                <div className="session-segmented-control" role="radiogroup" aria-label={t('friend.memoryModeAria')}>
                   <label className={`session-segmented-option ${friendMemoryMode === 'empty' ? 'session-segmented-option--active' : ''}`}>
                     <input
-                      aria-label="空范围"
+                      aria-label={t('friend.memoryModeEmpty')}
                       type="radio"
                       name="friend-memory-mode"
                       checked={friendMemoryMode === 'empty'}
                       onChange={() => onFriendMemoryModeChange('empty')}
                     />
-                    <span>空范围</span>
+                    <span>{t('friend.memoryModeEmpty')}</span>
                   </label>
                   <label className={`session-segmented-option ${friendMemoryMode === 'custom' ? 'session-segmented-option--active' : ''}`}>
                     <input
-                      aria-label="自定义范围"
+                      aria-label={t('friend.memoryModeCustom')}
                       type="radio"
                       name="friend-memory-mode"
                       checked={friendMemoryMode === 'custom'}
                       onChange={() => onFriendMemoryModeChange('custom')}
                     />
-                    <span>自定义范围</span>
+                    <span>{t('friend.memoryModeCustom')}</span>
                   </label>
                 </div>
 
                 {friendMemoryMode === 'custom' && (
                   <label style={{ display: 'grid', gap: '0.35rem' }}>
-                    <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>范围标识</span>
+                    <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>{t('friend.memoryScopeIdsLabel')}</span>
                     <textarea
-                      aria-label="范围标识"
+                      aria-label={t('friend.memoryScopeIdsLabel')}
                       className="textarea"
                       value={friendMemoryScopesInput}
                       onChange={(event) => onFriendMemoryScopesInputChange(event.target.value)}
-                      placeholder="例如：friend:friend-1, friend:shared"
+                      placeholder={t('friend.memoryScopeIdsPlaceholder')}
                     />
-                    <span className="form-help">多个范围可用逗号或换行分隔。</span>
+                    <span className="form-help">{t('friend.memoryScopeIdsHelp')}</span>
                   </label>
                 )}
 
                 <div className="session-inline-summary">
-                  当前生效：
+                  {t('friend.memoryEffectiveLabel')}
                   {' '}
                   {memorySummary}
                 </div>
@@ -309,7 +313,7 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
                   onClick={onSavePermissions}
                   disabled={savingPermissions || friendPermissionLoading}
                 >
-                  {savingPermissions ? '保存中...' : '保存权限'}
+                  {savingPermissions ? t('friend.saving') : t('friend.savePermissions')}
                 </Button>
               </div>
             </div>
@@ -318,11 +322,11 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
 
         <div>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-            <strong>Channel 身份</strong>
-            <Button variant="secondary" onClick={onOpenBindDrawer}>绑定新身份</Button>
+            <strong>{t('friend.identitiesTitle')}</strong>
+            <Button variant="secondary" onClick={onOpenBindDrawer}>{t('friend.bindNewIdentity')}</Button>
           </div>
           {friend.identities.length === 0 ? (
-            <div style={{ color: 'var(--text-secondary)' }}>暂无绑定的 Channel 身份</div>
+            <div style={{ color: 'var(--text-secondary)' }}>{t('friend.noIdentities')}</div>
           ) : (
             <div style={{ display: 'grid', gap: '0.75rem' }}>
               {friend.identities.map((identity) => {
@@ -352,15 +356,15 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
                           onClick={() => onConfirmUnlink(identity)}
                           disabled={unlinkingIdentity}
                         >
-                          确认解绑
+                          {t('friend.confirmUnlink')}
                         </Button>
                         <Button variant="secondary" onClick={onCancelUnlink}>
-                          取消
+                          {t('friend.cancel')}
                         </Button>
                       </div>
                     ) : (
                       <Button variant="danger" onClick={() => onRequestUnlink(key)}>
-                        解绑
+                        {t('friend.unlink')}
                       </Button>
                     )}
                   </div>
@@ -371,30 +375,30 @@ export const FriendWorkbench: React.FC<FriendWorkbenchProps> = ({
         </div>
 
         <div style={{ display: 'grid', gap: '0.75rem' }}>
-          <strong>私聊场景与记忆</strong>
+          <strong>{t('friend.sceneMemoryTitle')}</strong>
           <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
             <a
               href={friendSceneHref}
-              aria-label="打开私聊场景画像"
+              aria-label={t('friend.openSceneProfile')}
               style={workbenchLinkStyle}
             >
-              打开私聊场景画像
+              {t('friend.openSceneProfile')}
             </a>
             <a
               href={friendMemoryHref}
-              aria-label="查看私聊记忆"
+              aria-label={t('friend.viewMemory')}
               style={workbenchLinkStyle}
             >
-              查看私聊记忆
+              {t('friend.viewMemory')}
             </a>
           </div>
           <div style={{ color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
-            好友统一承接该人的私聊场景画像和私聊记忆范围。
+            {t('friend.sceneMemoryHint')}
           </div>
         </div>
 
         <div style={{ color: 'var(--text-secondary)' }}>
-          权限在此编辑，场景与记忆通过独立工作台继续深入查看。
+          {t('friend.footerHint')}
         </div>
       </div>
     </Card>

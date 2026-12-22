@@ -1,6 +1,7 @@
 import { storagePermissionFromFields } from '../../components/storage-permission-form'
 import { StoragePermissionEditor } from '../../components/StoragePermissionEditor'
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Button } from '../../components/Common/Button'
 import { Drawer } from '../../components/Common/Drawer'
 import { Input } from '../../components/Common/Input'
@@ -67,11 +68,12 @@ const PermissionSwitchRow: React.FC<{
   checked: boolean
   onChange: (cat: ToolCategory, checked: boolean) => void
 }> = ({ label, category, checked, onChange }) => {
+  const { t } = useTranslation('social')
   return (
     <label className="session-permission-switch-row" title={category in TOOL_ENTRY_EXPLANATIONS ? TOOL_ENTRY_EXPLANATIONS[category as keyof typeof TOOL_ENTRY_EXPLANATIONS] : undefined}>
       <span className="session-permission-switch-value">
         <span>{label}</span>
-        <span>{checked ? '开启' : '关闭'}</span>
+        <span>{checked ? t('friend.switchOn') : t('friend.switchOff')}</span>
       </span>
       <span className="toggle-switch">
         <input
@@ -87,6 +89,7 @@ const PermissionSwitchRow: React.FC<{
 }
 
 export const DialogObjectsPage: React.FC = () => {
+  const { t } = useTranslation('social')
   const { success, error: notifyError } = useToast()
   const { refresh: refreshApplicationCount } = useDialogApplications()
   const [loading, setLoading] = useState(true)
@@ -219,21 +222,21 @@ export const DialogObjectsPage: React.FC = () => {
         setFriends(results[0].value.items)
       } else {
         setFriends([])
-        failures.push('好友')
+        failures.push(t('domain.friends'))
       }
 
       if (results[1].status === 'fulfilled') {
         setPrivatePool(results[1].value.items)
       } else {
         setPrivatePool([])
-        failures.push('私聊池')
+        failures.push(t('domain.privatePool'))
       }
 
       if (results[2].status === 'fulfilled') {
         setGroups(results[2].value.items)
       } else {
         setGroups([])
-        failures.push('群聊')
+        failures.push(t('domain.groups'))
       }
 
       if (results[3].status === 'fulfilled') {
@@ -241,18 +244,18 @@ export const DialogObjectsPage: React.FC = () => {
         refreshApplicationCount().catch(() => {})
       } else {
         setApplications([])
-        failures.push('申请队列')
+        failures.push(t('dialogObjects.domainQueue'))
       }
 
       if (failures.length > 0) {
-        notifyError(`部分数据加载失败：${failures.join('、')}`)
+        notifyError(t('dialogObjects.partialLoadFailed', { items: failures.join(t('dialogObjects.itemSeparator')) }))
       }
     } finally {
       if (showLoading) {
         setLoading(false)
       }
     }
-  }, [notifyError, refreshApplicationCount])
+  }, [notifyError, refreshApplicationCount, t])
 
   useEffect(() => {
     if (!initialLoadDone.current) {
@@ -366,8 +369,8 @@ export const DialogObjectsPage: React.FC = () => {
         if (!active) return
         if (!result.resolved) {
           setFriendPermissionState('unavailable')
-          setFriendPermissionUnavailableMessage('好友权限暂时不可编辑，请先刷新或修复加载错误。')
-          notifyError('好友权限未返回可编辑配置')
+          setFriendPermissionUnavailableMessage(t('friend.permissionUnavailable'))
+          notifyError(t('dialogObjects.permissionNotEditable'))
           return
         }
         setFriendPermissionSource(result.config ? 'independent' : result.storage_override ? 'directory_override' : 'template')
@@ -384,9 +387,9 @@ export const DialogObjectsPage: React.FC = () => {
       })
       .catch((caughtError) => {
         if (!active) return
-        const message = caughtError instanceof Error ? caughtError.message : '加载好友权限失败'
+        const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.loadFriendPermissionsFailed')
         setFriendPermissionState('unavailable')
-        setFriendPermissionUnavailableMessage('好友权限暂时不可编辑，请先刷新或修复加载错误。')
+        setFriendPermissionUnavailableMessage(t('friend.permissionUnavailable'))
         notifyError(message)
       })
       .finally(() => {
@@ -398,7 +401,7 @@ export const DialogObjectsPage: React.FC = () => {
     return () => {
       active = false
     }
-  }, [domain, selectedItem, notifyError, resetFriendPermissionForm, refreshKey])
+  }, [domain, selectedItem, notifyError, resetFriendPermissionForm, refreshKey, t])
 
   const openAssignModal = async (target: QueueTarget, kind: QueueTargetKind) => {
     setAssignTarget(target)
@@ -411,7 +414,7 @@ export const DialogObjectsPage: React.FC = () => {
         setAssignFriendId(result.items[0].id)
       }
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '加载好友列表失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.loadFriendsFailed')
       notifyError(message)
     }
   }
@@ -430,13 +433,13 @@ export const DialogObjectsPage: React.FC = () => {
         await dialogObjectsService.createApplicationFriend(createTarget.id, {
           display_name: createName.trim(),
         })
-        success('已新建好友')
+        success(t('dialogObjects.friendCreated'))
       } else {
         await dialogObjectsService.createFriendFromPrivatePool(createTarget.id, {
           channel_id: createTarget.channel_id,
           display_name: createName.trim(),
         })
-        success('已从私聊池新建好友')
+        success(t('dialogObjects.friendCreatedFromPool'))
       }
       setCreateTarget(null)
       setCreateName('')
@@ -445,7 +448,7 @@ export const DialogObjectsPage: React.FC = () => {
         setDomain('friends')
       }
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '新建好友失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.createFriendFailed')
       notifyError(message)
     } finally {
       setActionLoading(false)
@@ -460,13 +463,13 @@ export const DialogObjectsPage: React.FC = () => {
         await dialogObjectsService.assignApplicationFriend(assignTarget.id, {
           friend_id: assignFriendId,
         })
-        success('已归属到已有好友')
+        success(t('dialogObjects.assignedToFriend'))
       } else {
         await dialogObjectsService.assignPrivatePoolToFriend(assignTarget.id, {
           channel_id: assignTarget.channel_id,
           friend_id: assignFriendId,
         })
-        success('已归属到已有好友')
+        success(t('dialogObjects.assignedToFriend'))
       }
       setAssignTarget(null)
       setAssignFriendId('')
@@ -475,7 +478,7 @@ export const DialogObjectsPage: React.FC = () => {
         setDomain('friends')
       }
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '归属好友失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.assignFriendFailed')
       notifyError(message)
     } finally {
       setActionLoading(false)
@@ -486,10 +489,10 @@ export const DialogObjectsPage: React.FC = () => {
     try {
       setActionLoading(true)
       const result = await dialogObjectsService.linkApplicationMaster(application.id)
-      success(result.created ? '已新建 Master' : '已并入现有 Master')
+      success(result.created ? t('dialogObjects.masterCreated') : t('dialogObjects.masterLinked'))
       setRefreshKey((value) => value + 1)
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '处理认主申请失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.linkMasterFailed')
       notifyError(message)
     } finally {
       setActionLoading(false)
@@ -500,10 +503,10 @@ export const DialogObjectsPage: React.FC = () => {
     try {
       setActionLoading(true)
       await dialogObjectsService.rejectApplication(application.id)
-      success('已拒绝申请')
+      success(t('dialogObjects.applicationRejected'))
       setRefreshKey((value) => value + 1)
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '拒绝申请失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.rejectApplicationFailed')
       notifyError(message)
     } finally {
       setActionLoading(false)
@@ -523,10 +526,10 @@ export const DialogObjectsPage: React.FC = () => {
         display_name: editName.trim(),
         permission: editPerm,
       })
-      success('好友基础信息已保存')
+      success(t('dialogObjects.metadataSaved'))
       triggerRefresh()
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '保存失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.saveFailed')
       notifyError(message)
     } finally {
       setSavingFriendMetadata(false)
@@ -542,8 +545,8 @@ export const DialogObjectsPage: React.FC = () => {
       await friendService.updatePermissions(friend.id, null)
       setFriendPermissionState('loading')
       triggerRefresh()
-      success('已重置为模板继承')
-    } catch (error) { notifyError(error instanceof Error ? error.message : '重置失败') }
+      success(t('dialogObjects.resetSuccess'))
+    } catch (error) { notifyError(error instanceof Error ? error.message : t('dialogObjects.resetFailed')) }
     finally { setSavingFriendPermissions(false) }
   }
 
@@ -556,7 +559,7 @@ export const DialogObjectsPage: React.FC = () => {
       setSavingFriendPermissions(true)
       const trimmedStoragePath = friendStoragePath.trim()
       if (friendStorageEnabled && !friendStorageAll && !trimmedStoragePath) {
-        notifyError('存储路径不能为空')
+        notifyError(t('dialogObjects.storagePathRequired'))
         return
       }
 
@@ -564,7 +567,7 @@ export const DialogObjectsPage: React.FC = () => {
         ? []
         : parseMemoryScopes(friendMemoryScopesInput)
       if (friendMemoryMode === 'custom' && memoryScopes.length === 0) {
-        notifyError('请至少填写一个记忆范围，或切换到空范围')
+        notifyError(t('dialogObjects.friendMemoryScopeRequired'))
         return
       }
 
@@ -575,10 +578,10 @@ export const DialogObjectsPage: React.FC = () => {
         memory_scopes: memoryScopes,
       }))
       setFriendPermissionSource('independent')
-      success('好友权限已保存')
+      success(t('dialogObjects.friendPermissionsSaved'))
       triggerRefresh()
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '保存失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.saveFailed')
       notifyError(message)
     } finally {
       setSavingFriendPermissions(false)
@@ -596,14 +599,14 @@ export const DialogObjectsPage: React.FC = () => {
         platform_display_name: bindDisplayName.trim() || bindPlatformUserId.trim(),
       }
       await friendService.linkIdentity(friend.id, identity)
-      success('身份绑定成功')
+      success(t('dialogObjects.identityBound'))
       setShowBindDrawer(false)
       setBindChannelId('')
       setBindPlatformUserId('')
       setBindDisplayName('')
       triggerRefresh()
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '绑定失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.bindFailed')
       notifyError(message)
     } finally {
       setBindingIdentity(false)
@@ -616,11 +619,11 @@ export const DialogObjectsPage: React.FC = () => {
     try {
       setUnlinkingIdentity(true)
       await friendService.unlinkIdentity(friend.id, identity.channel_id, identity.platform_user_id)
-      success('身份已解绑')
+      success(t('dialogObjects.identityUnbound'))
       setConfirmUnlinkKey(null)
       triggerRefresh()
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '解绑失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.unlinkFailed')
       notifyError(message)
     } finally {
       setUnlinkingIdentity(false)
@@ -652,7 +655,7 @@ export const DialogObjectsPage: React.FC = () => {
       const template = permissionTemplates.find((item) => item.id === templateId)
         ?? (await permissionTemplateService.get(templateId)).template
       if (request !== groupConfigRequest.current) return
-      if (!template) throw new Error('群聊权限模板不存在')
+      if (!template) throw new Error(t('dialogObjects.groupTemplateMissing'))
       const resolved = resolveGroupPermissions(group.id, template, configResult.config)
       setGroupTemplate(template)
       setGroupConfig(configResult.config)
@@ -671,12 +674,12 @@ export const DialogObjectsPage: React.FC = () => {
         setGroupMemoryScopesInput(resolved.memory_scopes.join(', '))
       }
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '加载群聊权限失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.loadGroupPermissionsFailed')
       if (request === groupConfigRequest.current) notifyError(message)
     } finally {
       if (request === groupConfigRequest.current) setGroupConfigLoading(false)
     }
-  }, [notifyError, permissionTemplates, resetGroupConfigForm])
+  }, [notifyError, permissionTemplates, resetGroupConfigForm, t])
 
   const closeGroupPermissionEditor = useCallback(() => {
     groupConfigRequest.current++
@@ -690,7 +693,7 @@ export const DialogObjectsPage: React.FC = () => {
       setGroupSaving(true)
       const trimmedStoragePath = groupStoragePath.trim()
       if (groupStorageEnabled && !groupStorageAll && !trimmedStoragePath) {
-        notifyError('存储路径不能为空')
+        notifyError(t('dialogObjects.storagePathRequired'))
         return
       }
 
@@ -698,7 +701,7 @@ export const DialogObjectsPage: React.FC = () => {
         ? [editingGroup.id]
         : parseMemoryScopes(groupMemoryScopesInput)
       if (memoryScopes.length === 0) {
-        notifyError('请至少填写一个记忆范围')
+        notifyError(t('dialogObjects.groupMemoryScopeRequired'))
         return
       }
 
@@ -714,10 +717,10 @@ export const DialogObjectsPage: React.FC = () => {
       const request = groupConfigRequest.current
       const result = await sessionService.updateGroupConfig(editingGroup.channel_id, editingGroup.id, config)
       if (request === groupConfigRequest.current) setGroupConfig(result.config)
-      success('群聊权限配置已保存')
+      success(t('dialogObjects.groupPermissionsSaved'))
       triggerRefresh()
     } catch (caughtError) {
-      const message = caughtError instanceof Error ? caughtError.message : '保存失败'
+      const message = caughtError instanceof Error ? caughtError.message : t('dialogObjects.saveFailed')
       notifyError(message)
     } finally {
       setGroupSaving(false)
@@ -737,25 +740,25 @@ export const DialogObjectsPage: React.FC = () => {
       <div className="dlg-page">
         <header className="dlg-page__header">
           <div>
-            <span className="dlg-page__eyebrow">Dialog Objects</span>
-            <h1 className="dlg-page__title">联系人与群聊</h1>
+            <span className="dlg-page__eyebrow">{t('dialogObjects.eyebrow')}</span>
+            <h1 className="dlg-page__title">{t('dialogObjects.title')}</h1>
             <p className="dlg-page__subtitle">
-              用统一模型查看好友、未归属私聊与可处理群聊；事件归属与权限调整在此一站完成。
+              {t('dialogObjects.subtitle')}
             </p>
           </div>
           <div className="dlg-page__actions">
-            <Button variant="secondary" onClick={triggerRefresh}>刷新</Button>
+            <Button variant="secondary" onClick={triggerRefresh}>{t('dialogObjects.refresh')}</Button>
             <button
               type="button"
               className={`dlg-page__queue-btn${applications.length > 0 ? ' has-pending' : ''}`}
               onClick={() => setApplicationQueueOpen(true)}
               aria-label={
                 applications.length > 0
-                  ? `申请队列，${applications.length} 条待处理`
-                  : '申请队列，暂无待处理'
+                  ? t('dialogObjects.queueAriaPending', { count: applications.length })
+                  : t('dialogObjects.queueAriaEmpty')
               }
             >
-              <span>申请队列</span>
+              <span>{t('dialogObjects.queueButton')}</span>
               <span className="dlg-page__queue-count" aria-hidden="true">
                 {applications.length}
               </span>
@@ -765,8 +768,8 @@ export const DialogObjectsPage: React.FC = () => {
 
         <div className="dlg-toolbar">
           <Input
-            placeholder="按名字、聊天方式或参与者搜索"
-            aria-label="搜索"
+            placeholder={t('dialogObjects.searchPlaceholder')}
+            aria-label={t('dialogObjects.searchAria')}
             value={search}
             onChange={(event) => setSearch(event.target.value)}
           />
@@ -890,22 +893,22 @@ export const DialogObjectsPage: React.FC = () => {
       {showBindDrawer && domain === 'friends' && selectedItem && (
         <Drawer open onClose={() => setShowBindDrawer(false)} width={420}>
           <div style={{ display: 'grid', gap: '1rem' }}>
-            <h2 style={{ margin: 0 }}>绑定 Channel 身份</h2>
+            <h2 style={{ margin: 0 }}>{t('dialogObjects.bindDrawer.title')}</h2>
             <Input
-              label="Channel ID"
-              aria-label="Channel ID"
+              label={t('dialogObjects.bindDrawer.channelIdLabel')}
+              aria-label={t('dialogObjects.bindDrawer.channelIdLabel')}
               value={bindChannelId}
               onChange={(event) => setBindChannelId(event.target.value)}
             />
             <Input
-              label="平台用户 ID"
-              aria-label="平台用户 ID"
+              label={t('dialogObjects.bindDrawer.platformUserIdLabel')}
+              aria-label={t('dialogObjects.bindDrawer.platformUserIdLabel')}
               value={bindPlatformUserId}
               onChange={(event) => setBindPlatformUserId(event.target.value)}
             />
             <Input
-              label="平台显示名称（可选）"
-              aria-label="平台显示名称（可选）"
+              label={t('dialogObjects.bindDrawer.displayNameLabel')}
+              aria-label={t('dialogObjects.bindDrawer.displayNameLabel')}
               value={bindDisplayName}
               onChange={(event) => setBindDisplayName(event.target.value)}
             />
@@ -915,10 +918,10 @@ export const DialogObjectsPage: React.FC = () => {
                 onClick={handleBindIdentity}
                 disabled={bindingIdentity || !bindChannelId.trim() || !bindPlatformUserId.trim()}
               >
-                {bindingIdentity ? '绑定中...' : '绑定'}
+                {bindingIdentity ? t('dialogObjects.bindDrawer.binding') : t('dialogObjects.bindDrawer.submit')}
               </Button>
               <Button variant="secondary" onClick={() => setShowBindDrawer(false)} disabled={bindingIdentity}>
-                取消
+                {t('dialogObjects.bindDrawer.cancel')}
               </Button>
             </div>
           </div>
@@ -931,22 +934,22 @@ export const DialogObjectsPage: React.FC = () => {
           setCreateTargetKind('privatePool')
         }} width={420}>
           <div style={{ display: 'grid', gap: '1rem' }}>
-            <h2 style={{ margin: 0 }}>{createTargetKind === 'application' ? '从申请新建好友' : '从私聊新建好友'}</h2>
+            <h2 style={{ margin: 0 }}>{createTargetKind === 'application' ? t('dialogObjects.createDrawer.titleFromApplication') : t('dialogObjects.createDrawer.titleFromPool')}</h2>
             <Input
-              label="好友名称"
-              aria-label="好友名称"
+              label={t('dialogObjects.createDrawer.nameLabel')}
+              aria-label={t('dialogObjects.createDrawer.nameLabel')}
               value={createName}
               onChange={(event) => setCreateName(event.target.value)}
             />
             <div style={{ display: 'flex', gap: '0.75rem' }}>
               <Button variant="primary" onClick={handleCreateFriend} disabled={actionLoading || !createName.trim()}>
-                确认新建
+                {t('dialogObjects.createDrawer.submit')}
               </Button>
               <Button variant="secondary" onClick={() => {
                 setCreateTarget(null)
                 setCreateTargetKind('privatePool')
               }} disabled={actionLoading}>
-                取消
+                {t('dialogObjects.createDrawer.cancel')}
               </Button>
             </div>
           </div>
@@ -959,11 +962,11 @@ export const DialogObjectsPage: React.FC = () => {
           setAssignTargetKind('privatePool')
         }} width={420}>
           <div style={{ display: 'grid', gap: '1rem' }}>
-            <h2 style={{ margin: 0 }}>{assignTargetKind === 'application' ? '申请归到已有好友' : '归到已有好友'}</h2>
+            <h2 style={{ margin: 0 }}>{assignTargetKind === 'application' ? t('dialogObjects.assignDrawer.titleFromApplication') : t('dialogObjects.assignDrawer.titleFromPool')}</h2>
             <label style={{ display: 'grid', gap: '0.5rem' }}>
-              <span>选择好友</span>
+              <span>{t('dialogObjects.assignDrawer.selectFriendLabel')}</span>
               <select
-                aria-label="选择好友"
+                aria-label={t('dialogObjects.assignDrawer.selectFriendLabel')}
                 value={assignFriendId}
                 onChange={(event) => setAssignFriendId(event.target.value)}
                 className="select"
@@ -977,13 +980,13 @@ export const DialogObjectsPage: React.FC = () => {
             </label>
             <div style={{ display: 'flex', gap: '0.75rem' }}>
               <Button variant="primary" onClick={handleAssignFriend} disabled={actionLoading || !assignFriendId}>
-                确认归属
+                {t('dialogObjects.assignDrawer.submit')}
               </Button>
               <Button variant="secondary" onClick={() => {
                 setAssignTarget(null)
                 setAssignTargetKind('privatePool')
               }} disabled={actionLoading}>
-                取消
+                {t('dialogObjects.assignDrawer.cancel')}
               </Button>
             </div>
           </div>
@@ -994,8 +997,8 @@ export const DialogObjectsPage: React.FC = () => {
         <Drawer open onClose={closeGroupPermissionEditor} width={540}>
           <div style={{ display: 'grid', gap: '1rem' }}>
             <div>
-              <h2 style={{ margin: 0 }}>群聊权限编辑</h2>
-              <p>这是对所有成员（含陌生人）有效的公共授权。好友本人可在独立请求中使用个人授权，两份配置分别保留。</p>
+              <h2 style={{ margin: 0 }}>{t('dialogObjects.groupDrawer.title')}</h2>
+              <p>{t('dialogObjects.groupDrawer.description')}</p>
             </div>
 
             {groupConfigLoading ? (
@@ -1004,7 +1007,7 @@ export const DialogObjectsPage: React.FC = () => {
               <>
                 <div style={{ display: 'grid', gap: '0.75rem' }}>
                   <Select
-                    label="群聊权限模板"
+                    label={t('dialogObjects.groupDrawer.templateLabel')}
                     value={groupTemplate?.id ?? ''}
                     disabled={!groupTemplate || groupSaving}
                     options={[
@@ -1018,11 +1021,11 @@ export const DialogObjectsPage: React.FC = () => {
                   />
                   <Button variant="secondary" disabled={!groupTemplate || groupSaving} onClick={() => {
                     if (groupTemplate) handleInitializeGroupFromTemplate(groupTemplate)
-                  }}>恢复模板</Button>
+                  }}>{t('dialogObjects.groupDrawer.restoreTemplate')}</Button>
                 </div>
 
                 <div style={{ display: 'grid', gap: '0.75rem' }}>
-                  <div style={{ fontWeight: 600 }}>工具权限</div>
+                  <div style={{ fontWeight: 600 }}>{t('dialogObjects.groupDrawer.toolAccessTitle')}</div>
                   <div className="session-permission-switch-list">
                     {VISIBLE_TOOL_CATEGORIES.filter(category => category !== 'desktop').map((category) => (
                       <PermissionSwitchRow
@@ -1039,7 +1042,7 @@ export const DialogObjectsPage: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'grid', gap: '0.75rem' }}>
-                  <div style={{ fontWeight: 600 }}>CLI 权限</div>
+                  <div style={{ fontWeight: 600 }}>{t('dialogObjects.groupDrawer.cliAccessTitle')}</div>
                   <CliAccessEditor
                     value={groupCliAccess}
                     onChange={setGroupCliAccess}
@@ -1047,53 +1050,53 @@ export const DialogObjectsPage: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'grid', gap: '0.75rem' }}>
-                  <div style={{ fontWeight: 600 }}>额外目录权限</div>
+                  <div style={{ fontWeight: 600 }}>{t('dialogObjects.groupDrawer.storageTitle')}</div>
                   <StoragePermissionEditor value={storagePermissionFromFields(groupStorageEnabled, groupStorageAll, groupStoragePath, groupStorageAccess)}
                     onChange={storage => { setGroupStorageEnabled(!!storage); setGroupStorageAll(!!storage && 'scope' in storage); if (storage) { setGroupStorageAccess(storage.access); if ('workspace_path' in storage) setGroupStoragePath(storage.workspace_path) } }} />
                 </div>
 
                 <div style={{ display: 'grid', gap: '0.75rem' }}>
-                  <div style={{ fontWeight: 600 }}>记忆范围</div>
-                  <small>配置范围；后端数据过滤尚未核实。</small>
-                  <div className="session-segmented-control" role="radiogroup" aria-label="记忆范围模式">
+                  <div style={{ fontWeight: 600 }}>{t('dialogObjects.groupDrawer.memoryScopesTitle')}</div>
+                  <small>{t('dialogObjects.groupDrawer.memoryScopesDisclaimer')}</small>
+                  <div className="session-segmented-control" role="radiogroup" aria-label={t('dialogObjects.groupDrawer.memoryModeAria')}>
                     <label className={`session-segmented-option ${groupMemoryMode === 'session' ? 'session-segmented-option--active' : ''}`}>
                       <input
-                        aria-label="当前会话"
+                        aria-label={t('dialogObjects.groupDrawer.memoryModeSession')}
                         type="radio"
                         name="group-memory-mode"
                         checked={groupMemoryMode === 'session'}
                         onChange={() => setGroupMemoryMode('session')}
                       />
-                      <span>当前会话</span>
+                      <span>{t('dialogObjects.groupDrawer.memoryModeSession')}</span>
                     </label>
                     <label className={`session-segmented-option ${groupMemoryMode === 'custom' ? 'session-segmented-option--active' : ''}`}>
                       <input
-                        aria-label="自定义范围"
+                        aria-label={t('dialogObjects.groupDrawer.memoryModeCustom')}
                         type="radio"
                         name="group-memory-mode"
                         checked={groupMemoryMode === 'custom'}
                         onChange={() => setGroupMemoryMode('custom')}
                       />
-                      <span>自定义范围</span>
+                      <span>{t('dialogObjects.groupDrawer.memoryModeCustom')}</span>
                     </label>
                   </div>
 
                   {groupMemoryMode === 'custom' && (
                     <label style={{ display: 'grid', gap: '0.35rem' }}>
-                      <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>范围标识</span>
+                      <span style={{ fontSize: '0.875rem', fontWeight: 500 }}>{t('dialogObjects.groupDrawer.memoryScopeIdsLabel')}</span>
                       <textarea
-                        aria-label="范围标识"
+                        aria-label={t('dialogObjects.groupDrawer.memoryScopeIdsLabel')}
                         className="textarea"
                         value={groupMemoryScopesInput}
                         onChange={(event) => setGroupMemoryScopesInput(event.target.value)}
-                        placeholder="例如：group-a, group-b"
+                        placeholder={t('dialogObjects.groupDrawer.memoryScopeIdsPlaceholder')}
                       />
-                      <span className="form-help">多个范围可用逗号或换行分隔。</span>
+                      <span className="form-help">{t('dialogObjects.groupDrawer.memoryScopeIdsHelp')}</span>
                     </label>
                   )}
 
                   <div className="session-inline-summary">
-                    当前生效：
+                    {t('dialogObjects.groupDrawer.memoryEffectiveLabel')}
                     {' '}
                     {summarizeFriendMemoryScopes(
                       editingGroup.id,
@@ -1110,7 +1113,7 @@ export const DialogObjectsPage: React.FC = () => {
                     onClick={() => void handleSaveGroupConfig()}
                     disabled={groupSaving || !groupTemplate}
                   >
-                    {groupSaving ? '保存中...' : '保存配置'}
+                    {groupSaving ? t('dialogObjects.groupDrawer.saving') : t('dialogObjects.groupDrawer.save')}
                   </Button>
                 </div>
               </>

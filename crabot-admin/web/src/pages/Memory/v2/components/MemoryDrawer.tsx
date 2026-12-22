@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 
 export interface MemoryDrawerProps {
   open: boolean
@@ -12,6 +13,8 @@ export interface MemoryDrawerProps {
 export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
   open, title, eyebrow, onClose, children, widthPx = 720,
 }) => {
+  const { t } = useTranslation('memory')
+
   useEffect(() => {
     if (!open) return
     function onKey(e: KeyboardEvent) { if (e.key === 'Escape') onClose() }
@@ -38,7 +41,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
           <button
             type="button"
             className="mem-drawer__close"
-            aria-label="关闭"
+            aria-label={t('common.close')}
             onClick={onClose}
           >
             <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true">

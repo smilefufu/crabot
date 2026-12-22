@@ -366,7 +366,7 @@ export interface ManagerLoopDeps {
    */
   readonly toolFace: (wakeEvent?: WakeEvent, faceState?: ManagerToolFaceState) => ReadonlyArray<ToolDefinition>
   /** System prompt inputs are stable for the whole dialogProfile revision. */
-  readonly promptInputs: () => { readonly dialogProfile?: string; readonly isGroup?: boolean; readonly adminPersonality?: string; readonly requestAuthorization?: 'shared' | 'request' }
+  readonly promptInputs: () => { readonly dialogProfile?: string; readonly isGroup?: boolean; readonly adminPersonality?: string; readonly requestAuthorization?: 'shared' | 'request'; readonly locale?: import('crabot-shared').SupportedLocale }
   readonly harness: WorkerHarness
   readonly now: () => Date
   /**
@@ -2638,6 +2638,7 @@ export class ManagerLoop {
       requestAuthorization: this.requestAuthorizationForWake(effectiveWake),
       dialogProfile: extra.dialogProfile,
       adminPersonality: extra.adminPersonality,
+      locale: extra.locale,
     })
   }
 

@@ -9,7 +9,9 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useNavigate, useParams } from 'react-router-dom'
+import i18n from '../../i18n'
 import QRCode from 'qrcode'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Button } from '../../components/Common/Button'
@@ -79,7 +81,7 @@ function buildOnboardingParamsPayload(
   for (const reqKey of requiredSet) {
     if (!Object.prototype.hasOwnProperty.call(properties, reqKey)) {
       const raw = (paramValues[reqKey] ?? '').trim()
-      if (!raw) return { ok: false, error: `请填写必填参数：${reqKey}` }
+      if (!raw) return { ok: false, error: i18n.t('channels:onboarding.params.required', { label: reqKey }) }
       params[reqKey] = paramValues[reqKey]
     }
   }
@@ -95,21 +97,21 @@ function buildOnboardingParamsPayload(
     }
 
     if (raw.trim() === '') {
-      if (isRequired) return { ok: false, error: `请填写必填参数：${label}` }
+      if (isRequired) return { ok: false, error: i18n.t('channels:onboarding.params.required', { label }) }
       continue
     }
 
     if (prop.type === 'number' || prop.type === 'integer') {
       const num = Number(raw.trim())
-      if (!Number.isFinite(num)) return { ok: false, error: `${label} 必须是有效数字` }
-      if (prop.type === 'integer' && !Number.isInteger(num)) return { ok: false, error: `${label} 必须是整数` }
-      if (Array.isArray(prop.enum) && !prop.enum.includes(num)) return { ok: false, error: `${label} 取值不在允许范围内` }
+      if (!Number.isFinite(num)) return { ok: false, error: i18n.t('channels:onboarding.params.mustBeNumber', { label }) }
+      if (prop.type === 'integer' && !Number.isInteger(num)) return { ok: false, error: i18n.t('channels:onboarding.params.mustBeInteger', { label }) }
+      if (Array.isArray(prop.enum) && !prop.enum.includes(num)) return { ok: false, error: i18n.t('channels:onboarding.params.enumInvalid', { label }) }
       params[key] = num
       continue
     }
 
     if (Array.isArray(prop.enum) && !prop.enum.includes(raw)) {
-      return { ok: false, error: `${label} 取值不在允许范围内` }
+      return { ok: false, error: i18n.t('channels:onboarding.params.enumInvalid', { label }) }
     }
     params[key] = raw
   }
@@ -124,6 +126,7 @@ const OnboardingParamField: React.FC<{
   required: boolean
   onChange: (key: string, value: string) => void
 }> = ({ propKey, prop, value, required, onChange }) => {
+  const { t } = useTranslation('channels')
   const inputId = `onboard-param-${propKey}`
   const label = prop.title?.trim() || propKey
   const isReadOnly = prop.readOnly === true
@@ -143,7 +146,7 @@ const OnboardingParamField: React.FC<{
       <label className="form-label schema-field__label" htmlFor={inputId}>
         {label}
         {required && <span className="schema-field__required">*</span>}
-        {isReadOnly && <span className="schema-field__readonly">（只读）</span>}
+        {isReadOnly && <span className="schema-field__readonly">{t('onboarding.params.readOnly')}</span>}
       </label>
       {prop.description && <p className="schema-field__desc">{prop.description}</p>}
       {isBoolean ? (
@@ -160,7 +163,7 @@ const OnboardingParamField: React.FC<{
             <span className="toggle-track" />
           </label>
           <span className={`schema-field__bool-label${value === 'true' ? ' schema-field__bool-label--on' : ''}`}>
-            {value === 'true' ? '已启用' : '已禁用'}
+            {value === 'true' ? t('onboarding.params.enabled') : t('onboarding.params.disabled')}
           </span>
         </div>
       ) : Array.isArray(prop.enum) ? (
@@ -173,7 +176,7 @@ const OnboardingParamField: React.FC<{
           style={{ width: '100%' }}
         >
           {prop.default === undefined && (
-            <option value="" disabled={required}>{required ? '请选择…' : '（未设置）'}</option>
+            <option value="" disabled={required}>{required ? t('onboarding.params.selectPlaceholder') : t('onboarding.params.unset')}</option>
           )}
           {prop.enum.map((opt, idx) => (
             <option key={String(opt)} value={String(opt)}>
@@ -204,6 +207,7 @@ export const NewChannelOnboarding: React.FC = () => {
 }
 
 const StandardChannelOnboarding: React.FC = () => {
+  const { t } = useTranslation('channels')
   const navigate = useNavigate()
   const toast = useToast()
   const { implId = '', methodId = '' } = useParams()
@@ -236,12 +240,12 @@ const StandardChannelOnboarding: React.FC = () => {
         const m = r.implementation.onboarding_methods?.find((x) => x.id === methodId) ?? null
         setMethod(m)
         if (!m) {
-          setImplError(`实现 "${implId}" 不包含入口 "${methodId}"`)
+          setImplError(i18n.t('channels:onboarding.missingMethod', { implId, methodId }))
         } else {
           setParamValues(initOnboardingParamValues(m.params_schema))
         }
       })
-      .catch((e) => setImplError(e instanceof Error ? e.message : '加载实现失败'))
+      .catch((e) => setImplError(e instanceof Error ? e.message : i18n.t('channels:onboarding.loadImplFailed')))
       .finally(() => setImplLoading(false))
   }, [implId, methodId])
 
@@ -268,7 +272,7 @@ const StandardChannelOnboarding: React.FC = () => {
     if (!expiresAt || remainingSec > 0) return
     if (status.step === 'expired' || status.step === 'done' || status.step === 'error' || status.step === 'creating') return
     sseRef.current?.close()
-    setStatus((s) => ({ ...s, step: 'expired', message: '会话已过期，请重新开始' }))
+    setStatus((s) => ({ ...s, step: 'expired', message: i18n.t('channels:onboarding.sessionExpired') }))
   }, [expiresAt, remainingSec, status.step])
 
   const handleStart = useCallback(async () => {
@@ -276,7 +280,7 @@ const StandardChannelOnboarding: React.FC = () => {
     // 否则 NFD 输入（如 macOS 组合字符）会被前端拒绝、后端却接受。
     const normalizedName = name.normalize('NFC')
     if (!NAME_PATTERN.test(normalizedName)) {
-      toast.error('实例名可用中文、大小写字母、数字、连字符（2-50 字符）')
+      toast.error(t('onboarding.instanceNameInvalid'))
       return
     }
     if (normalizedName !== name) {
@@ -288,7 +292,7 @@ const StandardChannelOnboarding: React.FC = () => {
       toast.error(built.error)
       return
     }
-    setStatus({ step: 'starting', message: '正在初始化…' })
+    setStatus({ step: 'starting', message: t('onboarding.initializing') })
     try {
       const r = await channelService.onboardBegin(implId, methodId, built.params)
       let qrSvg: string | undefined
@@ -303,26 +307,26 @@ const StandardChannelOnboarding: React.FC = () => {
         window.open(r.verification_uri, '_blank', 'noopener,noreferrer')
       }
     } catch (err) {
-      setStatus({ step: 'error', message: err instanceof Error ? err.message : '启动失败' })
+      setStatus({ step: 'error', message: err instanceof Error ? err.message : t('onboarding.startFailed') })
     }
-  }, [implId, method, methodId, name, paramValues, toast])
+  }, [implId, method, methodId, name, paramValues, t, toast])
 
   const handlePollEvent = useCallback((sessionId: string, ev: OnboardPollEvent) => {
     if (ev.type === 'pending') {
-      setStatus((s) => ({ ...s, step: 'pending', message: '等待用户在平台侧完成授权…' }))
+      setStatus((s) => ({ ...s, step: 'pending', message: i18n.t('channels:onboarding.waitingAuth') }))
     } else if (ev.type === 'slow_down') {
-      setStatus((s) => ({ ...s, step: 'pending', message: '平台要求降低轮询频率，已自动调整。' }))
+      setStatus((s) => ({ ...s, step: 'pending', message: i18n.t('channels:onboarding.slowDown') }))
     } else if (ev.type === 'success') {
-      setStatus((s) => ({ ...s, step: 'authorized', message: '已授权，正在创建实例…' }))
+      setStatus((s) => ({ ...s, step: 'authorized', message: i18n.t('channels:onboarding.authorizedCreating') }))
       sseRef.current?.close()
       sseRef.current = null
       finishOnboarding(sessionId).catch(() => {})
     } else if (ev.type === 'error') {
       const codeMap: Record<string, string> = {
-        access_denied: '已取消授权',
-        expired_token: '会话已过期，请重新开始',
-        session_not_found: '会话不存在',
-        unknown: ev.message ?? '未知错误',
+        access_denied: i18n.t('channels:onboarding.errorAccessDenied'),
+        expired_token: i18n.t('channels:onboarding.sessionExpired'),
+        session_not_found: i18n.t('channels:onboarding.errorSessionNotFound'),
+        unknown: ev.message ?? i18n.t('channels:onboarding.errorUnknown'),
       }
       setStatus((s) => ({ ...s, step: 'error', message: codeMap[ev.code] ?? ev.message ?? ev.code }))
       sseRef.current?.close()
@@ -332,18 +336,18 @@ const StandardChannelOnboarding: React.FC = () => {
 
   const finishOnboarding = async (sessionId: string) => {
     const instanceName = nameRef.current
-    setStatus((s) => ({ ...s, step: 'creating', message: '正在创建协作入口…' }))
+    setStatus((s) => ({ ...s, step: 'creating', message: i18n.t('channels:onboarding.creating') }))
     try {
       const r = await channelService.onboardFinish(implId, methodId, sessionId, instanceName)
       sessionIdRef.current = null
       const instanceId = r.instance?.id
-      toast.success(`协作入口 "${instanceName}" 创建成功`)
+      toast.success(i18n.t('channels:onboarding.createdToast', { name: instanceName }))
       // 统一收口：onboarding 完成后弹"确认主人昵称"卡片。同时承载 push_sent /
       // scope_grant_url 的状态展示 + 完成按钮的 navigate。
       // master_friend_id 缺失（未提供核验身份或冲突未自动认主）就直接 navigate。
       if (!r.master_friend_id) {
         const target = instanceId ? `/channels/config?selected=${encodeURIComponent(instanceId)}` : '/channels/config'
-        setStatus({ step: 'done', message: '实例已创建' })
+        setStatus({ step: 'done', message: i18n.t('channels:onboarding.createdStatus') })
         navigate(target)
         return
       }
@@ -358,7 +362,7 @@ const StandardChannelOnboarding: React.FC = () => {
         pendingInstanceName: instanceName,
       })
     } catch (err) {
-      setStatus({ step: 'error', message: err instanceof Error ? err.message : '创建失败' })
+      setStatus({ step: 'error', message: err instanceof Error ? err.message : i18n.t('channels:onboarding.createFailed') })
     }
   }
 
@@ -381,10 +385,10 @@ const StandardChannelOnboarding: React.FC = () => {
     }
     try {
       await channelService.updateMasterDisplayName(friendId, trimmed)
-      toast.success(`主人昵称已设为 "${trimmed}"`)
+      toast.success(t('onboarding.masterNameSaved', { name: trimmed }))
       navigateAfterClaim()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存昵称失败')
+      toast.error(err instanceof Error ? err.message : t('onboarding.masterNameSaveFailed'))
     }
   }
 
@@ -403,8 +407,8 @@ const StandardChannelOnboarding: React.FC = () => {
     return (
       <MainLayout>
         <div style={{ padding: '1.5rem 2rem', maxWidth: 720, margin: '0 auto' }}>
-          <div className="error-message">{implError || '实现或入口不存在'}</div>
-          <Button variant="secondary" onClick={() => navigate('/channels/new')}>← 返回选择</Button>
+          <div className="error-message">{implError || t('onboarding.implNotFound')}</div>
+          <Button variant="secondary" onClick={() => navigate('/channels/new')}>{t('onboarding.backToSelect')}</Button>
         </div>
       </MainLayout>
     )
@@ -428,18 +432,18 @@ const StandardChannelOnboarding: React.FC = () => {
         {status.step === 'idle' && (
           <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, padding: '1.25rem' }}>
             <div className="form-group" style={{ marginBottom: '1rem' }}>
-              <label className="form-label" htmlFor="onboard-instance-name">实例名称</label>
+              <label className="form-label" htmlFor="onboard-instance-name">{t('onboarding.instanceNameLabel')}</label>
               <input
                 id="onboard-instance-name"
                 className="input"
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={`如：${impl.platform}-bot-1`}
+                placeholder={t('onboarding.instanceNamePlaceholder', { platform: impl.platform })}
                 style={{ width: '100%' }}
               />
               <p style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.375rem' }}>
-                可用中文、大小写字母、数字、连字符，2-50 字符。这就是 module_id，全局唯一，重名检查不区分大小写。
+                {t('onboarding.instanceNameHint')}
               </p>
             </div>
 
@@ -458,8 +462,8 @@ const StandardChannelOnboarding: React.FC = () => {
               ))}
 
             <div style={{ display: 'flex', gap: '0.625rem' }}>
-              <Button variant="primary" onClick={handleStart}>开始 {method.type === 'device_code' ? '扫码' : '授权'}</Button>
-              <Button variant="secondary" onClick={() => navigate('/channels/new')}>← 返回</Button>
+              <Button variant="primary" onClick={handleStart}>{method.type === 'device_code' ? t('onboarding.startScan') : t('onboarding.startAuth')}</Button>
+              <Button variant="secondary" onClick={() => navigate('/channels/new')}>{t('onboarding.back')}</Button>
             </div>
           </div>
         )}
@@ -498,11 +502,11 @@ const StandardChannelOnboarding: React.FC = () => {
             {status.begin?.ui_mode === 'redirect' && (
               <div>
                 <p style={{ fontSize: '0.8125rem', color: 'var(--text-secondary)', marginBottom: '0.75rem' }}>
-                  已在新标签页打开授权页面。完成后此页面会自动跳转。
+                  {t('onboarding.redirectOpened')}
                 </p>
                 {status.begin.verification_uri && (
                   <a href={status.begin.verification_uri} target="_blank" rel="noopener noreferrer" style={{ fontSize: '0.8125rem' }}>
-                    若未自动打开，请点这里 →
+                    {t('onboarding.redirectManualLink')}
                   </a>
                 )}
                 <OnboardingStatusPanel
@@ -521,7 +525,7 @@ const StandardChannelOnboarding: React.FC = () => {
             {(!status.begin?.ui_mode || status.begin?.ui_mode === 'pending') && (
               <OnboardingStatusPanel
                 display={status.begin?.display}
-                message={status.message ?? '处理中…'}
+                message={status.message ?? t('onboarding.processing')}
                 step={status.step}
                 remainingSec={remainingSec}
                 expiresAt={status.begin?.expires_at}
@@ -549,13 +553,13 @@ const StandardChannelOnboarding: React.FC = () => {
         {/* error */}
         {status.step === 'error' && (
           <div style={{ background: 'rgba(239, 68, 68, 0.08)', border: '1px solid rgba(239, 68, 68, 0.4)', borderRadius: 8, padding: '1.25rem' }}>
-            <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--error, #ef4444)' }}>出错了</h3>
+            <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--error, #ef4444)' }}>{t('onboarding.errorTitle')}</h3>
             <p style={{ fontSize: '0.8125rem', color: 'var(--text-primary)', marginTop: '0.5rem' }}>
               {status.message}
             </p>
             <div style={{ marginTop: '1rem', display: 'flex', gap: '0.5rem' }}>
-              <Button variant="primary" onClick={handleRestart}>重试</Button>
-              <Button variant="secondary" onClick={() => navigate('/channels/new')}>返回选择</Button>
+              <Button variant="primary" onClick={handleRestart}>{t('onboarding.retry')}</Button>
+              <Button variant="secondary" onClick={() => navigate('/channels/new')}>{t('onboarding.backToSelectPlain')}</Button>
             </div>
           </div>
         )}
@@ -574,7 +578,9 @@ interface StatusPanelProps {
   inProgress: boolean
 }
 
-const OnboardingStatusPanel: React.FC<StatusPanelProps> = ({ display, message, step, remainingSec, expiresAt, onRestart, inProgress }) => (
+const OnboardingStatusPanel: React.FC<StatusPanelProps> = ({ display, message, step, remainingSec, expiresAt, onRestart, inProgress }) => {
+  const { t } = useTranslation('channels')
+  return (
   <div>
     {display?.title && (
       <h3 style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', marginBottom: '0.5rem' }}>
@@ -587,20 +593,21 @@ const OnboardingStatusPanel: React.FC<StatusPanelProps> = ({ display, message, s
       </p>
     )}
     <div style={{ marginTop: '0.5rem', padding: '0.625rem 0.875rem', background: 'var(--surface-subtle, rgba(0,0,0,0.03))', borderRadius: 4 }}>
-      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>状态</div>
-      <div style={{ fontSize: '0.875rem', color: 'var(--text-primary)', marginTop: 4 }}>{message ?? '等待中…'}</div>
+      <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{t('onboarding.statusPanel.label')}</div>
+      <div style={{ fontSize: '0.875rem', color: 'var(--text-primary)', marginTop: 4 }}>{message ?? t('onboarding.statusPanel.waiting')}</div>
       {expiresAt && step !== 'expired' && step !== 'creating' && (
         <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: 4 }}>
-          剩余 {remainingSec}s
+          {t('onboarding.statusPanel.remaining', { seconds: remainingSec })}
         </div>
       )}
     </div>
     <div style={{ marginTop: '1rem', display: 'flex', gap: '0.5rem' }}>
-      {step === 'expired' && <Button variant="primary" onClick={onRestart}>重新开始</Button>}
-      {inProgress && step !== 'creating' && <Button variant="secondary" onClick={onRestart}>取消</Button>}
+      {step === 'expired' && <Button variant="primary" onClick={onRestart}>{t('onboarding.statusPanel.restart')}</Button>}
+      {inProgress && step !== 'creating' && <Button variant="secondary" onClick={onRestart}>{t('onboarding.statusPanel.cancel')}</Button>}
     </div>
   </div>
-)
+  )
+}
 
 // ============================================================================
 // ClaimMasterNameCard — onboarding 完成后的统一收尾卡片
@@ -636,11 +643,14 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
   onConfirm,
   onSkip,
 }) => {
+  const { t } = useTranslation('channels')
   const [name, setName] = useState(initialDisplayName)
   const [submitting, setSubmitting] = useState(false)
   const trimmedPlatform = platformName?.trim() ?? ''
-  const consoleTarget = trimmedPlatform ? `${trimmedPlatform} 开发者后台` : '平台开发者后台'
-  const channelLabel = trimmedPlatform || '当前渠道'
+  const consoleTarget = trimmedPlatform
+    ? t('onboarding.claim.consoleTargetPlatform', { platform: trimmedPlatform })
+    : t('onboarding.claim.consoleTargetDefault')
+  const channelLabel = trimmedPlatform || t('onboarding.claim.channelLabelDefault')
 
   const handleConfirm = async () => {
     try {
@@ -654,22 +664,22 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
   return (
     <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, padding: '1.25rem' }}>
       <h3 style={{ fontSize: '1rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-        实例 <strong>{instanceName}</strong> 创建成功，确认主人昵称
+        {t('onboarding.claim.titlePrefix')}<strong>{instanceName}</strong>{t('onboarding.claim.titleSuffix')}
       </h3>
 
       <div className="form-group" style={{ marginTop: '1rem', marginBottom: 0 }}>
-        <label className="form-label">主人昵称</label>
+        <label className="form-label">{t('onboarding.claim.nicknameLabel')}</label>
         <input
           className="input"
           type="text"
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder={initialDisplayName ? initialDisplayName : '你希望 CRABOT 怎么称呼你（如：张三）'}
+          placeholder={initialDisplayName ? initialDisplayName : t('onboarding.claim.nicknamePlaceholder')}
           style={{ width: '100%' }}
           autoFocus
         />
         <p style={{ fontSize: '0.7rem', color: 'var(--text-muted)', marginTop: '0.375rem' }}>
-          这是 CRABOT 跟你说话时用的称呼。{initialDisplayName ? '已自动用其他协作入口现有昵称预填，可改。' : '留空也可以，之后在「好友」页面也能改。'}
+          {t('onboarding.claim.nicknameHintBase')}{initialDisplayName ? t('onboarding.claim.nicknameHintPrefilled') : t('onboarding.claim.nicknameHintOptional')}
         </p>
       </div>
 
@@ -677,19 +687,21 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
       {scopeGrantUrl && (
         <div style={{ marginTop: '1.25rem', padding: '0.875rem 1rem', background: 'rgba(245, 158, 11, 0.08)', border: '1px solid rgba(245, 158, 11, 0.4)', borderRadius: 6 }}>
           <p style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--text-primary)' }}>
-            还差一步：去{trimmedPlatform ? ` ${trimmedPlatform} ` : '平台'}开发者后台批准权限
+            {trimmedPlatform
+              ? t('onboarding.claim.scopeTitlePlatform', { platform: trimmedPlatform })
+              : t('onboarding.claim.scopeTitleDefault')}
           </p>
           <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', marginTop: '0.375rem', lineHeight: 1.55 }}>
             {pushSent
-              ? `授权链接已通过${channelLabel}私聊推送给你。也可以直接点下方按钮在浏览器打开。`
-              : `新创建的渠道应用可能尚未开通所需 API 权限。点下方按钮前往${consoleTarget}勾选并提交，否则群消息接收、@提及、成员查询等功能会报权限错误。`}
+              ? t('onboarding.claim.scopeDescPushed', { channel: channelLabel })
+              : t('onboarding.claim.scopeDescManual', { console: consoleTarget })}
           </p>
           <div style={{ marginTop: '0.625rem' }}>
             <Button
               variant="secondary"
               onClick={() => window.open(scopeGrantUrl, '_blank', 'noopener,noreferrer')}
             >
-              {`打开${consoleTarget}批准权限 →`}
+              {t('onboarding.claim.scopeButton', { console: consoleTarget })}
             </Button>
           </div>
           <p style={{ fontSize: '0.65rem', color: 'var(--text-muted)', marginTop: '0.5rem', wordBreak: 'break-all' }}>
@@ -700,9 +712,11 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
 
       {eventSubscription && (
         <EventSubscriptionCard
-          title={`还差一步：去${trimmedPlatform ? ` ${trimmedPlatform} ` : '平台'}开发者后台订阅事件`}
-          description={`部分平台的 API 权限与事件订阅是两套独立配置。CRABOT 用到的事件清单如下，请前往${consoleTarget}手动添加：`}
-          buttonLabel="打开事件订阅页 →"
+          title={trimmedPlatform
+            ? t('onboarding.claim.eventTitlePlatform', { platform: trimmedPlatform })
+            : t('onboarding.claim.eventTitleDefault')}
+          description={t('onboarding.claim.eventDesc', { console: consoleTarget })}
+          buttonLabel={t('onboarding.claim.eventButton')}
           url={eventSubscription.url}
           events={eventSubscription.events}
           extraInstructions={eventSubscription.extra_instructions}
@@ -710,9 +724,9 @@ const ClaimMasterNameCard: React.FC<ClaimMasterNameCardProps> = ({
       )}
 
       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.625rem', marginTop: '1.25rem' }}>
-        <Button variant="secondary" onClick={onSkip} disabled={submitting}>跳过</Button>
+        <Button variant="secondary" onClick={onSkip} disabled={submitting}>{t('onboarding.claim.skip')}</Button>
         <Button variant="primary" onClick={handleConfirm} disabled={submitting}>
-          {submitting ? '保存中…' : '完成'}
+          {submitting ? t('onboarding.claim.saving') : t('onboarding.claim.done')}
         </Button>
       </div>
     </div>

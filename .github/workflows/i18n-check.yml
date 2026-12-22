@@ -1,0 +1,27 @@
+name: i18n Check
+
+on:
+  pull_request:
+    paths:
+      - 'crabot-admin/web/**'
+      - 'crabot-desktop/src/i18n.ts'
+      - 'scripts/check-i18n.mjs'
+      - '.github/workflows/i18n-check.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crabot-admin/web/**'
+      - 'crabot-desktop/src/i18n.ts'
+      - 'scripts/check-i18n.mjs'
+      - '.github/workflows/i18n-check.yml'
+
+jobs:
+  check-i18n:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate i18n dictionaries and scan hardcoded CJK
+        run: node scripts/check-i18n.mjs

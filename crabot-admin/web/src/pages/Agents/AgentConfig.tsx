@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react'
 import { Link } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { agentService } from '../../services/agent'
 import { providerService } from '../../services/provider'
 import { mcpService } from '../../services/mcp'
@@ -33,53 +34,51 @@ import { useToast } from '../../contexts/ToastContext'
 
 const DEFAULT_TIMEZONE_HINT = 'Asia/Shanghai'
 
-const TIMEZONE_GROUPS: ReadonlyArray<{ label: string; options: ReadonlyArray<{ value: string; label: string }> }> = [
+const TIMEZONE_GROUP_DEFS: ReadonlyArray<{ groupKey: string; values: ReadonlyArray<string> }> = [
   {
-    label: '亚洲',
-    options: [
-      { value: 'Asia/Shanghai', label: 'Asia/Shanghai — 中国（+08:00）' },
-      { value: 'Asia/Hong_Kong', label: 'Asia/Hong_Kong — 香港（+08:00）' },
-      { value: 'Asia/Taipei', label: 'Asia/Taipei — 台北（+08:00）' },
-      { value: 'Asia/Singapore', label: 'Asia/Singapore — 新加坡（+08:00）' },
-      { value: 'Asia/Tokyo', label: 'Asia/Tokyo — 日本（+09:00）' },
-      { value: 'Asia/Seoul', label: 'Asia/Seoul — 韩国（+09:00）' },
-      { value: 'Asia/Bangkok', label: 'Asia/Bangkok — 泰国（+07:00）' },
-      { value: 'Asia/Kolkata', label: 'Asia/Kolkata — 印度（+05:30）' },
-      { value: 'Asia/Dubai', label: 'Asia/Dubai — 阿联酋（+04:00）' },
+    groupKey: 'asia',
+    values: [
+      'Asia/Shanghai',
+      'Asia/Hong_Kong',
+      'Asia/Taipei',
+      'Asia/Singapore',
+      'Asia/Tokyo',
+      'Asia/Seoul',
+      'Asia/Bangkok',
+      'Asia/Kolkata',
+      'Asia/Dubai',
     ],
   },
   {
-    label: '美洲',
-    options: [
-      { value: 'America/New_York', label: 'America/New_York — 美东（-05:00 / 夏令时 -04:00）' },
-      { value: 'America/Chicago', label: 'America/Chicago — 美中（-06:00 / 夏令时 -05:00）' },
-      { value: 'America/Denver', label: 'America/Denver — 美山地（-07:00 / 夏令时 -06:00）' },
-      { value: 'America/Los_Angeles', label: 'America/Los_Angeles — 美西（-08:00 / 夏令时 -07:00）' },
-      { value: 'America/Toronto', label: 'America/Toronto — 加拿大东（-05:00 / 夏令时 -04:00）' },
-      { value: 'America/Sao_Paulo', label: 'America/Sao_Paulo — 巴西（-03:00）' },
+    groupKey: 'americas',
+    values: [
+      'America/New_York',
+      'America/Chicago',
+      'America/Denver',
+      'America/Los_Angeles',
+      'America/Toronto',
+      'America/Sao_Paulo',
     ],
   },
   {
-    label: '欧洲',
-    options: [
-      { value: 'Europe/London', label: 'Europe/London — 英国（+00:00 / 夏令时 +01:00）' },
-      { value: 'Europe/Paris', label: 'Europe/Paris — 法国（+01:00 / 夏令时 +02:00）' },
-      { value: 'Europe/Berlin', label: 'Europe/Berlin — 德国（+01:00 / 夏令时 +02:00）' },
-      { value: 'Europe/Moscow', label: 'Europe/Moscow — 俄罗斯（+03:00）' },
+    groupKey: 'europe',
+    values: [
+      'Europe/London',
+      'Europe/Paris',
+      'Europe/Berlin',
+      'Europe/Moscow',
     ],
   },
   {
-    label: '大洋洲',
-    options: [
-      { value: 'Australia/Sydney', label: 'Australia/Sydney — 澳大利亚东（+10:00 / 夏令时 +11:00）' },
-      { value: 'Pacific/Auckland', label: 'Pacific/Auckland — 新西兰（+12:00 / 夏令时 +13:00）' },
+    groupKey: 'oceania',
+    values: [
+      'Australia/Sydney',
+      'Pacific/Auckland',
     ],
   },
   {
-    label: '其他',
-    options: [
-      { value: 'UTC', label: 'UTC — 协调世界时（+00:00）' },
-    ],
+    groupKey: 'other',
+    values: ['UTC'],
   },
 ]
 
@@ -107,6 +106,7 @@ function thinkingSelectValue(t: SlotThinkingConfig | undefined): ThinkingSelectV
 }
 
 export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly = false }) => {
+  const { t } = useTranslation('agents')
   const toast = useToast()
   const [providers, setProviders] = useState<ModelProvider[]>([])
   const [llmRequirements, setLlmRequirements] = useState<LLMRoleRequirement[]>([])
@@ -172,7 +172,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
         // Agent config not available yet, use defaults
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败')
+      setError(err instanceof Error ? err.message : t('config.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -183,23 +183,23 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
       setSaving(true)
       if (profileOnly) {
         await agentService.updateConfig({ system_prompt: config.system_prompt })
-        toast.success('个性与表达已保存')
+        toast.success(t('config.profileSaved'))
         return
       }
       // 自定义思考值归一化 + 空值拦截（后端校验为准，这里只挡明显笔误）
-      for (const [key, t] of Object.entries(config.thinking)) {
-        if (t.thinking_custom !== undefined && typeof t.thinking_custom === 'string' && t.thinking_custom.trim() === '') {
-          toast.error(`槽位 "${key}" 的自定义思考强度不能为空`)
+      for (const [key, tCfg] of Object.entries(config.thinking)) {
+        if (tCfg.thinking_custom !== undefined && typeof tCfg.thinking_custom === 'string' && tCfg.thinking_custom.trim() === '') {
+          toast.error(t('config.customThinkingEmpty', { key }))
           setSaving(false)
           return
         }
       }
       const thinking = Object.fromEntries(
-        Object.entries(config.thinking).map(([key, t]) => [
+        Object.entries(config.thinking).map(([key, tCfg]) => [
           key,
-          t.thinking_custom !== undefined && typeof t.thinking_custom === 'string'
-            ? { thinking_custom: normalizeCustomThinking(t.thinking_custom.trim()) }
-            : t,
+          tCfg.thinking_custom !== undefined && typeof tCfg.thinking_custom === 'string'
+            ? { thinking_custom: normalizeCustomThinking(tCfg.thinking_custom.trim()) }
+            : tCfg,
         ])
       )
       await agentService.updateConfig({
@@ -209,9 +209,9 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
         thinking,
         extra: Object.keys(config.extra).length > 0 ? config.extra : undefined,
       })
-      toast.success('Agent 配置保存成功')
+      toast.success(t('config.agentSaved'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('config.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -263,11 +263,11 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
 
   const thinkingPlaceholder = (roleKey: string): string => {
     switch (effectiveFormat(roleKey)) {
-      case 'anthropic': return '如 xhigh / max；数字 budget 暂不建议（工具循环可能 400），优先用枚举档位'
-      case 'openai': return '如 minimal / xhigh / max'
-      case 'openai-responses': return '如 minimal / xhigh / max'
-      case 'gemini': return '如 low / medium / high（Gemini 原生思考档位）'
-      default: return '原生枚举值或 budget 数字'
+      case 'anthropic': return t('config.modelRoles.thinking.placeholderAnthropic')
+      case 'openai': return t('config.modelRoles.thinking.placeholderOpenai')
+      case 'openai-responses': return t('config.modelRoles.thinking.placeholderOpenai')
+      case 'gemini': return t('config.modelRoles.thinking.placeholderGemini')
+      default: return t('config.modelRoles.thinking.placeholderDefault')
     }
   }
 
@@ -302,13 +302,13 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
     <MainLayout>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '1.25rem' }}>
         <div>
-          <h1 style={{ fontSize: '1.5rem', fontWeight: 700, letterSpacing: '-0.01em' }}>{profileOnly ? '我的 CRABOT' : '模型分工与能力设置'}</h1>
+          <h1 style={{ fontSize: '1.5rem', fontWeight: 700, letterSpacing: '-0.01em' }}>{profileOnly ? t('config.titleProfile') : t('config.titleFull')}</h1>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem', marginTop: '0.25rem' }}>
-            {profileOnly ? '你希望伙伴以什么样的方式和你相处。' : '模型角色、工具与系统行为'}
+            {profileOnly ? t('config.subtitleProfile') : t('config.subtitleFull')}
           </p>
         </div>
         <Button variant="primary" onClick={handleSave} disabled={saving || !!error}>
-          {saving ? '保存中...' : '保存配置'}
+          {saving ? t('config.savingButton') : t('config.saveButton')}
         </Button>
       </div>
 
@@ -317,8 +317,8 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
       {/* System Prompt */}
       <Card>
         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: '0.625rem' }}>
-          <h3 style={{ fontSize: '0.9375rem', fontWeight: 600 }}>个性与表达</h3>
-          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>工作流程指令已内置</span>
+          <h3 style={{ fontSize: '0.9375rem', fontWeight: 600 }}>{t('config.personalityTitle')}</h3>
+          <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{t('config.workflowBuiltinHint')}</span>
         </div>
         <textarea
           className="textarea"
@@ -326,29 +326,23 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
           onChange={(e) => setConfig((prev) => ({ ...prev, system_prompt: e.target.value }))}
           rows={4}
           style={{ minHeight: '80px' }}
-          placeholder={`例如：你是 XX 团队的 AI 助理，专业可靠、语气温暖；该直言时坦诚提出不同看法，但始终带着善意。
-
-表达偏好（按需删改）：
-· 默认自然口语，少用要点 / 加粗 / 标题，能一段话讲清就不分点
-· 简单问题简短答，几句话即可；内容确实多面才用列表
-· 拒绝或坏消息不要用要点罗列，把话说得软一些
-· 出错就直接承认并改正，不必反复道歉；做完不邀功、不说"还有什么可以帮您"之类的客套`}
+          placeholder={t('config.personalityPlaceholder')}
         />
         {!profileOnly && <div style={{ marginTop: '0.875rem' }}>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '0.5rem', marginBottom: '0.25rem' }}>
-            <label style={{ fontWeight: 500, fontSize: '0.8125rem' }}>时区</label>
-            <span style={{ color: 'var(--text-muted)', fontSize: '0.6875rem' }}>影响 prompt 中"当前时间"与工具结果时间戳的显示</span>
+            <label style={{ fontWeight: 500, fontSize: '0.8125rem' }}>{t('config.timezone.label')}</label>
+            <span style={{ color: 'var(--text-muted)', fontSize: '0.6875rem' }}>{t('config.timezone.hint')}</span>
           </div>
           <select
             className="select"
             value={config.timezone}
             onChange={(e) => setConfig((prev) => ({ ...prev, timezone: e.target.value }))}
           >
-            <option value="">使用默认（{DEFAULT_TIMEZONE_HINT}）</option>
-            {TIMEZONE_GROUPS.map((group) => (
-              <optgroup key={group.label} label={group.label}>
-                {group.options.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
+            <option value="">{t('config.timezone.defaultOption', { tz: DEFAULT_TIMEZONE_HINT })}</option>
+            {TIMEZONE_GROUP_DEFS.map((group) => (
+              <optgroup key={group.groupKey} label={t(`config.timezone.groups.${group.groupKey}`)}>
+                {group.values.map((tz) => (
+                  <option key={tz} value={tz}>{t(`config.timezone.labels.${tz}`)}</option>
                 ))}
               </optgroup>
             ))}
@@ -356,17 +350,17 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
         </div>}
       </Card>
 
-      {profileOnly && <p style={{ marginTop: 16, color: 'var(--text-secondary)' }}>个性描述影响表达方式；伙伴能做什么，由本领配置和相应权限共同决定。</p>}
+      {profileOnly && <p style={{ marginTop: 16, color: 'var(--text-secondary)' }}>{t('config.profileCapabilityHint')}</p>}
       {!profileOnly && <>
       {/* Model Roles */}
       <div style={{ marginTop: '1rem' }}>
         <Card>
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
-            <h3 style={{ fontSize: '0.9375rem', fontWeight: 600 }}>模型角色</h3>
-            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>未配置则使用全局默认</span>
+            <h3 style={{ fontSize: '0.9375rem', fontWeight: 600 }}>{t('config.modelRoles.title')}</h3>
+            <span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{t('config.modelRoles.hint')}</span>
           </div>
           {configurableRoles.length === 0 ? (
-            <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>暂无可配置的模型角色</p>
+            <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>{t('config.modelRoles.empty')}</p>
           ) : (
             <div style={{ display: 'grid', gap: '0.625rem' }}>
               {configurableRoles.map((role) => {
@@ -382,7 +376,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.375rem' }}>
                       <span style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-primary)' }}>{role.key}</span>
                       {role.required && <span style={{ color: 'var(--error)', fontSize: '0.75rem' }}>*</span>}
-                      {!role.required && <span style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', background: 'var(--surface-hover)', padding: '0.0625rem 0.375rem', borderRadius: '3px' }}>可选</span>}
+                      {!role.required && <span style={{ fontSize: '0.6875rem', color: 'var(--text-muted)', background: 'var(--surface-hover)', padding: '0.0625rem 0.375rem', borderRadius: '3px' }}>{t('config.modelRoles.optional')}</span>}
                       {role.recommended_capabilities && role.recommended_capabilities.length > 0 && (
                         <span style={{ fontSize: '0.6875rem', color: 'var(--primary)', background: 'var(--primary-subtle)', padding: '0.0625rem 0.375rem', borderRadius: '3px' }}>
                           {role.recommended_capabilities.join(' / ')}
@@ -409,7 +403,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                             }
                           }}
                         >
-                          <option value="">默认</option>
+                          <option value="">{t('config.modelRoles.defaultOption')}</option>
                           {llmProviders.map((p) => (
                             <option key={p.id} value={p.id}>{p.name} [{p.format}]</option>
                           ))}
@@ -436,12 +430,12 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                           value={thinkingSelectValue(config.thinking[role.key])}
                           onChange={(e) => handleThinkingChange(role.key, e.target.value as ThinkingSelectValue)}
                         >
-                          <option value="">思考：跟随默认</option>
-                          <option value="off">思考：关闭</option>
-                          <option value="low">思考：低</option>
-                          <option value="medium">思考：中</option>
-                          <option value="high">思考：高</option>
-                          <option value="custom">思考：自定义…</option>
+                          <option value="">{t('config.modelRoles.thinking.default')}</option>
+                          <option value="off">{t('config.modelRoles.thinking.off')}</option>
+                          <option value="low">{t('config.modelRoles.thinking.low')}</option>
+                          <option value="medium">{t('config.modelRoles.thinking.medium')}</option>
+                          <option value="high">{t('config.modelRoles.thinking.high')}</option>
+                          <option value="custom">{t('config.modelRoles.thinking.custom')}</option>
                         </select>
                       </div>
                     </div>
@@ -461,7 +455,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                           && /^\d+$/.test(config.thinking[role.key].thinking_custom as string)
                           && effectiveFormat(role.key) !== 'anthropic' && (
                           <div style={{ color: 'var(--warning)', fontSize: '0.6875rem', marginTop: '0.25rem' }}>
-                            数字 budget 仅 anthropic 格式支持，其他格式请填原生枚举值
+                            {t('config.modelRoles.thinking.numericBudgetWarning')}
                           </div>
                         )}
                       </div>
@@ -479,10 +473,10 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
         <Card>
           <div style={{ flex: 1 }}>
             <h3 style={{ fontSize: '0.9375rem', fontWeight: 600, marginBottom: '0.5rem' }}>
-              已启用的 MCP Servers
+              {t('config.enabledMcp.title')}
             </h3>
             {enabledMCPServers.length === 0 ? (
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>暂无启用的 MCP Server</p>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>{t('config.enabledMcp.empty')}</p>
             ) : (
               <div>
                 {enabledMCPServers.map((s) => (
@@ -498,7 +492,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                     <strong style={{ fontSize: '0.875rem' }}>{s.name}</strong>
                     {s.is_builtin && (
                       <span style={{ marginLeft: '0.5rem', fontSize: '0.75rem', color: 'var(--primary-light)' }}>
-                        [内置]
+                        {t('config.enabledMcp.builtinTag')}
                       </span>
                     )}
                     <span style={{ marginLeft: '0.5rem', color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>
@@ -510,7 +504,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
             )}
             <div style={{ marginTop: '0.75rem' }}>
               <Link to="/mcp-servers" style={{ color: 'var(--primary-light)', fontSize: '0.8125rem', textDecoration: 'none' }}>
-                → 前往 MCP 管理
+                {t('config.enabledMcp.manageLink')}
               </Link>
             </div>
           </div>
@@ -519,10 +513,10 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
         <Card>
           <div style={{ flex: 1 }}>
             <h3 style={{ fontSize: '0.9375rem', fontWeight: 600, marginBottom: '0.5rem' }}>
-              已启用的 Skills
+              {t('config.enabledSkills.title')}
             </h3>
             {enabledSkills.length === 0 ? (
-              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>暂无启用的 Skill</p>
+              <p style={{ color: 'var(--text-secondary)', fontSize: '0.8125rem' }}>{t('config.enabledSkills.empty')}</p>
             ) : (
               <div>
                 {enabledSkills.map((s) => (
@@ -545,7 +539,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
             )}
             <div style={{ marginTop: '0.75rem' }}>
               <Link to="/skills" style={{ color: 'var(--primary-light)', fontSize: '0.8125rem', textDecoration: 'none' }}>
-                → 前往 Skills 管理
+                {t('config.enabledSkills.manageLink')}
               </Link>
             </div>
           </div>
@@ -556,7 +550,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
       {extraSchema.length > 0 && (
         <div style={{ marginTop: '1rem' }}>
           <Card>
-            <h3 style={{ fontSize: '0.9375rem', fontWeight: 600, marginBottom: '0.625rem' }}>扩展配置</h3>
+            <h3 style={{ fontSize: '0.9375rem', fontWeight: 600, marginBottom: '0.625rem' }}>{t('config.extra.title')}</h3>
             <div style={{ display: 'grid', gap: '0.75rem' }}>
               {extraSchema.map((schema) => {
                 const currentValue = config.extra[schema.key]
@@ -579,7 +573,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                       <label style={{ fontWeight: 500, fontSize: '0.8125rem' }}>{schema.title}</label>
                       {schema.default !== undefined && (
                         <span style={{ color: 'var(--text-muted)', fontSize: '0.6875rem' }}>
-                          默认: {String(schema.default)}
+                          {t('config.extra.defaultValue', { value: String(schema.default) })}
                         </span>
                       )}
                     </div>
@@ -596,7 +590,7 @@ export const AgentConfig: React.FC<{ profileOnly?: boolean }> = ({ profileOnly =
                             extra: { ...prev.extra, [schema.key]: e.target.checked },
                           }))}
                         />
-                        <span style={{ fontSize: '0.8125rem' }}>{displayValue ? '启用' : '禁用'}</span>
+                        <span style={{ fontSize: '0.8125rem' }}>{displayValue ? t('config.extra.enabled') : t('config.extra.disabled')}</span>
                       </label>
                     ) : schema.type === 'select' && schema.options ? (
                       <div className="form-group" style={{ marginBottom: 0 }}>

@@ -1,0 +1,193 @@
+{
+  "loading": "加载中...",
+  "actions": {
+    "confirm": "确认",
+    "ok": "确定",
+    "cancel": "取消",
+    "close": "关闭",
+    "processing": "处理中…",
+    "submitting": "提交中…",
+    "copy": "复制",
+    "open": "打开",
+    "recheck": "重新检查",
+    "recheckConfig": "重新检查配置"
+  },
+  "toast": {
+    "regionLabel": "通知",
+    "closeLabel": "关闭通知"
+  },
+  "modelCapabilities": {
+    "ariaLabel": "模型能力",
+    "visionUnknown": "看图能力待确认",
+    "textAndImage": "文字 + 图片",
+    "textOnly": "文字",
+    "context": "上下文 {{value}}",
+    "contextUnknown": "上下文待确认"
+  },
+  "vendorLogo": {
+    "wordmarkLabel": "{{name}} 标识"
+  },
+  "changePassword": {
+    "readError": "无法读取浏览器密码状态，请关闭后重试。",
+    "minLength": "新密码至少 4 位",
+    "mismatch": "两次输入的密码不一致",
+    "browserSaved": "浏览器访问密码已保存",
+    "changedRelogin": "密码已修改，请用新密码重新登录",
+    "invalidOld": "旧密码错误",
+    "failed": "修改失败",
+    "browserTitle": "浏览器访问密码",
+    "title": "修改密码",
+    "browserDescription": "桌面无需密码。需要通过浏览器访问时，可在此设置密码；已有密码仍需验证旧密码。",
+    "description": "为保护账号安全，修改成功后将自动登出，请用新密码重新登录。",
+    "browserUrlLabel": "本机浏览器访问地址",
+    "copyManual": "请手动复制地址",
+    "copySuccess": "已复制访问地址",
+    "oldPassword": "旧密码",
+    "newPassword": "新密码",
+    "newPasswordPlaceholder": "至少 4 位",
+    "confirmPassword": "确认新密码"
+  },
+  "configStatus": {
+    "readError": "暂时无法读取模型配置。已有配置保持保留。",
+    "recheck": "重新检查配置",
+    "incomplete": "配置未完成",
+    "locate": "定位到配置",
+    "continueSetup": "继续配置模型服务"
+  },
+  "executionProtection": {
+    "unavailable": "暂时无法核实本实例的执行保护状态。",
+    "sandboxNotReady": "本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。",
+    "viewReason": "查看原因",
+    "unverifiedSummary": "执行保护状态暂时无法核验",
+    "reverifyHint": "请在「执行保护」设置中点「重新核验」，查看最新结果。",
+    "openSettings": "查看执行保护设置"
+  },
+  "storagePermission": {
+    "authorizeExtra": "授权额外目录",
+    "none": "未授权额外目录",
+    "defaultWorkspaceHint": "；仅受管默认工作区：开启文件操作时，可访问当前任务自有默认目录。",
+    "mode": "目录授权模式",
+    "modeDirectory": "指定目录",
+    "modeAll": "允许所有目录",
+    "extraPath": "额外目录路径",
+    "accessLevel": "访问级别",
+    "accessRead": "只读",
+    "accessReadWrite": "读写",
+    "allHint": "允许当前系统账号可访问的所有目录；文件和 Shell 等入口开关仍分别生效。"
+  },
+  "taskGoal": {
+    "ariaLabel": "任务目标",
+    "heading": "任务目标（agent 自定）",
+    "statusLabel": "状态：",
+    "status": {
+      "active": "执行中",
+      "complete": "已完成",
+      "blocked": "已阻塞",
+      "budget_limited": "预算耗尽",
+      "cleared": "已清除"
+    },
+    "tokenBudget": "Token：{{used}} / {{budget}}",
+    "tokenUsed": "Token 已用：{{used}}",
+    "acceptanceCriteria": "验收条件（{{count}} 条）",
+    "none": "（无）",
+    "auditHistory": "审计历史（{{total}} 次）",
+    "auditHistoryTruncated": "审计历史（{{total}} 次，最近 {{max}} 条）",
+    "auditPass": "通过",
+    "auditFail": "未通过（{{reason}}）",
+    "reasonUnspecified": "原因未指明"
+  },
+  "bgStatus": {
+    "running": "运行中",
+    "completed": "已完成",
+    "failed": "失败",
+    "killed": "已停止",
+    "stalled": "停滞"
+  },
+  "backup": {
+    "exportFailed": "导出失败",
+    "parseFailed": "解析备份失败"
+  },
+  "computerUse": {
+    "status": {
+      "customBackend": "使用自定义后端",
+      "disabled": "已禁用",
+      "managedDesktopRequired": "缺少受管桌面",
+      "interactiveSessionRequired": "需要图形登录会话",
+      "quarantined": "暂不可用，等待安全恢复",
+      "accessibilityMissing": "尚需辅助功能授权",
+      "screenRecordingMissing": "尚需屏幕录制授权",
+      "diagnosticsRechecking": "正在复查桌面能力",
+      "diagnosticsChecking": "正在检查桌面能力",
+      "diagnosticsFailed": "桌面环境检查未通过",
+      "permissionsPending": "正在检查系统权限",
+      "waitingPermissions": "等待系统授权",
+      "verifyingCapture": "正在验证屏幕访问",
+      "connecting": "正在连接桌面工具",
+      "cancelled": "设置已取消",
+      "captureFailed": "屏幕访问验证未通过",
+      "captureUnverified": "尚待验证屏幕访问",
+      "ready": "可用",
+      "notReady": "桌面工具尚未就绪"
+    },
+    "errors": {
+      "COMPUTER_USE_DISABLED": "请先在 MCP 页面启用桌面控制，再开始设置。",
+      "COMPUTER_USE_CUSTOM_BACKEND": "当前使用自定义启动配置，请按该后端的说明设置。",
+      "COMPUTER_USE_MANAGED_DESKTOP_REQUIRED": "请管理员在「执行保护」中检查本实例状态，并核对当前发行是否支持实例专属桌面。",
+      "COMPUTER_USE_INTERACTIVE_SESSION_REQUIRED": "请在运行 Crabot 的电脑上登录图形桌面。",
+      "COMPUTER_USE_PLATFORM_UNSUPPORTED": "当前系统或处理器尚不支持此桌面组件。",
+      "COMPUTER_USE_RUNTIME_MISSING": "桌面组件尚未安装完整，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_RUNTIME_INCOMPLETE": "桌面组件文件不完整，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_RUNTIME_MISMATCH": "桌面组件版本不匹配，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_RUNTIME_DAMAGED": "桌面组件文件校验失败，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_RUNTIME_UNAVAILABLE": "桌面组件尚未启动。请完成设置；仍然失败时可查看模块状态。",
+      "COMPUTER_USE_APP_SIGNATURE_INVALID": "桌面组件签名校验失败，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_HELPER_IDENTITY_INVALID": "系统返回的应用身份不匹配，请通过 Crabot 安装或升级修复。",
+      "COMPUTER_USE_HELPER_LAUNCH_FAILED": "无法启动桌面组件，请检查此电脑的图形登录状态。",
+      "COMPUTER_USE_HELPER_TIMEOUT": "系统检查超时，可以重新开始设置。",
+      "COMPUTER_USE_HELPER_BUSY": "另一项权限检查正在结束，请稍后重新检查。",
+      "COMPUTER_USE_PERMISSIONS_PENDING": "正在检查系统权限，请稍候。",
+      "COMPUTER_USE_HELPER_STOP_UNCONFIRMED": "上一次检查尚未确认退出，请稍后重新检查。",
+      "COMPUTER_USE_CAPTURE_FAILED": "授权开关已开启，但屏幕访问验证未通过。请留意系统确认窗口，然后重新设置。",
+      "COMPUTER_USE_AGENT_UNAVAILABLE": "Crabot Agent 尚不可用，请检查模块状态或模型配置。",
+      "COMPUTER_USE_QUARANTINED": "桌面操作仍处于安全隔离中。设置不会重放动作或解除隔离，请由新观察核实实际状态。",
+      "COMPUTER_USE_NATIVE_CAPABILITY_UNAVAILABLE": "原生桌面能力检查未通过，请检查当前图形会话与辅助功能服务。",
+      "COMPUTER_USE_AX_UNAVAILABLE": "原生控件读取未通过。请确认桌面已解锁，并检查辅助功能服务是否响应。",
+      "COMPUTER_USE_AX_TIMEOUT": "原生控件读取超时，可能有应用的辅助功能服务未响应。请稍后重新检查。",
+      "COMPUTER_USE_AX_BUSY": "原生控件读取仍在等待此前未结束的系统检查，请稍后重新检查。",
+      "COMPUTER_USE_SCREEN_CAPTURE_PREREQUISITE_FAILED": "截图前提检查未通过，请检查当前桌面会话及显卡驱动。这不是实际截图验证结果。",
+      "COMPUTER_USE_SESSION_UNAVAILABLE": "原生驱动的会话检查未通过，请确认此电脑已登录并解锁桌面。",
+      "COMPUTER_USE_DIAGNOSTICS_PENDING": "正在检查桌面能力，完成后会在此显示结果。",
+      "COMPUTER_USE_DIAGNOSTICS_BUSY": "桌面组件正在处理其它操作，本次能力检查尚未执行，请稍后重新检查。",
+      "COMPUTER_USE_DIAGNOSTICS_TIMEOUT": "桌面能力检查超时，尚不能确认控件和截图能力，请重新检查。",
+      "COMPUTER_USE_DIAGNOSTICS_FAILED": "未能取得桌面能力检查结果，请重新检查；持续失败时查看模块状态。",
+      "COMPUTER_USE_DIAGNOSTICS_INVALID": "桌面组件返回的检查结果不完整，尚不能确认能力，请重新检查。",
+      "COMPUTER_USE_SETUP_TIMEOUT": "本次等待已结束。完成系统授权后可以重新开始设置。",
+      "COMPUTER_USE_SETUP_CANCELLED": "设置已取消，已经批准的系统权限仍然保留。",
+      "fallback": "当前检查未完成，请重新检查；仍然失败时可查看模块状态。"
+    }
+  },
+  "cliDomains": {
+    "provider": "Provider（模型提供商）",
+    "agent": "Agent（AI 实例）",
+    "mcp": "MCP（工具市场）",
+    "skill": "Skill（技能）",
+    "schedule": "Schedule（定时任务）",
+    "channel": "Channel（消息通道）",
+    "friend": "好友",
+    "permission": "Permission（权限模板）",
+    "config": "Config（全局配置）",
+    "undo": "Undo（撤销）"
+  },
+  "toolCategories": {
+    "memory": "记忆读写",
+    "messaging": "消息操作",
+    "task": "任务管理",
+    "mcp_skill": "MCP 技能",
+    "file_io": "文件操作",
+    "browser": "浏览器",
+    "shell": "本地命令",
+    "remote_exec": "远程执行",
+    "desktop": "桌面控制（仅 Master 私聊）"
+  },
+  "mcpSkillPermissionDescription": "授权 Worker 使用 MCP/Skill，并授权普通 Manager 直接调用全部已启用的非桌面 MCP。启用 MCP server 也表示信任其工具元数据；本权限不逐次弹窗确认。"
+}

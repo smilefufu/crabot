@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { LoopbackAdminOriginSchema } from './desktop.js'
+import type { LocalePreference } from './locale.js'
 
 const Common = { app_version: z.string().min(1), platform: z.enum(['darwin', 'win32', 'linux']) }
 export const DesktopPhaseSchema = z.enum(['ready', 'discovering', 'starting', 'stopping', 'authenticating', 'stopped', 'disconnected', 'migration_required', 'error'])
@@ -37,4 +38,6 @@ export interface DesktopBridge {
   selectWorkspaceDirectory(): Promise<string | null>
   getDiagnostics(): Promise<DesktopDiagnostics>
   exportDiagnostics(report_id: string): Promise<boolean>
+  getLocale(): Promise<LocalePreference>
+  setLocale(locale: LocalePreference): Promise<LocalePreference>
 }

@@ -1,0 +1,116 @@
+{
+  "brand": {
+    "name": "CRABOT",
+    "tagline": "Your AI Partner",
+    "identityLink": "Personality & Style ›"
+  },
+  "aria": {
+    "mainNav": "Primary navigation",
+    "groupCategories": "{{label}} sections",
+    "groupAdvanced": "{{label}} advanced options",
+    "pendingApplications": "{{count}} pending requests",
+    "upgradeAvailable": "New version available"
+  },
+  "sections": {
+    "daily": "Daily",
+    "growth": "Growth"
+  },
+  "advanced": {
+    "abilities": "Advanced: Model Roles & Execution",
+    "settings": "More data & diagnostics options"
+  },
+  "header": {
+    "browserPassword": "Browser Access Password",
+    "changePassword": "Change Password",
+    "quitDesktop": "Quit CRABOT",
+    "logout": "Sign Out",
+    "pages": {
+      "desktopDiagnostics": "Diagnostics",
+      "desktopPermissions": "Device & Permissions",
+      "chat": "Chat",
+      "providers": "Model Providers",
+      "companion": "My CRABOT",
+      "modules": "Modules",
+      "memory": "Memory",
+      "dialogObjects": "Contacts & Groups",
+      "workers": "Workers",
+      "agents": "Model Roles & Execution",
+      "mcpServers": "Tools & Apps",
+      "skills": "Skills",
+      "subagents": "Specialists",
+      "channels": "Channels",
+      "traces": "Activity & Runs",
+      "settings": "General Settings"
+    }
+  },
+  "groups": {
+    "chat": {
+      "label": "Chat",
+      "hint": "Talk and work together",
+      "items": {
+        "chat": "Chat"
+      }
+    },
+    "tasks": {
+      "label": "Tasks & Plans",
+      "hint": "Progress, activity & schedules",
+      "items": {
+        "traces": "Activity",
+        "schedules": "Schedules"
+      }
+    },
+    "workspace": {
+      "label": "Workspaces",
+      "hint": "Projects and working files",
+      "items": {
+        "workspaces": "All Workspaces"
+      }
+    },
+    "memory": {
+      "label": "Memory",
+      "hint": "Things remembered & shared history",
+      "items": {
+        "longTerm": "Long-term Memory",
+        "shortTerm": "Recent Context",
+        "scenes": "People & Contexts"
+      }
+    },
+    "abilities": {
+      "label": "Capabilities",
+      "hint": "Models, skills & tools",
+      "items": {
+        "providers": "Model Providers",
+        "skills": "Skills",
+        "mcpServers": "Tools & Apps",
+        "subagents": "Specialists"
+      },
+      "advanced": {
+        "agentConfig": "Model Roles & Execution",
+        "workers": "Execution"
+      }
+    },
+    "social": {
+      "label": "Connections",
+      "hint": "Channels, contacts & access rules",
+      "items": {
+        "dialogObjects": "Contacts & Groups",
+        "channels": "Channels",
+        "permissions": "Access Rules"
+      }
+    },
+    "settings": {
+      "label": "Settings",
+      "hint": "Device, data & maintenance",
+      "items": {
+        "general": "General",
+        "desktopPermissions": "Device & Permissions",
+        "backup": "Data & Backup",
+        "modules": "Maintenance"
+      },
+      "advanced": {
+        "import": "Import Data",
+        "diagnostics": "Diagnostics"
+      }
+    }
+  }
+}

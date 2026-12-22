@@ -1,0 +1,116 @@
+{
+  "brand": {
+    "name": "CRABOT",
+    "tagline": "你的 AI 伙伴",
+    "identityLink": "个性与表达 ›"
+  },
+  "aria": {
+    "mainNav": "主导航",
+    "groupCategories": "{{label}}分类",
+    "groupAdvanced": "{{label}}高级选项",
+    "pendingApplications": "{{count}} 条待处理申请",
+    "upgradeAvailable": "有新版本可升级"
+  },
+  "sections": {
+    "daily": "日常相处",
+    "growth": "了解与成长"
+  },
+  "advanced": {
+    "abilities": "高级：模型分工与执行方式",
+    "settings": "更多数据与诊断选项"
+  },
+  "header": {
+    "browserPassword": "浏览器访问密码",
+    "changePassword": "修改密码",
+    "quitDesktop": "退出 CRABOT",
+    "logout": "退出",
+    "pages": {
+      "desktopDiagnostics": "本地诊断",
+      "desktopPermissions": "权限与能力",
+      "chat": "聊天",
+      "providers": "模型服务",
+      "companion": "我的 CRABOT",
+      "modules": "模块管理",
+      "memory": "记忆管理",
+      "dialogObjects": "联系人与群聊",
+      "workers": "Worker 配置",
+      "agents": "模型分工与执行方式",
+      "mcpServers": "工具与应用",
+      "skills": "技能",
+      "subagents": "专长助手",
+      "channels": "协作入口",
+      "traces": "运行记录",
+      "settings": "全局设置"
+    }
+  },
+  "groups": {
+    "chat": {
+      "label": "聊天",
+      "hint": "说说话，也一起做事",
+      "items": {
+        "chat": "聊天"
+      }
+    },
+    "tasks": {
+      "label": "任务与计划",
+      "hint": "进展、记录与定时安排",
+      "items": {
+        "traces": "任务记录",
+        "schedules": "计划任务"
+      }
+    },
+    "workspace": {
+      "label": "工作区",
+      "hint": "项目与工作文件",
+      "items": {
+        "workspaces": "工作区列表"
+      }
+    },
+    "memory": {
+      "label": "记忆",
+      "hint": "记住的事与相处经历",
+      "items": {
+        "longTerm": "长期记忆",
+        "shortTerm": "近期上下文",
+        "scenes": "人物与场景"
+      }
+    },
+    "abilities": {
+      "label": "本领",
+      "hint": "模型、技能与工具",
+      "items": {
+        "providers": "模型服务",
+        "skills": "技能",
+        "mcpServers": "工具与应用",
+        "subagents": "专长助手"
+      },
+      "advanced": {
+        "agentConfig": "模型分工与能力设置",
+        "workers": "执行方式"
+      }
+    },
+    "social": {
+      "label": "社交",
+      "hint": "协作入口、联系人与权限",
+      "items": {
+        "dialogObjects": "联系人与群聊",
+        "channels": "协作入口",
+        "permissions": "访问规则"
+      }
+    },
+    "settings": {
+      "label": "设置",
+      "hint": "设备、数据与运行维护",
+      "items": {
+        "general": "通用",
+        "desktopPermissions": "设备与授权",
+        "backup": "数据管理",
+        "modules": "诊断与维护"
+      },
+      "advanced": {
+        "import": "导入数据",
+        "diagnostics": "设备诊断"
+      }
+    }
+  }
+}

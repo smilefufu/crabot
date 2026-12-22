@@ -5,6 +5,7 @@
  * execute：按用户勾选执行导入。
  */
 import { api, fetchAdmin } from './api'
+import i18n from '../i18n'
 
 export interface ProviderOverviewItem {
   source_name: string
@@ -75,7 +76,7 @@ export const openclawImportService = {
     })
     if (!res.ok) {
       const body = (await res.json().catch(() => ({}))) as { error?: string }
-      throw new Error(body.error || '解析备份失败')
+      throw new Error(body.error || i18n.t('common:backup.parseFailed'))
     }
     return res.json()
   },

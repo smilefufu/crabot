@@ -1,11 +1,6 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { CreateEntryParams, MemoryEntryV2, MemoryType } from '../../../../services/memoryV2'
-
-const TYPE_LABEL: Record<MemoryType, string> = {
-  fact: '事实',
-  lesson: '经验',
-  concept: '概念',
-}
 
 export type MemoryFormMode =
   | { kind: 'create'; defaultType?: MemoryType }
@@ -21,6 +16,7 @@ export interface MemoryEntryFormProps {
 export const MemoryEntryForm: React.FC<MemoryEntryFormProps> = ({
   mode, onCancel, onSubmitCreate, onSubmitEdit,
 }) => {
+  const { t } = useTranslation('memory')
   const isEdit = mode.kind === 'edit'
   const entry = isEdit ? mode.entry : null
 
@@ -72,53 +68,53 @@ export const MemoryEntryForm: React.FC<MemoryEntryFormProps> = ({
       <div className="mem-form__body">
         {!isEdit && (
           <label className="mem-form__field">
-            <span className="mem-form__label">类型</span>
+            <span className="mem-form__label">{t('form.type')}</span>
             <select
-              aria-label="类型"
+              aria-label={t('form.type')}
               value={type}
               onChange={e => setType(e.target.value as MemoryType)}
               className="mem-form__select"
             >
-              {(['fact', 'lesson', 'concept'] as MemoryType[]).map(t => (
-                <option key={t} value={t}>{TYPE_LABEL[t]}</option>
+              {(['fact', 'lesson', 'concept'] as MemoryType[]).map(item => (
+                <option key={item} value={item}>{t(`types.${item}`)}</option>
               ))}
             </select>
           </label>
         )}
 
         <label className="mem-form__field">
-          <span className="mem-form__label">摘要</span>
+          <span className="mem-form__label">{t('form.brief')}</span>
           <input
-            aria-label="摘要"
+            aria-label={t('form.brief')}
             value={brief}
             onChange={e => setBrief(e.target.value)}
             maxLength={80}
             className="mem-form__input"
-            placeholder="简短描述这条记忆…"
+            placeholder={t('form.briefPlaceholder')}
             autoFocus
           />
           <span className="mem-form__hint">{brief.length} / 80</span>
         </label>
 
         <label className="mem-form__field mem-form__field--grow">
-          <span className="mem-form__label">正文（支持 Markdown）</span>
+          <span className="mem-form__label">{t('form.bodyLabel')}</span>
           <textarea
-            aria-label="正文"
+            aria-label={t('form.bodyAria')}
             value={body}
             onChange={e => setBody(e.target.value)}
             className="mem-form__textarea"
-            placeholder="写下完整内容…"
+            placeholder={t('form.bodyPlaceholder')}
           />
         </label>
 
         <label className="mem-form__field">
-          <span className="mem-form__label">标签（逗号分隔）</span>
+          <span className="mem-form__label">{t('form.tagsLabel')}</span>
           <input
-            aria-label="标签"
+            aria-label={t('form.tagsAria')}
             value={tagsInput}
             onChange={e => setTagsInput(e.target.value)}
             className="mem-form__input"
-            placeholder="例如：产品, 架构, 决策"
+            placeholder={t('form.tagsPlaceholder')}
           />
         </label>
 
@@ -126,13 +122,13 @@ export const MemoryEntryForm: React.FC<MemoryEntryFormProps> = ({
       </div>
 
       <div className="mem-form__footer">
-        <button type="button" className="mem-form__btn" onClick={onCancel} disabled={busy}>取消</button>
+        <button type="button" className="mem-form__btn" onClick={onCancel} disabled={busy}>{t('common.cancel')}</button>
         <button
           type="submit"
           className="mem-form__btn mem-form__btn--primary"
           disabled={busy || !brief.trim() || !body.trim()}
         >
-          {busy ? '保存中…' : (isEdit ? '保存修改' : '创建记忆')}
+          {busy ? t('common.saving') : (isEdit ? t('form.saveEdit') : t('form.createMemory'))}
         </button>
       </div>
     </form>

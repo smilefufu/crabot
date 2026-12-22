@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useLocation } from 'react-router-dom'
 import { api } from '../services/api'
 
@@ -113,6 +114,7 @@ function getTargetElementId(missing: string[]): string | null {
 }
 
 export const ConfigStatusBanner: React.FC = () => {
+  const { t } = useTranslation('common')
   const [status, setStatus] = useState<ConfigStatus | null>(null)
   const [readError, setReadError] = useState(false)
   const location = useLocation()
@@ -133,7 +135,7 @@ export const ConfigStatusBanner: React.FC = () => {
     document.head.appendChild(style)
   }, [])
 
-  if (readError) return <div className="setup-read-error" role="status">暂时无法读取模型配置。已有配置保持保留。<Link to="/setup">重新检查配置</Link></div>
+  if (readError) return <div className="setup-read-error" role="status">{t('configStatus.readError')}<Link to="/setup">{t('configStatus.recheck')}</Link></div>
   if (!status || status.configured) return null
   if (!Array.isArray(status.missing) || status.missing.length === 0) return null
 
@@ -152,7 +154,7 @@ export const ConfigStatusBanner: React.FC = () => {
     <div style={styles.banner}>
       <div style={styles.header}>
         <div style={styles.icon}>!</div>
-        <span style={styles.title}>配置未完成</span>
+        <span style={styles.title}>{t('configStatus.incomplete')}</span>
       </div>
       <ul style={styles.list}>
         {status.missing.map(msg => (
@@ -169,7 +171,7 @@ export const ConfigStatusBanner: React.FC = () => {
         onMouseEnter={e => { e.currentTarget.style.opacity = '0.85' }}
         onMouseLeave={e => { e.currentTarget.style.opacity = '1' }}
       >
-        {targetId ? '定位到配置' : '继续配置模型服务'}
+        {targetId ? t('configStatus.locate') : t('configStatus.continueSetup')}
         <span style={{ fontSize: '0.75rem' }}>→</span>
       </Link>
     </div>

@@ -1,19 +1,17 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
 import { Loading } from '../../components/Common/Loading'
 import { useToast } from '../../contexts/ToastContext'
 import { sceneProfileService, sceneToKey, type SceneProfile } from '../../services/memory'
+import { formatDateTime } from '../../utils/format'
 
 type FilterType = '' | 'friend' | 'group_session'
 type GovernanceFilter = 'all' | 'missing-content' | 'missing-source' | 'recent-updated' | 'recent-declared'
-
-const SCENE_TYPE_LABELS: Record<string, string> = {
-  friend: '好友',
-  group_session: '群聊',
-}
+type GovernanceTagKey = 'missingContent' | 'missingSource' | 'recentUpdated' | 'recentDeclared'
 
 const SCENE_TYPE_COLORS: Record<string, { bg: string; color: string }> = {
   friend: { bg: 'rgba(59, 130, 246, 0.12)', color: '#3b82f6' },
@@ -25,12 +23,12 @@ function isRecent(value?: string | null): boolean {
   return Date.now() - new Date(value).getTime() < 7 * 24 * 60 * 60 * 1000
 }
 
-function buildGovernanceTags(profile: SceneProfile): string[] {
-  const tags: string[] = []
-  if (!profile.content.trim()) tags.push('缺描述')
-  if (!profile.source_memory_ids || profile.source_memory_ids.length === 0) tags.push('无来源')
-  if (isRecent(profile.updated_at)) tags.push('最近更新')
-  if (isRecent(profile.last_declared_at)) tags.push('最近声明')
+function buildGovernanceTags(profile: SceneProfile): GovernanceTagKey[] {
+  const tags: GovernanceTagKey[] = []
+  if (!profile.content.trim()) tags.push('missingContent')
+  if (!profile.source_memory_ids || profile.source_memory_ids.length === 0) tags.push('missingSource')
+  if (isRecent(profile.updated_at)) tags.push('recentUpdated')
+  if (isRecent(profile.last_declared_at)) tags.push('recentDeclared')
   return tags
 }
 
@@ -50,6 +48,7 @@ function matchesGovernanceFilter(profile: SceneProfile, filter: GovernanceFilter
 }
 
 export const SceneProfileList: React.FC = () => {
+  const { t } = useTranslation('memory')
   const toast = useToast()
   const navigate = useNavigate()
 
@@ -68,13 +67,13 @@ export const SceneProfileList: React.FC = () => {
       setProfiles(result.profiles)
       setServiceError('')
     } catch (err) {
-      const msg = 'Memory 服务未运行，请确认 Memory 模块已启动'
+      const msg = t('common.serviceNotRunning')
       setServiceError(msg)
       toast.error(err instanceof Error ? err.message : msg)
     } finally {
       setLoading(false)
     }
-  }, [filter, toast])
+  }, [filter, t, toast])
 
   useEffect(() => {
     load()
@@ -88,8 +87,8 @@ export const SceneProfileList: React.FC = () => {
   return (
     <MainLayout>
       <div style={{ marginBottom: '2rem' }}>
-        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>场景画像</h1>
-        <p style={{ color: 'var(--text-secondary)' }}>查看 Memory 模块中各场景的画像数据</p>
+        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '0.5rem' }}>{t('sceneList.title')}</h1>
+        <p style={{ color: 'var(--text-secondary)' }}>{t('sceneList.subtitle')}</p>
       </div>
 
       {serviceError && (
@@ -104,7 +103,7 @@ export const SceneProfileList: React.FC = () => {
       {!serviceError && (
         <>
           <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '1.5rem', flexWrap: 'wrap' }}>
-            <span style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>场景类型：</span>
+            <span style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>{t('sceneList.sceneTypeLabel')}</span>
             <select
               value={filter}
               onChange={e => setFilter(e.target.value as FilterType)}
@@ -116,14 +115,14 @@ export const SceneProfileList: React.FC = () => {
                 color: 'var(--text-primary)',
               }}
             >
-              <option value="">全部</option>
-              <option value="friend">好友</option>
-              <option value="group_session">群聊</option>
+              <option value="">{t('common.all')}</option>
+              <option value="friend">{t('sceneTypes.friend')}</option>
+              <option value="group_session">{t('sceneTypes.group_session')}</option>
             </select>
             <label style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              治理筛选
+              {t('sceneList.governanceFilter')}
               <select
-                aria-label="治理筛选"
+                aria-label={t('sceneList.governanceFilter')}
                 value={governanceFilter}
                 onChange={e => setGovernanceFilter(e.target.value as GovernanceFilter)}
                 style={{
@@ -134,15 +133,15 @@ export const SceneProfileList: React.FC = () => {
                   color: 'var(--text-primary)',
                 }}
               >
-                <option value="all">全部</option>
-                <option value="missing-content">仅看缺描述</option>
-                <option value="missing-source">仅看无来源</option>
-                <option value="recent-updated">最近更新</option>
-                <option value="recent-declared">最近声明</option>
+                <option value="all">{t('sceneList.governance.all')}</option>
+                <option value="missing-content">{t('sceneList.governance.missingContent')}</option>
+                <option value="missing-source">{t('sceneList.governance.missingSource')}</option>
+                <option value="recent-updated">{t('sceneList.governance.recentUpdated')}</option>
+                <option value="recent-declared">{t('sceneList.governance.recentDeclared')}</option>
               </select>
             </label>
             <Button variant="secondary" onClick={load}>
-              刷新
+              {t('common.refresh')}
             </Button>
           </div>
 
@@ -151,7 +150,7 @@ export const SceneProfileList: React.FC = () => {
               <Loading />
             ) : visibleProfiles.length === 0 ? (
               <div style={{ color: 'var(--text-secondary)', textAlign: 'center', padding: '2rem' }}>
-                暂无场景画像
+                {t('sceneList.empty')}
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
@@ -159,10 +158,8 @@ export const SceneProfileList: React.FC = () => {
                   const key = sceneToKey(profile.scene)
                   const sceneType = profile.scene.type
                   const badgeStyle = SCENE_TYPE_COLORS[sceneType] ?? { bg: 'rgba(0,0,0,0.1)', color: 'var(--text-secondary)' }
-                  const lastDeclared = profile.last_declared_at
-                    ? new Date(profile.last_declared_at).toLocaleString('zh-CN')
-                    : '—'
-                  const updatedAt = new Date(profile.updated_at).toLocaleString('zh-CN')
+                  const lastDeclared = formatDateTime(profile.last_declared_at)
+                  const updatedAt = formatDateTime(profile.updated_at)
                   const tags = buildGovernanceTags(profile)
 
                   return (
@@ -187,7 +184,7 @@ export const SceneProfileList: React.FC = () => {
                             background: badgeStyle.bg,
                             color: badgeStyle.color,
                           }}>
-                            {SCENE_TYPE_LABELS[sceneType] ?? sceneType}
+                            {t(`sceneTypes.${sceneType}`, { defaultValue: sceneType })}
                           </span>
                           <span style={{ fontWeight: 500, fontSize: '0.95rem' }}>
                             {profile.label || key}
@@ -206,7 +203,7 @@ export const SceneProfileList: React.FC = () => {
                             overflow: 'hidden',
                           }}
                         >
-                          {profile.content.trim() || '暂无描述'}
+                          {profile.content.trim() || t('sceneList.noDescription')}
                         </div>
                         {tags.length > 0 && (
                           <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', marginBottom: '0.5rem' }}>
@@ -220,14 +217,14 @@ export const SceneProfileList: React.FC = () => {
                                   fontSize: '0.75rem',
                                 }}
                               >
-                                {tag}
+                                {t(`sceneList.tags.${tag}`)}
                               </span>
                             ))}
                           </div>
                         )}
                         <div style={{ display: 'flex', gap: '1.5rem', fontSize: '0.8rem', color: 'var(--text-secondary)', flexWrap: 'wrap' }}>
-                          <span>更新：{updatedAt}</span>
-                          <span>最近声明：{lastDeclared}</span>
+                          <span>{t('sceneList.updatedAt', { time: updatedAt })}</span>
+                          <span>{t('sceneList.lastDeclaredAt', { time: lastDeclared })}</span>
                         </div>
                       </div>
                       <Button
@@ -235,7 +232,7 @@ export const SceneProfileList: React.FC = () => {
                         onClick={() => navigate('/memory/scenes/' + encodeURIComponent(key))}
                         style={{ flexShrink: 0, padding: '0.25rem 0.75rem', fontSize: '0.85rem' }}
                       >
-                        详情
+                        {t('common.details')}
                       </Button>
                     </div>
                   )

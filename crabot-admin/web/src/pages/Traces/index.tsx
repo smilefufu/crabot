@@ -4,6 +4,7 @@
  */
 import React, { useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { ManagersView } from './ManagersView'
 import { WorkersView } from './WorkersView'
@@ -12,6 +13,7 @@ import './TraceOverview.css'
 type Tab = 'managers' | 'workers'
 
 export const Traces: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const [searchParams] = useSearchParams()
   const [tab, setTab] = useState<Tab>(searchParams.get('tab') === 'workers' ? 'workers' : 'managers')
 
@@ -19,17 +21,17 @@ export const Traces: React.FC = () => {
     <MainLayout>
       <div className="trace-overview">
         <header className="trace-overview__heading">
-          <h1>运行记录</h1>
+          <h1>{t('overview.title')}</h1>
         </header>
-        <div className="trace-overview__tabs" role="tablist" aria-label="运行记录视图">
+        <div className="trace-overview__tabs" role="tablist" aria-label={t('overview.tabsAria')}>
           <button className={tab === 'managers' ? 'is-active' : ''} type="button" role="tab" aria-selected={tab === 'managers'} onClick={() => setTab('managers')}>
-            会话
+            {t('overview.tabManagers')}
           </button>
           <button className={tab === 'workers' ? 'is-active' : ''} type="button" role="tab" aria-selected={tab === 'workers'} onClick={() => setTab('workers')}>
-            执行器
+            {t('overview.tabWorkers')}
           </button>
         </div>
-        <div className="trace-overview__content" role="tabpanel" aria-label={tab === 'managers' ? '会话' : '执行器'}>
+        <div className="trace-overview__content" role="tabpanel" aria-label={tab === 'managers' ? t('overview.tabManagers') : t('overview.tabWorkers')}>
           {tab === 'managers' ? <ManagersView /> : <WorkersView />}
         </div>
       </div>

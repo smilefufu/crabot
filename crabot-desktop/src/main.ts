@@ -11,7 +11,9 @@ import { homedir } from 'node:os'
 import { access, mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises'
 import { mkdirSync, readFileSync, existsSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import type { DesktopDiagnostics } from 'crabot-client'
+import { resolveLocale, type DesktopDiagnostics, type SupportedLocale } from 'crabot-client'
+import { DesktopLocaleStore } from './locale-store.js'
+import { tDesktop } from './i18n.js'
 import { pathToFileURL, fileURLToPath } from 'node:url'
 import { DesktopController } from './controller.js'
 import { showStartupPage } from './startup-page.js'
@@ -60,6 +62,10 @@ let instanceHandlerRegistered = false
 let preparingData = false
 let startupPage: Awaited<ReturnType<typeof showStartupPage>> | undefined
 let mainSession: Electron.Session | undefined
+let localeStore: DesktopLocaleStore | undefined
+const systemLocale = () => { try { return app.getLocale() } catch { return '' } }
+const currentLocale = (): SupportedLocale => localeStore ? localeStore.getEffectiveLocale() : resolveLocale('auto', systemLocale())
+const t = (key: Parameters<typeof tDesktop>[1], params?: Record<string, string | number>) => tDesktop(currentLocale(), key, params)
 
 // OS entries the removal handoff needs from the running GUI.
 type RemovalEntries = { unregisterLoginItem: () => Promise<unknown>; programsMenu: string; desktop: string }
@@ -73,7 +79,7 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
   return pendingUninstall ||= (async () => {
     let code = 1
     try {
-      if (!app.isPackaged) throw Object.assign(new Error('只有已安装的应用可以卸载。'), { code: 'CRABOT_DESKTOP_INSTALLATION' })
+      if (!app.isPackaged) throw Object.assign(new Error(t('uninstall.onlyPackaged')), { code: 'CRABOT_DESKTOP_INSTALLATION' })
       const { runRemovalFromGui } = await import('./removal-handoff.js')
       const gui = path.join(installRoot, 'program', 'gui', 'Crabot.exe')
       const result = await runRemovalFromGui({ installRoot, home: homedir(), env: process.env, guiPid: process.pid,
@@ -84,14 +90,14 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
         notifyPathChange: async core => (await loadBootstrap('cli-path-notification.mjs')).notifyCliPathChange(core, process.env),
         uninstallerExists: existsSync,
         confirm: async facts => {
-          const answer = await dialog.showMessageBox({ type: 'question', title: facts.continuing ? '继续卸载' : '卸载 CRABOT',
-            message: facts.continuing ? '上次卸载尚未完成，现在继续？' : '卸载 CRABOT，并保留数据？',
+          const answer = await dialog.showMessageBox({ type: 'question', title: facts.continuing ? t('uninstall.continueTitle') : t('uninstall.title'),
+            message: facts.continuing ? t('uninstall.continueMessage') : t('uninstall.message'),
             detail: facts.resuming
-              ? `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n将按上次确定的范围继续移除；共享服务及正在进行的任务将按正常退出停止。`
-              : `程序位置：${facts.root}\n数据位置：${facts.dataDir}\n共享服务及正在进行的任务将按正常退出停止。\n勾选下方的删除后，聊天记录、配置、记忆和已安装的任务依赖将一并删除；数据目录中的工作成果保留。`,
-            buttons: ['取消', facts.continuing ? '继续卸载' : '卸载'], defaultId: 0, cancelId: 0,
+              ? t('uninstall.resumeDetail', { root: facts.root, dataDir: facts.dataDir })
+              : t('uninstall.freshDetail', { root: facts.root, dataDir: facts.dataDir }),
+            buttons: [t('common.cancel'), facts.continuing ? t('uninstall.continueButton') : t('uninstall.button')], defaultId: 0, cancelId: 0,
             // A resumed removal keeps the scope chosen before; the box is not offered again.
-            ...(facts.resuming ? {} : { checkboxLabel: '同时删除应用数据（不可恢复）', checkboxChecked: false }) })
+            ...(facts.resuming ? {} : { checkboxLabel: t('uninstall.deleteDataCheckbox'), checkboxChecked: false }) })
           return { confirmed: answer.response === 1, deleteData: answer.checkboxChecked }
         },
         // The application is the one that starts the removal program, from every
@@ -108,18 +114,18 @@ function uninstallInstallation(installRoot: string, entries: RemovalEntries): Pr
         const value = result.error as { code?: unknown; message?: string }
         bootstrapStage('uninstall-not-started', { code: typeof value.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'CRABOT_DESKTOP_INSTALLATION',
           detail: `[${result.stage}] ${(value.message ?? '').slice(0, 480)}` })
-        await dialog.showMessageBox({ type: 'error', title: '尚未卸载',
-          message: result.stage === 'prepared' ? '卸载程序未能启动。请重新打开 CRABOT 选择继续卸载，或运行安装目录下的 uninstall.exe。'
-            : result.stage === 'stopped' ? '未开始删除程序。服务已停止，可从菜单重新启动；登录启动项和 crabot 命令入口如已被移除，可在菜单中重新设置。'
-            : '未做任何更改，CRABOT 仍可正常使用。',
-          detail: `${(value.message ?? '请核对当前状态后重试。').slice(0, 512)}\n用户数据已保留。`, buttons: ['知道了'] })
+        await dialog.showMessageBox({ type: 'error', title: t('uninstall.notCompletedTitle'),
+          message: result.stage === 'prepared' ? t('uninstall.stagePrepared')
+            : result.stage === 'stopped' ? t('uninstall.stageStopped')
+            : t('uninstall.stageUnchanged'),
+          detail: `${(value.message ?? t('uninstall.fallbackDetail')).slice(0, 512)}\n${t('uninstall.dataPreserved')}`, buttons: [t('common.ok')] })
       }
     } catch (error) {
       const value = error as { code?: unknown; message?: string }
       bootstrapStage('uninstall-not-started', { code: typeof value.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'CRABOT_DESKTOP_INSTALLATION',
         detail: (value.message ?? '').slice(0, 512) })
-      await dialog.showMessageBox({ type: 'error', title: '尚未卸载', message: '未做任何更改，CRABOT 仍可正常使用。',
-        detail: `${(value.message ?? '请核对当前状态后重试。').slice(0, 512)}\n用户数据已保留。`, buttons: ['知道了'] })
+      await dialog.showMessageBox({ type: 'error', title: t('uninstall.notCompletedTitle'), message: t('uninstall.stageUnchanged'),
+        detail: `${(value.message ?? t('uninstall.fallbackDetail')).slice(0, 512)}\n${t('uninstall.dataPreserved')}`, buttons: [t('common.ok')] })
     } finally {
       if (uninstallRequested) { quitting = true; app.exit(code) }
       else if (code === 0) { quitting = true; app.quit() }
@@ -155,15 +161,15 @@ async function quit(): Promise<boolean> {
   if (preparingData) return false
   if (pendingUninstall) return false
   if (backgroundStop) {
-    void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: '有实例正在退出，请稍后再启动。', buttons: ['知道了'] })
+    void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: t('dialog.instanceExiting'), buttons: [t('common.ok')] })
     return false
   }
   if (pendingQuit) return pendingQuit
   pendingQuit = (async () => {
     const state = controller?.host.snapshot()
     if (state && state.phase !== 'stopped' && state.phase !== 'migration_required') {
-      const answer = await dialog.showMessageBox({ type: 'question', title: '退出 CRABOT', message: '退出将停止共享的 CRABOT 服务。',
-        detail: '正在进行的任务和其他客户端连接会受影响。关闭窗口可以继续后台运行。', buttons: ['取消', '停止服务并退出'], defaultId: 0, cancelId: 0 })
+      const answer = await dialog.showMessageBox({ type: 'question', title: t('dialog.quitTitle'), message: t('dialog.quitMessage'),
+        detail: t('dialog.quitDetail'), buttons: [t('common.cancel'), t('dialog.quitConfirm')], defaultId: 0, cancelId: 0 })
       if (answer.response !== 1) return false
     }
     // Hide the app immediately; the verified stop keeps running in this
@@ -220,6 +226,7 @@ function configureProfile(root: string) {
   app.setPath('userData', profile)
   app.setPath('sessionData', profile)
   app.setPath('temp', temporary)
+  localeStore = new DesktopLocaleStore(profile, systemLocale)
 }
 function claimInstance() {
   if (!app.requestSingleInstanceLock()) {
@@ -242,7 +249,7 @@ function claimInstance() {
       return
     }
     if (backgroundStop) {
-      void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: '有实例正在退出，请稍后再启动。', buttons: ['知道了'] })
+      void dialog.showMessageBox({ type: 'info', title: 'CRABOT', message: t('dialog.instanceExiting'), buttons: [t('common.ok')] })
       return
     }
     if (quitting) return
@@ -304,11 +311,11 @@ async function boot() {
     if (fixedWindows) {
       try {
         const management = createRequire(import.meta.url)('./bootstrap/scripts/lib/desktop-management.cjs')
-        management.requireExistingDataRoot(windowsRoot, { label: '安装目录' })
+        management.requireExistingDataRoot(windowsRoot, { label: t('dialog.installDirLabel') })
         const own = existsSync(path.join(windowsRoot, 'desktop-installation.json')) ? verifier.readDesktopInstallation(windowsRoot) : null
         const profileData = own && management.readDesktopManagement(own.dataDir)
-          ? management.requireExistingDataRoot(own.dataDir, { label: '数据目录' })
-          : management.ensurePrivateDataRoot(path.join(windowsRoot, 'data'), { label: '数据目录' })
+          ? management.requireExistingDataRoot(own.dataDir, { label: t('dialog.dataDirLabel') })
+          : management.ensurePrivateDataRoot(path.join(windowsRoot, 'data'), { label: t('dialog.dataDirLabel') })
         configureProfile(profileData)
       } catch (error) {
         dataLocationError = error
@@ -321,7 +328,7 @@ async function boot() {
       app.setAppUserModelId('com.crabot.desktop')
       mainSession = session.fromPartition('persist:crabot-desktop')
       window = createMainWindow(mainSession)
-      startupPage = await showStartupPage(window, app.getVersion(), () => preparationAbort?.abort())
+      startupPage = await showStartupPage(window, app.getVersion(), () => preparationAbort?.abort(), currentLocale)
       if (!process.argv.includes('--background')) show()
     }
     if (dataLocationError) {
@@ -411,7 +418,7 @@ async function boot() {
             mainSession = session.fromPath(path.join(directory, 'desktop-profile/Partitions/crabot-desktop'))
             profileRoot = directory
             window = createMainWindow(mainSession)
-            startupPage = await showStartupPage(window, app.getVersion(), () => preparationAbort?.abort())
+            startupPage = await showStartupPage(window, app.getVersion(), () => preparationAbort?.abort(), currentLocale)
             if (!process.argv.includes('--background')) show()
           },
           progress: (message, cancellable) => { void startupPage?.update(message, '', false, cancellable).catch(() => {}) },
@@ -469,7 +476,7 @@ async function boot() {
             const { discoverLegacyDesktopTakeover } = await loadCore('scripts/lib/legacy-desktop-discovery.mjs')
             const legacy = await discoverLegacyDesktopTakeover({ root, source: {} })
             if (!legacy && existsSync(path.join(root, 'data')) && !existsSync(path.join(root, 'desktop-installation.json'))) {
-              throw Object.assign(new Error('此处有数据，但尚未核实对应的受支持旧发行程序。'), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
+              throw Object.assign(new Error(t('dialog.legacyUnsupported')), { code: 'CRABOT_LEGACY_UNSUPPORTED' })
             }
             return legacy
           },
@@ -495,7 +502,7 @@ async function boot() {
         })
         show()
         const retry = startupPage ? await startupPage.retry(error, path.join(app.getPath('userData'), 'bootstrap.log'))
-          : (await dialog.showMessageBox({ type: 'error', title: '选择数据位置', message: error instanceof Error ? error.message : String(error), buttons: ['重试', '退出 Crabot'], cancelId: 1 })).response === 0
+          : (await dialog.showMessageBox({ type: 'error', title: t('dialog.dataLocationTitle'), message: error instanceof Error ? error.message : String(error), buttons: [t('common.retry'), t('common.quitCrabot')], cancelId: 1 })).response === 0
         if (!retry) { quitting = true; app.quit(); return }
       } finally { preparingData = false; preparationAbort = undefined }
     }
@@ -506,7 +513,7 @@ async function boot() {
     if (installation && resolved !== dataRoot) throw Object.assign(new Error('Installed data binding changed'), { code: 'CRABOT_DESKTOP_INSTALLATION' })
     dataRoot = resolved
     const management = (await loadCore('scripts/lib/desktop-management.cjs')).default
-    dataRoot = installation || existsSync(dataRoot) ? management.requireExistingDataRoot(dataRoot, { label: '数据目录' }) : management.ensurePrivateDataRoot(dataRoot, { label: '数据目录' })
+    dataRoot = installation || existsSync(dataRoot) ? management.requireExistingDataRoot(dataRoot, { label: t('dialog.dataDirLabel') }) : management.ensurePrivateDataRoot(dataRoot, { label: t('dialog.dataDirLabel') })
     if (!installation) configureProfile(dataRoot)
   } catch (error) { initialError = error }
   bootstrapStage('data-location-checked')
@@ -522,10 +529,11 @@ async function boot() {
   const background = process.argv.includes('--background') || startup.launchedAtLogin()
   await access(path.join(coreRoot, 'crabot-admin/dist/web/desktop.html'))
   controller = new DesktopController({ coreRoot, dataRoot, appVersion: app.getVersion(), platform: process.platform as 'darwin' | 'win32' | 'linux', packaged: app.isPackaged, verifyBinding, loginStartup: startup,
+    getLocale: currentLocale,
     loginStartupRecovered: state => {
       if (state) { startupState = state; updateMenus() }
-      else void dialog.showMessageBox({ type: 'warning', message: '登录启动设置尚未恢复。',
-        detail: '服务仍按正常流程恢复。请在系统登录项中核对 CRABOT，也可从应用菜单重新设置。更新记录和业务数据已保留。', buttons: ['知道了'] }).catch(() => {})
+      else void dialog.showMessageBox({ type: 'warning', message: t('dialog.loginStartupNotRestored'),
+        detail: t('dialog.loginStartupNotRestoredDetail'), buttons: [t('common.ok')] }).catch(() => {})
     } })
   let driver = null, configurationError = false
   const beginUpdateExit = () => { quitting = true; return () => { quitting = false } }
@@ -536,7 +544,7 @@ async function boot() {
       entries: { home: homedir(), platform: process.platform, env: process.env, shell,
         desktopDir: process.platform === 'win32' ? resolveWindowsDesktopDir(homedir(), process.env, app) : undefined } }) }) }
   catch { configurationError = true }
-  updates = new UpdateDialog({ version: app.getVersion(), driver, configurationError, show: options => dialog.showMessageBox(options),
+  updates = new UpdateDialog({ version: app.getVersion(), driver, configurationError, getLocale: currentLocale, show: options => dialog.showMessageBox(options),
     activity: () => controller!.updateActivity(), prepareInstall: async (update, install) => {
       if ('kind' in update) await install()
       else {
@@ -544,7 +552,7 @@ async function boot() {
         await controller!.prepareUpdate(update, install)
       }
     } })
-  artifacts = new ArtifactWindows(controller.host, () => { if (!quitting) updateMenus() })
+  artifacts = new ArtifactWindows(controller.host, () => { if (!quitting) updateMenus() }, currentLocale)
   const privateSession = mainSession ?? session.fromPartition('persist:crabot-desktop')
   privateSession.setPermissionRequestHandler((contents, permission, callback, details) =>
     callback(allowsDesktopClipboardWrite(contents, window?.webContents, permission, details)))
@@ -568,14 +576,14 @@ async function boot() {
     selectWorkspace: () => selectWorkspaceDirectory(controller!.host, async () => {
       const owner = window
       if (!owner || owner.isDestroyed()) return null
-      const selected = await dialog.showOpenDialog(owner, { title: '选择工作目录迁移位置', buttonLabel: '选择这个文件夹', properties: ['openDirectory'] })
+      const selected = await dialog.showOpenDialog(owner, { title: t('dialog.selectWorkspaceTitle'), buttonLabel: t('dialog.selectWorkspaceButton'), properties: ['openDirectory'] })
       if (selected.canceled || selected.filePaths.length !== 1) return null
       return selected.filePaths[0]
     }),
     exportDiagnostics: async id => {
       const report = reports.get(id)
       if (!report) return false
-      const chosen = await dialog.showSaveDialog({ title: '导出基础诊断', defaultPath: 'crabot-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] })
+      const chosen = await dialog.showSaveDialog({ title: t('dialog.exportDiagnosticsTitle'), defaultPath: 'crabot-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (chosen.canceled || !chosen.filePath) return false
       const temporary = chosen.filePath + '.tmp-' + randomUUID()
       let created = false
@@ -585,11 +593,21 @@ async function boot() {
       } catch { return false }
       finally { if (created) await rm(temporary, { force: true }).catch(() => {}) }
     },
+    getLocale: () => localeStore?.getPreference() ?? 'auto',
+    setLocale: pref => {
+      const saved = localeStore ? localeStore.setPreference(pref) : pref
+      if (tray) {
+        const phase = controller?.host.snapshot().phase
+        tray.setToolTip(t(phase === 'ready' ? 'tray.running' : phase === 'stopped' ? 'tray.stopped' : 'tray.checking'))
+        updateMenus()
+      }
+      return saved
+    },
   })
   controller.host.subscribe(state => {
     console.info(JSON.stringify({ component: 'desktop', phase: state.phase, at: new Date().toISOString(), ...('code' in state && state.code ? { code: state.code } : {}) }))
     if (!window?.isDestroyed() && window?.webContents.mainFrame && isTrustedFrame(window.webContents.mainFrame, window.webContents)) window.webContents.send('desktop:state', state)
-    tray?.setToolTip(`CRABOT · ${state.phase === 'ready' ? '运行中' : state.phase === 'stopped' ? '已停止' : '正在检查'}`)
+    tray?.setToolTip(t(state.phase === 'ready' ? 'tray.running' : state.phase === 'stopped' ? 'tray.stopped' : 'tray.checking'))
     if (tray) updateMenus()
   })
   const openLink = (url: string) => { if (artifacts!.open(url)) return; const allowed = externalUrl(url); if (allowed) void shell.openExternal(allowed) }
@@ -609,10 +627,10 @@ async function boot() {
     try {
       startupState = await startup.set(enabled)
       if (startupState.approvalRequired) {
-        const answer = await dialog.showMessageBox({ type: 'info', message: '登录启动还需要系统允许。', detail: '请在系统设置的“通用 → 登录项”中允许 CRABOT。', buttons: ['知道了', '打开系统设置'] })
+        const answer = await dialog.showMessageBox({ type: 'info', message: t('dialog.loginStartupApproval'), detail: t('dialog.loginStartupApprovalDetail'), buttons: [t('common.ok'), t('dialog.openSystemSettings')] })
         if (answer.response === 1) await shell.openExternal('x-apple.systempreferences:com.apple.LoginItems-Settings.extension')
       }
-    } catch (error) { await dialog.showMessageBox({ type: 'error', message: '登录启动设置未完成。', detail: error instanceof Error ? error.message : '请检查系统登录项后重试。' }) }
+    } catch (error) { await dialog.showMessageBox({ type: 'error', message: t('dialog.loginStartupIncomplete'), detail: error instanceof Error ? error.message : t('dialog.loginStartupFallbackDetail') }) }
     finally { updateMenus() }
   }
   async function installCli() {
@@ -620,46 +638,46 @@ async function boot() {
     installingCli = true
     updateMenus()
     try {
-      const answer = await dialog.showMessageBox({ type: 'question', title: '安装管理命令', message: '为当前用户安装 crabot 命令？',
-        detail: '将添加用户级命令入口并配置 PATH。之后可在新终端中用 crabot status 等命令管理本机共享实例。',
-        buttons: ['取消', '安装命令'], defaultId: 0, cancelId: 0 })
+      const answer = await dialog.showMessageBox({ type: 'question', title: t('dialog.cliInstallTitle'), message: t('dialog.cliInstallMessage'),
+        detail: t('dialog.cliInstallDetail'),
+        buttons: [t('common.cancel'), t('dialog.cliInstallButton')], defaultId: 0, cancelId: 0 })
       if (answer.response !== 1) return
       const { installDesktopCli } = await loadCore('scripts/lib/desktop-cli-install.mjs')
       const result = await installDesktopCli({ coreRoot, dataDir: dataRoot })
-      await dialog.showMessageBox({ type: 'info', title: '管理命令', message: 'crabot 命令入口已安装。',
-        detail: result.notification_sent ? '请打开一个新终端使用。' : '系统环境通知尚未完成。新终端若仍未识别命令，请注销并重新登录后使用。', buttons: ['知道了'] })
+      await dialog.showMessageBox({ type: 'info', title: t('dialog.cliTitle'), message: t('dialog.cliInstalled'),
+        detail: result.notification_sent ? t('dialog.cliNotifySent') : t('dialog.cliNotifyPending'), buttons: [t('common.ok')] })
     } catch (error) {
       const value = error as { code?: string; message?: string }
-      await dialog.showMessageBox({ type: 'error', title: '管理命令尚未安装完成',
-        message: value.code === 'CRABOT_CLI_INSTALL_REQUIRED' && value.message ? value.message : '命令注册未完成，请检查安装和用户目录的访问权限后重试。',
-        detail: '可以再次从此菜单继续安装。服务和业务数据保留。', buttons: ['知道了'] })
+      await dialog.showMessageBox({ type: 'error', title: t('dialog.cliInstallFailedTitle'),
+        message: value.code === 'CRABOT_CLI_INSTALL_REQUIRED' && value.message ? value.message : t('dialog.cliInstallFailedMessage'),
+        detail: t('dialog.cliInstallFailedDetail'), buttons: [t('common.ok')] })
     } finally { installingCli = false; if (!quitting) updateMenus() }
   }
   async function cleanupLegacyPrograms() {
     if (!installation || cleaningLegacyPrograms) return
     cleaningLegacyPrograms = true; updateMenus()
-    try { await showLegacyProgramCleanup(installation.root, dialog) }
+    try { await showLegacyProgramCleanup(installation.root, dialog, undefined, currentLocale()) }
     finally { cleaningLegacyPrograms = false; updateMenus() }
   }
   function updateMenus() {
-    const legacyCleanupItems = () => installation ? [{ label: cleaningLegacyPrograms ? '正在检查旧程序…' : '清理旧程序…',
+    const legacyCleanupItems = () => installation ? [{ label: cleaningLegacyPrograms ? t('menu.checkingLegacy') : t('menu.cleanLegacy'),
       enabled: !cleaningLegacyPrograms && !pendingUninstall && !quitting, click: () => { void cleanupLegacyPrograms() } }] : []
-    const cliItems = () => ubuntuDeb ? [] : [{ label: installingCli ? '正在安装 crabot 命令…' : '安装 crabot 命令…',
+    const cliItems = () => ubuntuDeb ? [] : [{ label: installingCli ? t('menu.installingCli') : t('menu.installCli'),
       enabled: app.isPackaged && !installingCli && controller?.host.snapshot().phase !== 'migration_required', click: () => { void installCli() } }]
     // macOS has no removal at all: the user drops the App from Applications.
-    const uninstallItems = () => ubuntuDeb || process.platform === 'darwin' ? [] : [{ label: pendingUninstall ? '正在卸载 CRABOT…' : '卸载 CRABOT…',
+    const uninstallItems = () => ubuntuDeb || process.platform === 'darwin' ? [] : [{ label: pendingUninstall ? t('menu.uninstalling') : t('menu.uninstall'),
       enabled: !!requestUninstall && !pendingUninstall && !cleaningLegacyPrograms && !quitting, click: () => { void requestUninstall?.() } }]
-    const startupItem = () => ({ label: '登录后在后台启动' + (startupState.approvalRequired ? '（待系统允许）' : ''), type: 'checkbox' as const,
+    const startupItem = () => ({ label: startupState.approvalRequired ? t('menu.startAtLoginApprovalRequired') : t('menu.startAtLogin'), type: 'checkbox' as const,
       checked: startupState.enabled || startupState.approvalRequired, enabled: startupState.supported && controller?.host.snapshot().phase !== 'migration_required',
       click: (item: Electron.MenuItem) => { void changeStartup(item.checked) } })
-    tray?.setContextMenu(Menu.buildFromTemplate([{ label: '打开 CRABOT', click: show }, { type: 'separator' },
-      { label: '启动服务', click: () => { void controller!.start() } }, { label: '停止服务', click: () => { void controller!.stop() } },
-      { type: 'separator' }, startupItem(), ...cliItems(), ...legacyCleanupItems(), ...uninstallItems(), { label: '检查更新…', click: () => { void updates!.open() } }, { label: '退出 CRABOT', click: () => { void quit() } }]))
+    tray?.setContextMenu(Menu.buildFromTemplate([{ label: t('common.openCrabot'), click: show }, { type: 'separator' },
+      { label: t('menu.startService'), click: () => { void controller!.start() } }, { label: t('menu.stopService'), click: () => { void controller!.stop() } },
+      { type: 'separator' }, startupItem(), ...cliItems(), ...legacyCleanupItems(), ...uninstallItems(), { label: t('menu.checkUpdates'), click: () => { void updates!.open() } }, { label: t('common.quitCrabot'), click: () => { void quit() } }]))
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-      { label: 'CRABOT', submenu: [{ label: '打开 CRABOT', click: show }, startupItem(),
+      { label: 'CRABOT', submenu: [{ label: t('common.openCrabot'), click: show }, startupItem(),
         ...cliItems(), ...legacyCleanupItems(), ...uninstallItems(),
-        { label: '检查更新…', click: () => { void updates!.open() } }, { type: 'separator' }, { label: '退出 CRABOT', accelerator: 'CommandOrControl+Q', click: () => { void quit() } }] },
-      { label: '文件', submenu: [{ label: '保存当前附件…', accelerator: 'CommandOrControl+S', enabled: artifacts?.hasFocused(), click: () => { artifacts?.saveFocused() } }] },
+        { label: t('menu.checkUpdates'), click: () => { void updates!.open() } }, { type: 'separator' }, { label: t('common.quitCrabot'), accelerator: 'CommandOrControl+Q', click: () => { void quit() } }] },
+      { label: t('menu.file'), submenu: [{ label: t('menu.saveAttachment'), accelerator: 'CommandOrControl+S', enabled: artifacts?.hasFocused(), click: () => { artifacts?.saveFocused() } }] },
       { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' },
     ]))
   }
@@ -708,13 +726,13 @@ void boot().catch(async error => {
   const code = typeof error?.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(error.code) ? error.code : 'DESKTOP_BOOT_FAILED'
   bootstrapStage('failed', { code, detail: error instanceof Error ? error.message : String(error) })
   await app.whenReady()
-  let message = 'CRABOT 启动失败。'
+  let message = t('boot.failed')
   console.error(error)
   if (['CRABOT_MAC_APP_BINDING', 'CRABOT_MAC_ADMISSION', 'CRABOT_DATA_MISSING', 'CRABOT_DATA_NOT_PRIVATE', 'CRABOT_DESKTOP_TAKEOVER_REQUIRED'].includes(error?.code)) message = error.message
-  if (['CRABOT_DESKTOP_REMOVAL', 'CRABOT_DESKTOP_REMOVAL_PENDING'].includes(error?.code)) message = 'CRABOT 卸载尚未完成。请继续卸载，或使用同版/更高版离线安装器修复。用户数据已保留。'
-  else if (['CRABOT_DESKTOP_INSTALLATION', 'CRABOT_CORE_INTEGRITY'].includes(error?.code)) message = 'CRABOT 安装位置、内置文件或版本对未通过校验，请使用同版或更高版安装包修复。已有数据保留。'
+  if (['CRABOT_DESKTOP_REMOVAL', 'CRABOT_DESKTOP_REMOVAL_PENDING'].includes(error?.code)) message = t('boot.removalPending')
+  else if (['CRABOT_DESKTOP_INSTALLATION', 'CRABOT_CORE_INTEGRITY'].includes(error?.code)) message = t('boot.integrityFailed')
   if (error instanceof Error && message !== error.message) message += `\n${error.message}`
-  message += `\n日志：${path.join(app.getPath('userData'), 'bootstrap.log')}`
+  message += `\n${t('common.logLabel', { path: path.join(app.getPath('userData'), 'bootstrap.log') })}`
   await dialog.showMessageBox({ type: 'error', message })
   quitting = true; app.quit()
 })

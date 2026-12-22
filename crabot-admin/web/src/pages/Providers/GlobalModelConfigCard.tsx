@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 import { providerService } from '../../services/provider'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -20,6 +21,7 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
   embedded = false,
   onSaved,
 }) => {
+  const { t } = useTranslation('providers')
   const toast = useToast()
   const [config, setConfig] = useState<GlobalModelConfig>({})
   const [saving, setSaving] = useState(false)
@@ -41,10 +43,10 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
     try {
       setSaving(true)
       await providerService.updateGlobalConfig(config)
-      toast.success('默认模型配置已保存')
+      toast.success(t('global.saved'))
       onSaved?.()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('global.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -57,16 +59,16 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
   const canSave = !!config.default_llm_provider_id && !!config.default_llm_model_id
   const selectedModel = selectedLlmProvider?.models.find(model => model.model_id === config.default_llm_model_id)
 
-  if (loading) return <p role="status">正在读取默认模型配置…</p>
-  if (readError) return <div role="alert">无法读取默认模型配置，已有设置保持保留。<Button variant="secondary" onClick={() => setRetry(value => value + 1)}>重新检查</Button></div>
+  if (loading) return <p role="status">{t('global.loading')}</p>
+  if (readError) return <div role="alert">{t('global.readError')}<Button variant="secondary" onClick={() => setRetry(value => value + 1)}>{t('global.recheck')}</Button></div>
 
   const body = (
     <div className="global-model-form">
       <div className="global-model-row">
         <Select
-          label="供应商"
+          label={t('global.providerLabel')}
           options={[
-            { value: '', label: '— 未设置 —' },
+            { value: '', label: t('global.unset') },
             ...llmProviders.map(p => ({ value: p.id, label: `${p.name}  ·  ${p.format}` })),
           ]}
           value={config.default_llm_provider_id || ''}
@@ -83,7 +85,7 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
         />
         {selectedLlmProvider && (
           <Select
-            label="模型"
+            label={t('global.modelLabel')}
             options={selectedLlmProvider.models
               .filter(m => m.type === 'llm')
               .map(m => ({
@@ -95,12 +97,12 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
           />
         )}
       </div>
-      {selectedModel && <><ModelCapabilities model={selectedModel} /><p className="global-model-hint">能力自动填写，平时无需调整。</p></>}
-      <details className="partner-advanced"><summary>高级：生图模型</summary><div className="global-model-row">
+      {selectedModel && <><ModelCapabilities model={selectedModel} /><p className="global-model-hint">{t('global.capabilitiesHint')}</p></>}
+      <details className="partner-advanced"><summary>{t('global.advancedImage')}</summary><div className="global-model-row">
         <Select
-          label="生图供应商"
+          label={t('global.imageProviderLabel')}
           options={[
-            { value: '', label: '— 未设置 —' },
+            { value: '', label: t('global.unset') },
             ...imageProviders.map(p => ({ value: p.id, label: `${p.name}  ·  ${p.format}` })),
           ]}
           value={config.default_image_provider_id || ''}
@@ -118,7 +120,7 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
         />
         {selectedImageProvider && (
           <Select
-            label="生图模型"
+            label={t('global.imageModelLabel')}
             options={selectedImageProvider.models
               .filter(m => m.type === 'image')
               .map(m => ({ value: m.model_id, label: m.display_name }))}
@@ -134,11 +136,11 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
       </details>
       <div className="global-model-actions">
         <Button variant="primary" onClick={handleSave} disabled={saving || !canSave}>
-          {saving ? '保存中...' : '保存为全局默认'}
+          {saving ? t('global.saving') : t('global.saveButton')}
         </Button>
         {!canSave && (
           <span className="global-model-hint">
-            选定供应商和模型后才能保存
+            {t('global.selectHint')}
           </span>
         )}
       </div>
@@ -152,7 +154,7 @@ export const GlobalModelConfigCard: React.FC<GlobalModelConfigCardProps> = ({
   return (
     <Card>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
-        <h3 style={{ margin: 0, color: 'var(--primary)' }}>默认模型配置</h3>
+        <h3 style={{ margin: 0, color: 'var(--primary)' }}>{t('global.cardTitle')}</h3>
       </div>
       {body}
     </Card>

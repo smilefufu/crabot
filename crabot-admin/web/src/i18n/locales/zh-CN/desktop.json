@@ -1,0 +1,69 @@
+{
+  "host": {
+    "serviceUnavailable": "本机服务尚未连接"
+  },
+  "gate": {
+    "titles": {
+      "discovering": "正在发现本机服务",
+      "starting": "正在启动 CRABOT",
+      "stopping": "正在停止服务",
+      "authenticating": "正在建立本机连接",
+      "stopped": "CRABOT 服务已停止",
+      "disconnected": "与本机服务的连接已断开",
+      "migration_required": "发现已有 CRABOT 部署",
+      "error": "CRABOT 暂时无法启动",
+      "ready": "CRABOT 已就绪"
+    },
+    "bridgeUnavailable": "本地界面连接未能加载。请重新启动 CRABOT；仍无法恢复时请修复安装。",
+    "stateUnreadable": "无法读取本机状态。可重新检查连接，或从应用菜单重新启动。",
+    "defaultMessage": "请稍候，正在检查当前用户的本机实例。",
+    "startService": "启动服务",
+    "recheckConnection": "重新检查连接",
+    "openDataFolder": "打开数据与日志目录",
+    "diagnostics": "本地诊断",
+    "codeLabel": "诊断代码：{{code}}",
+    "backgroundHint": "关闭窗口后继续后台运行；退出 CRABOT 会停止共享服务。"
+  },
+  "diagnostics": {
+    "ariaLabel": "本地诊断",
+    "title": "本地诊断",
+    "description": "服务无法启动时，也可以检查应用组件并导出基础诊断。",
+    "resources": {
+      "browser": "内置浏览器",
+      "computer_use": "桌面控制组件",
+      "native_helper": "本机进程校验组件"
+    },
+    "readError": "本地诊断暂时无法读取，可重新检查或修复安装。",
+    "openInDesktopApp": "请在本机 CRABOT 应用中打开诊断。",
+    "exportSaved": "诊断文件已保存。",
+    "exportNotSaved": "本次没有保存文件。可重新检查诊断后再导出。",
+    "exportFailed": "未能保存诊断文件，请重新选择可写位置。",
+    "installHelpFailed": "未能打开说明。请从原发行来源获取同版或更高版桌面安装包，并保留数据目录。",
+    "rechecking": "正在处理…",
+    "recheck": "重新检查",
+    "export": "导出基础诊断",
+    "openDataFolder": "打开数据与日志目录",
+    "installHelp": "安装与修复说明",
+    "repairNote": "内置文件损坏时，先确认共享服务已停止，再用同版或更高版安装包修复，并保留数据目录。工作用 Python 环境需单独核验，重装不会自动清空或重建已有依赖。",
+    "labels": {
+      "appVersion": "应用版本",
+      "reportTime": "报告时间",
+      "system": "系统",
+      "phase": "当前阶段",
+      "runtime": "内置环境"
+    },
+    "runtimeChecked": "入口文件已检查",
+    "runtimeFailed": "入口检查未通过，请修复安装",
+    "resourceChecked": "入口已检查",
+    "resourceFailed": "组件不可用，请修复安装",
+    "privacyNote": "组件检查不代表模型、系统授权或实际桌面任务已通过。基础诊断不包含聊天、密钥、用户路径和原始日志，也不会自动上传。",
+    "previewSummary": "查看将导出的内容"
+  },
+  "permissions": {
+    "title": "权限与能力",
+    "description": "基础聊天、脚本和内置浏览器不需要屏幕或辅助功能授权。使用桌面控制时，再开始下方设置；拒绝或暂时跳过仍可继续聊天。",
+    "taskPermissionsTitle": "任务权限单独管理",
+    "taskPermissionsDescription": "系统授权不会扩大联系人、会话或 Worker 的任务权限。这里不会申请麦克风或摄像头；音视频聊天方式按自身流程设置。",
+    "manageTemplates": "管理任务权限模板"
+  }
+}

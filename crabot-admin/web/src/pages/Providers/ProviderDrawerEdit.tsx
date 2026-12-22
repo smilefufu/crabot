@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { providerService } from '../../services/provider'
 import { Button } from '../../components/Common/Button'
 import { Input } from '../../components/Common/Input'
@@ -17,6 +18,7 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
   onSave,
   onCancel,
 }) => {
+  const { t } = useTranslation('providers')
   const toast = useToast()
   const [name, setName] = useState(provider.name)
   const [endpoint, setEndpoint] = useState(provider.endpoint)
@@ -50,10 +52,10 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
     try {
       setSaving(true)
       await providerService.updateProvider(provider.id, updateData)
-      toast.success('保存成功')
+      toast.success(t('edit.saveSuccess'))
       onSave()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('edit.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -62,15 +64,15 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-        <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>编辑供应商</h3>
-        <span style={{ color: 'var(--text-secondary)', cursor: 'pointer' }} onClick={onCancel}>取消</span>
+        <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>{t('edit.title')}</h3>
+        <span style={{ color: 'var(--text-secondary)', cursor: 'pointer' }} onClick={onCancel}>{t('edit.cancel')}</span>
       </div>
 
       <form onSubmit={handleSubmit}>
-        <Input label="名称" value={name} onChange={e => setName(e.target.value)} required />
+        <Input label={t('edit.nameLabel')} value={name} onChange={e => setName(e.target.value)} required />
 
         <Select
-          label="API 格式"
+          label={t('edit.formatLabel')}
           options={[
             { value: 'openai', label: 'OpenAI' },
             { value: 'anthropic', label: 'Anthropic' },
@@ -81,10 +83,10 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
           disabled
         />
 
-        <Input label="端点" value={endpoint} onChange={e => setEndpoint(e.target.value)} required />
+        <Input label={t('edit.endpointLabel')} value={endpoint} onChange={e => setEndpoint(e.target.value)} required />
 
         <div className="form-group">
-          <label className="form-label">API Key</label>
+          <label className="form-label">{t('edit.apiKeyLabel')}</label>
           <div style={{ position: 'relative' }}>
             <input
               className="input"
@@ -109,18 +111,18 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
                 color: 'var(--text-secondary)',
                 fontSize: '0.85rem',
               }}
-              aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
+              aria-label={showApiKey ? t('edit.hideApiKeyAria') : t('edit.showApiKeyAria')}
             >
-              {showApiKey ? '隐藏' : '显示'}
+              {showApiKey ? t('edit.hide') : t('edit.show')}
             </button>
           </div>
         </div>
 
         <div className="form-group">
-          <label className="form-label">LLM 模型（每行一个）</label>
+          <label className="form-label">{t('edit.llmModelsLabel')}</label>
           <textarea
             className="textarea"
-            aria-label="LLM 模型（每行一个）"
+            aria-label={t('edit.llmModelsLabel')}
             value={llmText}
             onChange={e => setLlmText(e.target.value)}
             rows={4}
@@ -130,7 +132,7 @@ export const ProviderDrawerEdit: React.FC<ProviderDrawerEditProps> = ({
 
         <Button type="submit" variant="primary" disabled={saving || !name || !endpoint || !apiKey}
           style={{ width: '100%', marginTop: '0.5rem' }}>
-          {saving ? '保存中...' : '保存'}
+          {saving ? t('edit.saving') : t('edit.save')}
         </Button>
       </form>
     </div>

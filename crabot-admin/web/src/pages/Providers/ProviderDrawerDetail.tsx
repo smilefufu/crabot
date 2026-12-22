@@ -1,5 +1,7 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { providerService } from '../../services/provider'
+import { formatDateTime } from '../../utils/format'
 import { Button } from '../../components/Common/Button'
 import { StatusBadge } from '../../components/Common/StatusBadge'
 import { Tooltip } from '../../components/Common/Tooltip'
@@ -48,6 +50,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
   onDelete,
   onRefresh,
 }) => {
+  const { t } = useTranslation('providers')
   const toast = useToast()
   const [refreshing, setRefreshing] = useState(false)
   const [togglingVision, setTogglingVision] = useState<string | null>(null)
@@ -62,13 +65,13 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
       setRefreshing(true)
       const result = await providerService.refreshModels(provider.id)
       if (result.added.length > 0 || result.removed.length > 0) {
-        toast.success(`模型已同步：新增 ${result.added.length} 个，移除 ${result.removed.length} 个`)
+        toast.success(t('detail.modelsSynced', { added: result.added.length, removed: result.removed.length }))
       } else {
-        toast.success('模型列表已是最新')
+        toast.success(t('detail.modelsUpToDate'))
       }
       onRefresh()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '同步失败')
+      toast.error(err instanceof Error ? err.message : t('detail.syncFailed'))
     } finally {
       setRefreshing(false)
     }
@@ -95,7 +98,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
         ...prev,
         [modelId]: {
           status: 'error',
-          error: err instanceof Error ? err.message : '测试失败',
+          error: err instanceof Error ? err.message : t('detail.testFailed'),
         },
       }))
     }
@@ -108,10 +111,10 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
         m.model_id === modelId ? { ...m, supports_vision: !currentValue } : m
       )
       await providerService.updateProvider(provider.id, { models: updatedModels })
-      toast.success(`已${!currentValue ? '启用' : '关闭'} ${modelId} 的视觉能力标记`)
+      toast.success(t(!currentValue ? 'detail.visionEnabled' : 'detail.visionDisabled', { modelId }))
       onRefresh()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新失败')
+      toast.error(err instanceof Error ? err.message : t('detail.updateFailed'))
     } finally {
       setTogglingVision(null)
     }
@@ -125,9 +128,9 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
   const copyText = async (text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text)
-      toast.success(`${label}已复制`)
+      toast.success(t('detail.copied', { label }))
     } catch {
-      toast.error('复制失败')
+      toast.error(t('detail.copyFailed'))
     }
   }
 
@@ -141,14 +144,14 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
       await providerService.updateProvider(provider.id, { models: updatedModels })
       onRefresh()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '更新失败')
+      toast.error(err instanceof Error ? err.message : t('detail.updateFailed'))
     }
   }
 
   /** 点常用档位：立即保存并关闭 */
   const handlePresetContext = async (model: ModelInfo, value: number) => {
     await patchContext(model.model_id, value)
-    toast.success(`已设置 ${model.model_id} 上下文为 ${formatContext(value)}`)
+    toast.success(t('detail.contextSet', { modelId: model.model_id, value: formatContext(value) }))
     setCtxEditor(null)
   }
 
@@ -157,18 +160,18 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
     if (!ctxEditor || ctxEditor.modelId !== model.model_id) return
     const parsed = parseContextInput(ctxEditor.draft)
     if (parsed === null) {
-      toast.error('无法识别的值，支持 200K / 1M / 128000 形式')
+      toast.error(t('detail.contextInvalidToast'))
       return
     }
     await patchContext(model.model_id, parsed)
-    toast.success(`已设置 ${model.model_id} 上下文为 ${formatContext(parsed)}`)
+    toast.success(t('detail.contextSet', { modelId: model.model_id, value: formatContext(parsed) }))
     setCtxEditor(null)
   }
 
   /** 清除配置：回退 Agent 内置兜底 */
   const handleClearContext = async (model: ModelInfo) => {
     await patchContext(model.model_id, undefined)
-    toast.success(`已清除 ${model.model_id} 的上下文配置`)
+    toast.success(t('detail.contextCleared', { modelId: model.model_id }))
     setCtxEditor(null)
   }
 
@@ -178,7 +181,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
     const invalid = ctxEditor !== null && ctxEditor.draft.trim() !== '' && parseContextInput(ctxEditor.draft) === null
     return (
       <div className="ctx-editor">
-        <div className="ctx-editor__title">上下文窗口（token 数）</div>
+        <div className="ctx-editor__title">{t('detail.ctxTitle')}</div>
         <div className="ctx-editor__presets">
           {CONTEXT_PRESETS.map(p => (
             <button
@@ -194,16 +197,16 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
         <input
           className={`input ctx-editor__input${invalid ? ' ctx-editor__input--invalid' : ''}`}
           value={ctxEditor?.draft ?? ''}
-          placeholder="自定义：200K / 1M / 128000"
+          placeholder={t('detail.ctxPlaceholder')}
           onChange={(e) => setCtxEditor(prev => (prev && prev.modelId === model.model_id ? { ...prev, draft: e.target.value } : prev))}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !invalid) void handleSaveCustomContext(model)
           }}
         />
-        {invalid && <div className="ctx-editor__err">无法识别，支持 200K / 1M / 128000 形式</div>}
+        {invalid && <div className="ctx-editor__err">{t('detail.ctxInvalid')}</div>}
         <div className="ctx-editor__actions">
           {model.context_window !== undefined && (
-            <Button size="sm" variant="secondary" onClick={() => void handleClearContext(model)}>清除</Button>
+            <Button size="sm" variant="secondary" onClick={() => void handleClearContext(model)}>{t('detail.clear')}</Button>
           )}
           <Button
             size="sm"
@@ -211,10 +214,10 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
             disabled={ctxEditor?.draft.trim() === '' || invalid}
             onClick={() => void handleSaveCustomContext(model)}
           >
-            保存
+            {t('detail.save')}
           </Button>
         </div>
-        <div className="ctx-editor__hint">未设置时 Agent 按 200K 处理（约 80% 时触发上下文压缩）</div>
+        <div className="ctx-editor__hint">{t('detail.ctxHint')}</div>
       </div>
     )
   }
@@ -226,30 +229,30 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
         <div className="provider-head__titleline">
           <h3 className="provider-head__title">{provider.name}</h3>
           <StatusBadge status={provider.status}>
-            {provider.status === 'active' ? '正常' : provider.status === 'inactive' ? '未激活' : '错误'}
+            {provider.status === 'active' ? t('detail.statusActive') : provider.status === 'inactive' ? t('detail.statusInactive') : t('detail.statusError')}
           </StatusBadge>
           <span style={{ flex: 1 }} />
-          <Button size="sm" variant="secondary" onClick={onEdit}>编辑</Button>
-          <Button size="sm" variant="danger" onClick={onDelete}>删除</Button>
+          <Button size="sm" variant="secondary" onClick={onEdit}>{t('detail.edit')}</Button>
+          <Button size="sm" variant="danger" onClick={onDelete}>{t('detail.delete')}</Button>
         </div>
         <div className="provider-head__sub">{provider.type} · {provider.format}</div>
 
         <div className="provider-head__meta">
-          <span className="provider-head__meta-label">端点</span>
+          <span className="provider-head__meta-label">{t('detail.endpointLabel')}</span>
           <span className="provider-head__meta-value">
             <span className="provider-head__meta-text" title={provider.endpoint}>{provider.endpoint}</span>
             <button
               type="button"
               className="provider-head__meta-action"
-              onClick={() => void copyText(provider.endpoint, '端点')}
+              onClick={() => void copyText(provider.endpoint, t('detail.endpointLabel'))}
             >
-              复制
+              {t('detail.copy')}
             </button>
           </span>
         </div>
         {provider.auth_type === 'oauth' ? (
           <div className="provider-head__meta">
-            <span className="provider-head__meta-label">OAuth</span>
+            <span className="provider-head__meta-label">{t('detail.oauthLabel')}</span>
             <span className="provider-head__meta-value">
               {provider.oauth_info?.email ? (
                 <>
@@ -259,18 +262,18 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                       fontSize: '0.75rem',
                       color: Date.now() > provider.oauth_info.expires_at ? 'var(--error)' : 'var(--success)',
                     }}>
-                      {Date.now() > provider.oauth_info.expires_at ? '已过期' : '有效'}
+                      {Date.now() > provider.oauth_info.expires_at ? t('detail.expired') : t('detail.valid')}
                     </span>
                   )}
                 </>
               ) : (
-                <span style={{ color: 'var(--text-secondary)' }}>未登录</span>
+                <span style={{ color: 'var(--text-secondary)' }}>{t('detail.notLoggedIn')}</span>
               )}
             </span>
           </div>
         ) : (
           <div className="provider-head__meta">
-            <span className="provider-head__meta-label">API Key</span>
+            <span className="provider-head__meta-label">{t('detail.apiKeyLabel')}</span>
             <span className="provider-head__meta-value">
               <span className="provider-head__meta-text">{keyVisible ? provider.api_key : maskApiKey(provider.api_key)}</span>
               <button
@@ -278,27 +281,27 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                 className="provider-head__meta-action"
                 onClick={() => setKeyVisible(v => !v)}
               >
-                {keyVisible ? '隐藏' : '显示'}
+                {keyVisible ? t('detail.hide') : t('detail.show')}
               </button>
               <button
                 type="button"
                 className="provider-head__meta-action"
-                onClick={() => void copyText(provider.api_key, 'API Key')}
+                onClick={() => void copyText(provider.api_key, t('detail.apiKeyLabel'))}
               >
-                复制
+                {t('detail.copy')}
               </button>
             </span>
           </div>
         )}
         <div className="provider-head__meta">
-          <span className="provider-head__meta-label">验证</span>
+          <span className="provider-head__meta-label">{t('detail.validationLabel')}</span>
           <span className="provider-head__meta-value">
             {provider.last_validated_at ? (
               <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>
-                {new Date(provider.last_validated_at).toLocaleString()}
+                {formatDateTime(provider.last_validated_at)}
               </span>
             ) : (
-              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>未验证</span>
+              <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{t('detail.notValidated')}</span>
             )}
             {(provider.format === 'gemini' || (provider.type === 'preset' && provider.preset_vendor)) && (
               <button
@@ -307,7 +310,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                 disabled={refreshing}
                 onClick={() => void handleRefreshModels()}
               >
-                {refreshing ? '同步中…' : '同步模型'}
+                {refreshing ? t('detail.syncing') : t('detail.syncModels')}
               </button>
             )}
           </span>
@@ -318,21 +321,21 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
       </div>
 
       {/* 模型列表 */}
-      <h4 className="provider-models-title">模型列表 ({provider.models.length})</h4>
-      <button type="button" className="partner-link" onClick={() => setEditingCapabilities(value => !value)} aria-expanded={editingCapabilities}>高级：能力来源与手动更正</button>
-      {editingCapabilities && <p>来源：当前已保存的模型配置。历史供应商信息、自动识别与手动设置无法逐项追溯。仅在确认实际接入限制后更正；刷新会保留已保存值。</p>}
+      <h4 className="provider-models-title">{t('detail.modelsTitle', { count: provider.models.length })}</h4>
+      <button type="button" className="partner-link" onClick={() => setEditingCapabilities(value => !value)} aria-expanded={editingCapabilities}>{t('detail.advancedCapabilities')}</button>
+      {editingCapabilities && <p>{t('detail.capabilitiesSourceNote')}</p>}
       {provider.models.length === 0 ? (
-        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>暂无模型</p>
+        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>{t('detail.noModels')}</p>
       ) : (
         <div className="model-table">
           <div className="model-table-header">
-            <span className="model-table-col-id">模型</span>
-            <span className="model-table-col-type">类型</span>
-            <Tooltip content="上下文窗口 token 数；Agent 用于压缩触发阈值（约 80% 时压缩），未设置按 200K 处理。点击设置" size="lg">
-              <span className="model-table-col-ctx">上下文</span>
+            <span className="model-table-col-id">{t('detail.colModel')}</span>
+            <span className="model-table-col-type">{t('detail.colType')}</span>
+            <Tooltip content={t('detail.colContextTooltip')} size="lg">
+              <span className="model-table-col-ctx">{t('detail.colContext')}</span>
             </Tooltip>
-            <Tooltip content="实战测速：和 Agent/Memory 实际调用一致的 payload 形态（带 system + tools + 真实 max_tokens）+ stream 拉首字节，能复现「中转不吃 tools / 大 max_tokens」等典型坑" size="lg">
-              <span className="model-table-col-test">测速</span>
+            <Tooltip content={t('detail.colTestTooltip')} size="lg">
+              <span className="model-table-col-test">{t('detail.colTest')}</span>
             </Tooltip>
           </div>
           {provider.models.map(model => {
@@ -342,13 +345,13 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                 <span className="model-table-col-id" title={model.model_id}>{model.model_id}</span>
                 <span className="model-table-col-type">
                   {model.type === 'image' ? (
-                    <span className="badge badge-warning">生图</span>
+                    <span className="badge badge-warning">{t('detail.typeImage')}</span>
                   ) : !editingCapabilities ? (
-                    <span>{model.supports_vision === undefined ? '看图能力待确认' : model.supports_vision ? '文字 + 图片' : '文字'}</span>
+                    <span>{model.supports_vision === undefined ? t('detail.visionUnknown') : model.supports_vision ? t('detail.visionTextImage') : t('detail.visionText')}</span>
                   ) : (
                     <>
                       <span className="badge badge-success">LLM</span>
-                      <Tooltip content={model.supports_vision ? '支持视觉/图片理解（点击关闭）' : '不支持视觉（点击启用）'}>
+                      <Tooltip content={model.supports_vision ? t('detail.vlmTooltipOn') : t('detail.vlmTooltipOff')}>
                         <span
                           className={`badge ${model.supports_vision ? 'badge-info' : 'badge-muted'}`}
                           style={{
@@ -368,7 +371,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                   {model.type === 'image' ? (
                     <span style={{ color: 'var(--text-secondary)' }}>—</span>
                   ) : !editingCapabilities ? (
-                    <span>{model.context_window ? formatContext(model.context_window) : '待确认'}</span>
+                    <span>{model.context_window ? formatContext(model.context_window) : t('detail.contextUnconfirmed')}</span>
                   ) : (
                     <Popover
                       placement="bottom"
@@ -381,7 +384,7 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                         type="button"
                         className={`ctx-chip${model.context_window ? ' ctx-chip--set' : ' ctx-chip--unset'}`}
                       >
-                        {model.context_window ? formatContext(model.context_window) : '设置…'}
+                        {model.context_window ? formatContext(model.context_window) : t('detail.contextSetButton')}
                       </button>
                     </Popover>
                   )}
@@ -390,16 +393,16 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
                   {model.type === 'image' ? null : (
                     <ProviderTestBadge
                       result={testResult}
-                      successTooltip="首字到达耗时（TTFT）。payload 形态对齐生产 adapter（system + tools + 真实 max_tokens），中转兼容性问题在这里就会暴露"
+                      successTooltip={t('detail.testSuccessTooltip')}
                       showErrorText
                       idleButton={
-                        <Tooltip content="按生产 adapter 的 payload 形态打一次 stream，记录首字到达时间">
+                        <Tooltip content={t('detail.testIdleTooltip')}>
                           <button
                             className="btn btn-secondary"
                             style={{ padding: '0.1rem 0.45rem', fontSize: '0.72rem' }}
                             onClick={() => handleTestModel(model.model_id)}
                           >
-                            测速
+                            {t('detail.testButton')}
                           </button>
                         </Tooltip>
                       }

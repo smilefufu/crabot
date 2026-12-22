@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import { Button } from './Button'
 import { Modal } from './Modal'
 
@@ -28,11 +29,15 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
   title,
   message,
   warning,
-  confirmText = '确认',
-  cancelText = '取消',
+  confirmText,
+  cancelText,
   confirmVariant = 'primary',
   loading = false,
 }) => {
+  const { t } = useTranslation('common')
+  const resolvedConfirmText = confirmText ?? t('actions.confirm')
+  const resolvedCancelText = cancelText ?? t('actions.cancel')
+
   return (
     <Modal
       open={open}
@@ -46,14 +51,14 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
       footer={
         <>
           <Button variant="secondary" onClick={onCancel} disabled={loading}>
-            {cancelText}
+            {resolvedCancelText}
           </Button>
           <Button
             variant={confirmVariant}
             onClick={onConfirm}
             disabled={loading}
           >
-            {loading ? '处理中…' : confirmText}
+            {loading ? t('actions.processing') : resolvedConfirmText}
           </Button>
         </>
       }

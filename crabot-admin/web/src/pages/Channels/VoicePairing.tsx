@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import QRCode from 'qrcode'
 import { parseVoiceConnection, voiceTerminalEntry } from 'crabot-shared/dist/voice-connection.js'
 import type { VoiceConnectionConfig, VoicePairing, VoiceTerminalState } from 'crabot-shared'
 import { Button } from '../../components/Common/Button'
 import { providerService } from '../../services/provider'
 import { voiceService } from '../../services/voice'
+import { formatTime } from '../../utils/format'
 
 export function defaultVoiceConnection(saved: VoiceConnectionConfig | null, publicUrl: string | undefined, origin: string, hosts: string[]): VoiceConnectionConfig | undefined {
   if (saved) return saved
@@ -20,6 +22,7 @@ export function defaultVoiceConnection(saved: VoiceConnectionConfig | null, publ
 }
 
 export function VoicePairing({ channelId, running, state, onChanged }: { channelId: string; running: boolean; state?: VoiceTerminalState; onChanged(): Promise<void> }) {
+  const { t } = useTranslation('channels')
   const [connection, setConnection] = useState<VoiceConnectionConfig>({ base_url: '', transport: 'ws' })
   const [saved, setSaved] = useState<VoiceConnectionConfig | null>(null)
   const [pairing, setPairing] = useState<VoicePairing>(), [qr, setQr] = useState('')
@@ -43,29 +46,29 @@ export function VoicePairing({ channelId, running, state, onChanged }: { channel
   try { preview = voiceTerminalEntry(connection, channelId).url } catch { /* incomplete input */ }
   const pairingOwner = state?.pairing_owner
   const changed = JSON.stringify(connection) !== JSON.stringify(saved)
-  async function run(work: () => Promise<void>) { setBusy(true); setError(''); try { await work(); await onChanged() } catch (e) { setError(e instanceof Error ? e.message : '配对失败') } finally { setBusy(false) } }
+  async function run(work: () => Promise<void>) { setBusy(true); setError(''); try { await work(); await onChanged() } catch (e) { setError(e instanceof Error ? e.message : t('voice.pairing.failed')) } finally { setBusy(false) } }
   return <div>
-    <h4>手机配对</h4>
-    <p>新设备请先在手机登记本人声纹，再扫描下方二维码。核对时请同时确认设备所有者。</p>
-    <p>{!running ? '请先启动此协作入口。' : state ? `${state.paired ? '已配对' : '未配对'} · ${state.connected ? '已连接' : '离线'} · ${state.foreground ? '前台' : '非前台'} · 麦克风 ${state.microphone === 'closed' ? '关闭' : state.microphone === 'wake' ? '本地唤醒' : '录音中'}` : '正在等待终端状态。'}</p>
+    <h4>{t('voice.pairing.title')}</h4>
+    <p>{t('voice.pairing.intro')}</p>
+    <p>{!running ? t('voice.pairing.notRunning') : state ? `${state.paired ? t('voice.pairing.paired') : t('voice.pairing.unpaired')} · ${state.connected ? t('voice.pairing.connected') : t('voice.pairing.offline')} · ${state.foreground ? t('voice.pairing.foreground') : t('voice.pairing.background')} · ${t('voice.pairing.microphone', { state: state.microphone === 'closed' ? t('voice.pairing.micClosed') : state.microphone === 'wake' ? t('voice.pairing.micWake') : t('voice.pairing.micRecording') })}` : t('voice.pairing.waitingState')}</p>
     {error && <p role="alert">{error}</p>}
     <div className="voice-fields">
-      <label>手机可访问的后台地址<input className="input" list="voice-hosts" value={connection.base_url} placeholder="http://192.168.1.10:3000" onChange={e => {
+      <label>{t('voice.pairing.baseUrlLabel')}<input className="input" list="voice-hosts" value={connection.base_url} placeholder="http://192.168.1.10:3000" onChange={e => {
         edited.current = true
         const base_url = e.target.value
         setConnection(value => ({ base_url, transport: manual.current ? value.transport : base_url.trim().startsWith('https://') ? 'wss' : 'ws' }))
       }} /><datalist id="voice-hosts">{state?.hosts.map(address => <option key={address} value={address} />)}</datalist></label>
-      <label>连接协议<select className="select" value={connection.transport} onChange={e => { manual.current = true; edited.current = true; setConnection({ ...connection, transport: e.target.value as 'ws' | 'wss' }) }}><option value="ws">WS</option><option value="wss">WSS</option></select></label>
+      <label>{t('voice.pairing.transportLabel')}<select className="select" value={connection.transport} onChange={e => { manual.current = true; edited.current = true; setConnection({ ...connection, transport: e.target.value as 'ws' | 'wss' }) }}><option value="ws">WS</option><option value="wss">WSS</option></select></label>
     </div>
-    <p>填写手机能访问的 CRABOT 管理后台完整地址。同一家庭网络可用局域网地址；跨网络需要可访问的域名或地址。默认使用 tmp-page 的 BASE_URL。路径前缀由反向代理转发到 Admin Web。</p>
-    <p>{connection.transport === 'ws' ? 'WS 明文传输，请用于你信任的网络。' : 'WSS 加密传输。直连时 Admin 自动生成证书，手机通过二维码指纹验证；外部代理证书可使用系统信任的 CA。'}</p>
-    {preview && <p>手机连接：{preview}</p>}
+    <p>{t('voice.pairing.baseUrlHint')}</p>
+    <p>{connection.transport === 'ws' ? t('voice.pairing.transportWs') : t('voice.pairing.transportWss')}</p>
+    {preview && <p>{t('voice.pairing.preview', { url: preview })}</p>}
     <div className="voice-actions">
-      <Button disabled={busy || !running || !preview || !changed || !!state?.paired} onClick={() => void run(async () => { const value = await voiceService.saveConnection(channelId, connection); setSaved(value); setConnection(value); setPairing(undefined) })}>保存连接地址</Button>
-      <Button disabled={busy || !running || !!state?.paired || changed || !preview} onClick={() => void run(async () => { const result = await voiceService.action(channelId, { action: 'create_pairing' }); if (result.action === 'create_pairing') setPairing(result.pairing) })}>生成一次性配对码</Button>
-      <Button variant="danger" disabled={busy || !running || (!state?.paired && state?.owner_activation?.status !== 'pending')} onClick={() => void run(async () => { await voiceService.action(channelId, { action: 'revoke_terminal' }); setPairing(undefined) })}>撤销终端</Button>
+      <Button disabled={busy || !running || !preview || !changed || !!state?.paired} onClick={() => void run(async () => { const value = await voiceService.saveConnection(channelId, connection); setSaved(value); setConnection(value); setPairing(undefined) })}>{t('voice.pairing.saveConnection')}</Button>
+      <Button disabled={busy || !running || !!state?.paired || changed || !preview} onClick={() => void run(async () => { const result = await voiceService.action(channelId, { action: 'create_pairing' }); if (result.action === 'create_pairing') setPairing(result.pairing) })}>{t('voice.pairing.createPairing')}</Button>
+      <Button variant="danger" disabled={busy || !running || (!state?.paired && state?.owner_activation?.status !== 'pending')} onClick={() => void run(async () => { await voiceService.action(channelId, { action: 'revoke_terminal' }); setPairing(undefined) })}>{t('voice.pairing.revokeTerminal')}</Button>
     </div>
-    {state?.paired && <p>更换连接地址或升级旧配对时，先撤销终端，再用同一协作入口的新二维码扫码。手机保留同协作入口的声纹登记。</p>}
-    {pairing && <div className="voice-pairing">{pairingOwner && <p>设备所有者：{pairingOwner.display_name}。{state?.owner_activation?.status === 'completed' ? '本次只重新配对，保留现有联系人和 Master 关联。' : '确认后将关联为当前 CRABOT 的 Master；已有 Master 时保留原好友并追加本协作入口身份。'}</p>}{qr && <img src={qr} width={220} height={220} alt="手机扫描的一次性语音配对二维码" />}<p>用 Android App 扫码，核对两端均显示 <strong>{pairing.verification_code}</strong> 后确认。有效期至 {new Date(pairing.expires_at).toLocaleTimeString()}。</p><p>地址：{pairing.url}</p><Button disabled={busy || changed || !pairingOwner || state?.pairing_id !== pairing.pairing_id || state?.verification_code !== pairing.verification_code || Date.parse(pairing.expires_at) <= Date.now()} onClick={() => void run(async () => { await voiceService.action(channelId, { action: 'confirm_pairing', pairing_id: pairing.pairing_id }); setPairing(undefined) })}>核对一致，确认配对</Button></div>}
+    {state?.paired && <p>{t('voice.pairing.replaceHint')}</p>}
+    {pairing && <div className="voice-pairing">{pairingOwner && <p>{state?.owner_activation?.status === 'completed' ? t('voice.pairing.ownerRepair', { name: pairingOwner.display_name }) : t('voice.pairing.ownerNew', { name: pairingOwner.display_name })}</p>}{qr && <img src={qr} width={220} height={220} alt={t('voice.pairing.qrAlt')} />}<p>{t('voice.pairing.verifyHintPrefix')}<strong>{pairing.verification_code}</strong>{t('voice.pairing.verifyHintMiddle')}{formatTime(pairing.expires_at)}{t('voice.pairing.verifyHintSuffix')}</p><p>{t('voice.pairing.address', { url: pairing.url })}</p><Button disabled={busy || changed || !pairingOwner || state?.pairing_id !== pairing.pairing_id || state?.verification_code !== pairing.verification_code || Date.parse(pairing.expires_at) <= Date.now()} onClick={() => void run(async () => { await voiceService.action(channelId, { action: 'confirm_pairing', pairing_id: pairing.pairing_id }); setPairing(undefined) })}>{t('voice.pairing.confirmPairing')}</Button></div>}
   </div>
 }

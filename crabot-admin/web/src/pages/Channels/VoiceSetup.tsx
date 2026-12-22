@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import type { VoiceInstanceConfig, VoiceTerminalState } from 'crabot-shared'
 import { MainLayout } from '../../components/Layout/MainLayout'
@@ -9,12 +10,13 @@ import { VoiceServices } from './VoiceServices'
 import { VoiceConfigCard } from './VoiceConfigCard'
 import './voice-config.css'
 
-const steps = ['语音服务', '手机配对与所有者', '群权限', '检查并完成']
+const stepKeys = ['voice.setup.steps.services', 'voice.setup.steps.pairing', 'voice.setup.steps.group', 'voice.setup.steps.review'] as const
 export function VoiceSetup() {
+  const { t } = useTranslation('channels')
   const [params, setParams] = useSearchParams(), navigate = useNavigate()
   const id = params.get('instance_id') ?? ''
   const [name, setName] = useState(id), [step, setStep] = useState(0), [running, setRunning] = useState(false)
-  const [config, setConfig] = useState<VoiceInstanceConfig>({ asr: null, tts: null, wake_word: '你好螃蟹' })
+  const [config, setConfig] = useState<VoiceInstanceConfig>({ asr: null, tts: null, wake_word: '你好螃蟹' }) // i18n-ignore default wake word
   const [ownerRequired, setOwnerRequired] = useState(!id)
   const [permissionDirty, setPermissionDirty] = useState(false)
   const [state, setState] = useState<VoiceTerminalState>(), [busy, setBusy] = useState(false), [error, setError] = useState('')
@@ -23,7 +25,7 @@ export function VoiceSetup() {
     let active = true
     void channelService.getInstance(id).then(async ({ instance }) => {
       if (!active) return
-      if (instance.implementation_id !== 'channel-voice') throw new Error('请选择语音协作入口实例')
+      if (instance.implementation_id !== 'channel-voice') throw new Error(t('voice.setup.invalidInstance'))
       if (instance.voice_setup?.status === 'complete') { navigate(`/channels/config?selected=${encodeURIComponent(id)}`, { replace: true }); return }
       setName(instance.name)
       setOwnerRequired(instance.voice_setup?.owner_activation_required === true)
@@ -31,8 +33,8 @@ export function VoiceSetup() {
       if (active) setRunning(true)
     }).catch(e => { if (active) setError(e.message) })
     return () => { active = false }
-  }, [id])
-  async function run(work: () => Promise<void>) { setBusy(true); setError(''); try { await work() } catch (e) { setError(e instanceof Error ? e.message : '配置失败，草稿已保留') } finally { setBusy(false) } }
+  }, [id, t])
+  async function run(work: () => Promise<void>) { setBusy(true); setError(''); try { await work() } catch (e) { setError(e instanceof Error ? e.message : t('voice.setup.failed')) } finally { setBusy(false) } }
   async function next() {
     if (step === 0) {
       let target = id
@@ -46,24 +48,24 @@ export function VoiceSetup() {
       await voiceService.resume(target); setRunning(true)
       for (const capability of ['asr', 'tts'] as const) {
         const result = await voiceService.test(target, capability)
-        if (!result.ok) throw new Error(`${capability.toUpperCase()} 测试未通过，草稿已保留`)
+        if (!result.ok) throw new Error(t('voice.setup.testFailed', { capability: capability.toUpperCase() }))
       }
     }
     if (step === 3) { await voiceService.finish(id); navigate(`/channels/config?selected=${encodeURIComponent(id)}`) }
     else setStep(value => value + 1)
   }
   return <MainLayout><div className="voice-config" style={{ maxWidth: 960, margin: '1.5rem auto', padding: '1.5rem' }}>
-    <h1>{id ? `继续配置：${name}` : '新建语音协作入口'}</h1>
-    <ol>{steps.map((label, index) => <li key={label} aria-current={step === index ? 'step' : undefined}>{index === step ? '→ ' : ''}{label}</li>)}</ol>
-    <p>完成前保留为创建草稿，业务语音尚未启用。请先在手机登记本人声纹，配对确认后自动关联 Master，无需再手动绑定本人。无需公网地址，也无需提前购买硬件。</p>
+    <h1>{id ? t('voice.setup.titleContinue', { name }) : t('voice.setup.titleNew')}</h1>
+    <ol>{stepKeys.map((key, index) => <li key={key} aria-current={step === index ? 'step' : undefined}>{index === step ? '→ ' : ''}{t(key)}</li>)}</ol>
+    <p>{t('voice.setup.intro')}</p>
     {error && <p role="alert">{error}</p>}
-    {step === 0 ? <><label>协作入口名称<input className="input" disabled={!!id || busy} value={name} onChange={e => setName(e.target.value)} placeholder="如：手机语音" /></label><VoiceServices key={id || 'new'} channelId={id || undefined} onChange={setConfig} /></> : <VoiceConfigCard channelId={id} running={running} stage={step === 1 ? 'phone' : step === 2 ? 'contacts' : 'summary'} ownerRequired={ownerRequired} onState={setState} onDirty={setPermissionDirty} />}
-    {step === 3 && <p>ASR：{config.asr?.model_id} · TTS：{config.tts?.model_id} · 手机唤醒词：{config.wake_word}</p>}
-    {permissionDirty && <p role="status">群权限有未保存的修改，请先保存群权限再继续。</p>}
+    {step === 0 ? <><label>{t('voice.setup.nameLabel')}<input className="input" disabled={!!id || busy} value={name} onChange={e => setName(e.target.value)} placeholder={t('voice.setup.namePlaceholder')} /></label><VoiceServices key={id || 'new'} channelId={id || undefined} onChange={setConfig} /></> : <VoiceConfigCard channelId={id} running={running} stage={step === 1 ? 'phone' : step === 2 ? 'contacts' : 'summary'} ownerRequired={ownerRequired} onState={setState} onDirty={setPermissionDirty} />}
+    {step === 3 && <p>{t('voice.setup.summary', { asr: config.asr?.model_id, tts: config.tts?.model_id, wakeWord: config.wake_word })}</p>}
+    {permissionDirty && <p role="status">{t('voice.setup.dirtyWarning')}</p>}
     <div className="voice-actions">
-      {step > 0 && <Button variant="secondary" disabled={busy || permissionDirty} onClick={() => setStep(value => value - 1)}>上一步</Button>}
-      <Button disabled={busy || permissionDirty || (step === 0 && (!name.trim() || !config.asr || !config.tts || !config.wake_word.trim())) || (step === 1 && (!state?.paired || !state.connected || !state.foreground || (ownerRequired && state.owner_activation?.status !== 'completed')))} onClick={() => void run(next)}>{busy ? '正在检查…' : step === 3 ? '检查并完成创建' : '下一步'}</Button>
-      <Button variant="secondary" disabled={busy || permissionDirty} onClick={() => void run(async () => { if (id) { if (step === 0) await voiceService.saveConfig(id, config); await voiceService.pause(id) } navigate('/channels/config') })}>{id ? '保存并退出' : '退出'}</Button>
+      {step > 0 && <Button variant="secondary" disabled={busy || permissionDirty} onClick={() => setStep(value => value - 1)}>{t('voice.setup.prev')}</Button>}
+      <Button disabled={busy || permissionDirty || (step === 0 && (!name.trim() || !config.asr || !config.tts || !config.wake_word.trim())) || (step === 1 && (!state?.paired || !state.connected || !state.foreground || (ownerRequired && state.owner_activation?.status !== 'completed')))} onClick={() => void run(next)}>{busy ? t('voice.setup.checking') : step === 3 ? t('voice.setup.finish') : t('voice.setup.next')}</Button>
+      <Button variant="secondary" disabled={busy || permissionDirty} onClick={() => void run(async () => { if (id) { if (step === 0) await voiceService.saveConfig(id, config); await voiceService.pause(id) } navigate('/channels/config') })}>{id ? t('voice.setup.saveAndExit') : t('voice.setup.exit')}</Button>
     </div>
   </div></MainLayout>
 }

@@ -280,7 +280,7 @@ export interface ManagerRegistryDeps {
   /** 仅在任务板系统输入实际被成功 episode 消费后结算其持久化 notice。 */
   readonly onWorkboardAdminUpdateConsumed?: (key: ManagerKey, noticeRevisions: ReadonlyArray<number>) => void | Promise<void>
   /** Stable system prompt profile material. */
-  readonly promptInputs: (key: ManagerKey) => { readonly dialogProfile?: string; readonly isGroup?: boolean; readonly adminPersonality?: string }
+  readonly promptInputs: (key: ManagerKey) => { readonly dialogProfile?: string; readonly isGroup?: boolean; readonly adminPersonality?: string; readonly locale?: import('crabot-shared').SupportedLocale }
 }
 
 export class ManagerRegistry {

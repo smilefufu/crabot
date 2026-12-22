@@ -1,0 +1,69 @@
+{
+  "host": {
+    "serviceUnavailable": "Local service is not connected yet"
+  },
+  "gate": {
+    "titles": {
+      "discovering": "Discovering local service",
+      "starting": "Starting CRABOT",
+      "stopping": "Stopping service",
+      "authenticating": "Connecting locally",
+      "stopped": "CRABOT service is stopped",
+      "disconnected": "Disconnected from local service",
+      "migration_required": "Existing CRABOT deployment found",
+      "error": "CRABOT cannot start right now",
+      "ready": "CRABOT is ready"
+    },
+    "bridgeUnavailable": "Local UI bridge failed to load. Restart CRABOT; if the issue persists, repair the installation.",
+    "stateUnreadable": "Unable to read local status. Recheck the connection or restart from the app menu.",
+    "defaultMessage": "Please wait while checking the local instance for the current user.",
+    "startService": "Start Service",
+    "recheckConnection": "Recheck Connection",
+    "openDataFolder": "Open Data & Logs Folder",
+    "diagnostics": "Diagnostics",
+    "codeLabel": "Diagnostic code: {{code}}",
+    "backgroundHint": "Closing the window keeps CRABOT running in the background; quitting CRABOT stops the shared service."
+  },
+  "diagnostics": {
+    "ariaLabel": "Diagnostics",
+    "title": "Diagnostics",
+    "description": "Even when the service cannot start, you can inspect app components and export basic diagnostics.",
+    "resources": {
+      "browser": "Built-in Browser",
+      "computer_use": "Desktop Control Component",
+      "native_helper": "Local Process Verification Helper"
+    },
+    "readError": "Local diagnostics are temporarily unavailable. Recheck or repair the installation.",
+    "openInDesktopApp": "Open diagnostics inside the local CRABOT desktop app.",
+    "exportSaved": "Diagnostics file saved.",
+    "exportNotSaved": "No file was saved. You can recheck diagnostics and export again.",
+    "exportFailed": "Could not save the diagnostics file. Choose a writable location and try again.",
+    "installHelpFailed": "Could not open the guide. Download the same or newer desktop installer from the original release source while keeping your data directory.",
+    "rechecking": "Working…",
+    "recheck": "Recheck",
+    "export": "Export Basic Diagnostics",
+    "openDataFolder": "Open Data & Logs Folder",
+    "installHelp": "Install & Repair Guide",
+    "repairNote": "If bundled files are damaged, confirm the shared service is stopped, then repair using the same or newer installer while preserving your data directory. The working Python environment must be verified separately; reinstalling does not automatically clear or rebuild existing dependencies.",
+    "labels": {
+      "appVersion": "App Version",
+      "reportTime": "Report Time",
+      "system": "System",
+      "phase": "Current Phase",
+      "runtime": "Bundled Runtime"
+    },
+    "runtimeChecked": "Entry files verified",
+    "runtimeFailed": "Entry check failed; please repair installation",
+    "resourceChecked": "Entry verified",
+    "resourceFailed": "Component unavailable; please repair installation",
+    "privacyNote": "Component checks do not verify model access, OS permissions, or real desktop tasks. Basic diagnostics exclude chats, keys, user paths, and raw logs, and are never uploaded automatically.",
+    "previewSummary": "Preview export payload"
+  },
+  "permissions": {
+    "title": "Device & Permissions",
+    "description": "Basic chat, scripts, and the built-in browser do not require Screen Recording or Accessibility permissions. Start setup below when you want desktop control; declining or skipping lets you keep chatting.",
+    "taskPermissionsTitle": "Task permissions are managed separately",
+    "taskPermissionsDescription": "OS permissions do not expand task permissions for contacts, conversations, or Workers. Microphone and camera are not requested here; audio/video channels follow their own setup.",
+    "manageTemplates": "Manage task permission templates"
+  }
+}

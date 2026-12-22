@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
 import { useToast } from '../../contexts/ToastContext'
@@ -7,6 +8,7 @@ import { providerService } from '../../services/provider'
 const DEFAULT_DAYS = 7
 
 export const ObservabilityRetentionCard: React.FC = () => {
+  const { t } = useTranslation('settings')
   const [days, setDays] = useState(String(DEFAULT_DAYS))
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -18,10 +20,10 @@ export const ObservabilityRetentionCard: React.FC = () => {
         setDays(String(cfg.observability_retention_days ?? DEFAULT_DAYS))
       })
       .catch(() => {
-        toast.error('加载观测历史保留天数失败')
+        toast.error(t('observabilityRetention.loadFailed'))
       })
       .finally(() => setLoading(false))
-  }, [toast])
+  }, [toast, t])
 
   const parsed = Number.parseInt(days, 10)
   const valid = Number.isFinite(parsed) && parsed >= 1 && parsed <= 365
@@ -33,27 +35,27 @@ export const ObservabilityRetentionCard: React.FC = () => {
     providerService.updateGlobalConfig({ observability_retention_days: parsed })
       .then((updated) => {
         setDays(String(updated.observability_retention_days ?? DEFAULT_DAYS))
-        toast.success('观测历史保留天数已保存')
+        toast.success(t('observabilityRetention.saved'))
       })
       .catch(() => {
-        toast.error('保存观测历史保留天数失败')
+        toast.error(t('observabilityRetention.saveFailed'))
       })
       .finally(() => setSaving(false))
   }
 
   if (loading) {
     return (
-      <Card title="观测历史保留">
-        <p className="settings-card__hint">加载中…</p>
+      <Card title={t('observabilityRetention.title')}>
+        <p className="settings-card__hint">{t('observabilityRetention.loading')}</p>
       </Card>
     )
   }
 
   return (
-    <Card title="观测历史保留">
+    <Card title={t('observabilityRetention.title')}>
       <div className="public-base-url">
         <p className="settings-card__hint">
-          主控与执行器的 trace、episode 和运行时历史超过该天数后自动清理。活跃 trace 不会被删；默认 {DEFAULT_DAYS} 天，最小 1 天。工作区文件不受影响。
+          {t('observabilityRetention.description', { defaultDays: DEFAULT_DAYS })}
         </p>
         <div className="public-base-url__row">
           <input
@@ -63,11 +65,11 @@ export const ObservabilityRetentionCard: React.FC = () => {
             className="input public-base-url__input"
             value={days}
             onChange={(e) => setDays(e.target.value)}
-            aria-label="观测历史保留天数"
+            aria-label={t('observabilityRetention.inputAria')}
           />
-          <span className="settings-card__hint">天</span>
+          <span className="settings-card__hint">{t('observabilityRetention.unitDays')}</span>
           <Button onClick={handleSave} disabled={saving || !valid}>
-            {saving ? '保存中…' : '保存'}
+            {saving ? t('observabilityRetention.saving') : t('observabilityRetention.save')}
           </Button>
         </div>
       </div>

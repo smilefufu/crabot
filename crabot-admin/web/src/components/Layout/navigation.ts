@@ -1,3 +1,5 @@
+import i18n from '../../i18n'
+
 export interface NavigationItem { to: string; label: string; match?: string }
 export interface NavigationGroup {
   id: string
@@ -7,28 +9,31 @@ export interface NavigationGroup {
   advanced?: NavigationItem[]
 }
 
-export const navigationGroups: NavigationGroup[] = [
-  { id: 'chat', label: '聊天', hint: '说说话，也一起做事', items: [{ to: '/chat', label: '聊天' }] },
-  { id: 'tasks', label: '任务与计划', hint: '进展、记录与定时安排', items: [
-    { to: '/traces', label: '任务记录' }, { to: '/schedules', label: '计划任务' },
-  ] },
-  { id: 'workspace', label: '工作区', hint: '项目与工作文件', items: [{ to: '/workspaces', label: '工作区列表' }] },
-  { id: 'memory', label: '记忆', hint: '记住的事与相处经历', items: [
-    { to: '/memory/long-term', label: '长期记忆' }, { to: '/memory/short-term', label: '近期上下文' }, { to: '/memory/scenes', label: '人物与场景' },
-  ] },
-  { id: 'abilities', label: '本领', hint: '模型、技能与工具', items: [
-    { to: '/providers', label: '模型服务' }, { to: '/skills', label: '技能' },
-    { to: '/mcp-servers', label: '工具与应用' }, { to: '/subagents', label: '专长助手' },
-  ], advanced: [{ to: '/agents/config', label: '模型分工与能力设置' }, { to: '/agents/workers', label: '执行方式' }] },
-  { id: 'social', label: '社交', hint: '协作入口、联系人与权限', items: [
-    { to: '/dialog-objects', label: '联系人与群聊' }, { to: '/channels/config', match: '/channels', label: '协作入口' },
-    { to: '/permission-templates', label: '访问规则' },
-  ] },
-  { id: 'settings', label: '设置', hint: '设备、数据与运行维护', items: [
-    { to: '/settings', label: '通用' }, { to: '/desktop/permissions', label: '设备与授权' },
-    { to: '/backup', label: '数据管理' }, { to: '/modules', label: '诊断与维护' },
-  ], advanced: [{ to: '/migrate/openclaw', label: '导入数据' }, { to: '/desktop/diagnostics', label: '设备诊断' }] },
-]
+export function getNavigationGroups(): NavigationGroup[] {
+  const t = (key: string) => i18n.t(`nav:${key}`)
+  return [
+    { id: 'chat', label: t('groups.chat.label'), hint: t('groups.chat.hint'), items: [{ to: '/chat', label: t('groups.chat.items.chat') }] },
+    { id: 'tasks', label: t('groups.tasks.label'), hint: t('groups.tasks.hint'), items: [
+      { to: '/traces', label: t('groups.tasks.items.traces') }, { to: '/schedules', label: t('groups.tasks.items.schedules') },
+    ] },
+    { id: 'workspace', label: t('groups.workspace.label'), hint: t('groups.workspace.hint'), items: [{ to: '/workspaces', label: t('groups.workspace.items.workspaces') }] },
+    { id: 'memory', label: t('groups.memory.label'), hint: t('groups.memory.hint'), items: [
+      { to: '/memory/long-term', label: t('groups.memory.items.longTerm') }, { to: '/memory/short-term', label: t('groups.memory.items.shortTerm') }, { to: '/memory/scenes', label: t('groups.memory.items.scenes') },
+    ] },
+    { id: 'abilities', label: t('groups.abilities.label'), hint: t('groups.abilities.hint'), items: [
+      { to: '/providers', label: t('groups.abilities.items.providers') }, { to: '/skills', label: t('groups.abilities.items.skills') },
+      { to: '/mcp-servers', label: t('groups.abilities.items.mcpServers') }, { to: '/subagents', label: t('groups.abilities.items.subagents') },
+    ], advanced: [{ to: '/agents/config', label: t('groups.abilities.advanced.agentConfig') }, { to: '/agents/workers', label: t('groups.abilities.advanced.workers') }] },
+    { id: 'social', label: t('groups.social.label'), hint: t('groups.social.hint'), items: [
+      { to: '/dialog-objects', label: t('groups.social.items.dialogObjects') }, { to: '/channels/config', match: '/channels', label: t('groups.social.items.channels') },
+      { to: '/permission-templates', label: t('groups.social.items.permissions') },
+    ] },
+    { id: 'settings', label: t('groups.settings.label'), hint: t('groups.settings.hint'), items: [
+      { to: '/settings', label: t('groups.settings.items.general') }, { to: '/desktop/permissions', label: t('groups.settings.items.desktopPermissions') },
+      { to: '/backup', label: t('groups.settings.items.backup') }, { to: '/modules', label: t('groups.settings.items.modules') },
+    ], advanced: [{ to: '/migrate/openclaw', label: t('groups.settings.advanced.import') }, { to: '/desktop/diagnostics', label: t('groups.settings.advanced.diagnostics') }] },
+  ]
+}
 
 export function matchesNavigation(path: string, item: NavigationItem): boolean {
   const prefix = item.match ?? item.to
@@ -36,5 +41,5 @@ export function matchesNavigation(path: string, item: NavigationItem): boolean {
 }
 
 export function navigationForPath(path: string): NavigationGroup | undefined {
-  return navigationGroups.find(group => [...group.items, ...(group.advanced ?? [])].some(item => matchesNavigation(path, item)))
+  return getNavigationGroups().find(group => [...group.items, ...(group.advanced ?? [])].some(item => matchesNavigation(path, item)))
 }

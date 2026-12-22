@@ -1,0 +1,141 @@
+{
+  "connection": {
+    "startingUp": "服务启动中…",
+    "synced": "已同步",
+    "syncing": "正在同步...",
+    "partial": "状态未完全同步",
+    "connecting": "连接中...",
+    "disconnected": "已断开",
+    "error": "连接错误",
+    "replaced": "聊天已在另一个窗口打开",
+    "resync": "重新同步",
+    "reconnect": "重连"
+  },
+  "date": {
+    "today": "今天",
+    "yesterday": "昨天"
+  },
+  "header": {
+    "title": "聊天",
+    "settingsTitle": "聊天媒体设置",
+    "clearTitle": "清空聊天记录",
+    "clearButton": "清空"
+  },
+  "activity": {
+    "disconnected": "连接中断，回复状态暂无法确认",
+    "thinking": "Crabot 思考中…",
+    "unknown": "回复状态暂无法确认",
+    "waiting": "仍在等待回复",
+    "sending": "正在发送…"
+  },
+  "empty": {
+    "greeting": "你好，我是 CRABOT。发条消息，开始和你的 AI 伙伴相处吧。"
+  },
+  "history": {
+    "loadingMore": "加载更多...",
+    "allLoaded": "已加载全部消息"
+  },
+  "scroll": {
+    "unread": "{{count}} 条新消息",
+    "backToLatest": "回到最新"
+  },
+  "quote": {
+    "floatingButton": "引用",
+    "prefixMe": "引用我：{{text}}",
+    "prefixBot": "引用 CRABOT：{{text}}",
+    "composedHeaderMe": "> 引用我的消息：",
+    "composedHeaderBot": "> 引用 CRABOT的消息："
+  },
+  "attachments": {
+    "oversized": "{{count}} 个文件超过 25MB 已忽略",
+    "removeTitle": "移除附件",
+    "addTitle": "添加附件"
+  },
+  "input": {
+    "placeholder": "输入消息，可粘贴或拖拽附件...",
+    "waitingPlaceholder": "等待连接...",
+    "send": "发送",
+    "sending": "发送中...",
+    "modeEnterLabel": "Enter 发送 ⇄",
+    "modeModLabel": "{{key}} 发送 ⇄",
+    "modeEnterTitle": "当前：Enter 发送，Shift+Enter 换行（点击切换）",
+    "modeModTitle": "当前：Enter 换行，{{key}} 发送（点击切换）"
+  },
+  "errors": {
+    "processFailed": "消息处理失败",
+    "executionProtectionUnavailable": "执行保护当前不可用，消息未发送。请到「设置 → 执行保护」查看原因，修复后再发送",
+    "sendUncertain": "发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。",
+    "sendFailed": "发送失败，草稿已保留，请重试",
+    "copySuccess": "已复制",
+    "copyFailed": "复制失败",
+    "deleteFailed": "删除失败",
+    "clearSuccess": "已清空",
+    "clearFailed": "清空失败"
+  },
+  "clearModal": {
+    "title": "清空聊天记录",
+    "message": "确定清空全部聊天记录吗？此操作不可撤销。",
+    "confirm": "清空"
+  },
+  "contextMenu": {
+    "quote": "引用",
+    "copy": "复制",
+    "delete": "删除"
+  },
+  "media": {
+    "imageAlt": "图片",
+    "imageUnavailable": "图片已过期或不可用",
+    "lightboxAlt": "放大查看"
+  },
+  "settings": {
+    "title": "聊天媒体设置",
+    "loadFailed": "加载失败",
+    "invalidTtl": "请输入 1-365 的整数",
+    "saveFailed": "保存失败",
+    "usage": "当前存储占用：{{count}} 个文件，共 {{size}}",
+    "loading": "加载中…",
+    "ttlLabel": "媒体保留天数（1-365，超期自动清理）",
+    "saved": "已保存，超期文件已按新期限清理",
+    "close": "关闭",
+    "save": "保存",
+    "saving": "保存中…"
+  },
+  "message": {
+    "detailsLink": "详情 →",
+    "taskCompleted": "✓ 任务已完成",
+    "taskFailed": "✗ 任务执行失败",
+    "acknowledged": "已接收 {{time}}"
+  },
+  "taskStatus": {
+    "haltedSelfReportFailed": "已停止：自报失败（{{summary}}）",
+    "haltedSelfReportCompleted": "已停止：自报完成（{{summary}}）",
+    "haltedUnverified": "已停止：停止未核验",
+    "haltedCrashed": "已停止：崩溃",
+    "haltedDefault": "已停止：待处置",
+    "statusLabel": "状态：{{status}}",
+    "progress": "进度 {{current}}/{{total}}：{{description}}",
+    "labels": {
+      "pending": "排队中",
+      "planning": "规划中",
+      "executing": "执行中",
+      "waiting": "等待中",
+      "waiting_human": "等回复",
+      "completed": "已完成",
+      "failed": "失败",
+      "cancelled": "已取消",
+      "queued": "排队中",
+      "running": "执行中",
+      "halted": "已停止待处置",
+      "closed": "已关闭",
+      "waiting_input": "等回复"
+    },
+    "aria": {
+      "waiting": "等待",
+      "completed": "已完成",
+      "closed": "已关闭",
+      "failed": "失败",
+      "taskWithTitle": "任务：{{title}}",
+      "taskWithId": "任务 {{id}}"
+    }
+  }
+}

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 
 export type MaintenanceScope = 'observation_check' | 'stale_aging' | 'trash_cleanup' | 'all'
 
@@ -6,14 +7,10 @@ export interface MaintenanceDropdownProps {
   onRun: (scope: MaintenanceScope) => Promise<void>
 }
 
-const OPTIONS: Array<{ scope: MaintenanceScope; label: string }> = [
-  { scope: 'observation_check', label: '运行观察期检查' },
-  { scope: 'stale_aging', label: '运行老化检查' },
-  { scope: 'trash_cleanup', label: '清理回收站' },
-  { scope: 'all', label: '全部运行' },
-]
+const SCOPES: MaintenanceScope[] = ['observation_check', 'stale_aging', 'trash_cleanup', 'all']
 
 export const MaintenanceDropdown: React.FC<MaintenanceDropdownProps> = ({ onRun }) => {
+  const { t } = useTranslation('memory')
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -42,20 +39,20 @@ export const MaintenanceDropdown: React.FC<MaintenanceDropdownProps> = ({ onRun 
         onClick={() => setOpen(o => !o)}
         disabled={busy}
       >
-        手动维护 ▾
+        {t('maintenance.trigger')}
       </button>
       {open && (
         <div role="menu" className="mem-maint__menu">
-          {OPTIONS.map(opt => (
+          {SCOPES.map(scope => (
             <button
-              key={opt.scope}
+              key={scope}
               role="menuitem"
               type="button"
               className="mem-maint__item"
               disabled={busy}
-              onClick={() => handle(opt.scope)}
+              onClick={() => handle(scope)}
             >
-              {opt.label}
+              {t(`maintenance.options.${scope}`)}
             </button>
           ))}
         </div>
