@@ -2,6 +2,8 @@
  * Channel onboarding 参数校验与默认值规范化（protocol-admin §3.11）
  */
 
+import type { SupportedLocale } from 'crabot-shared'
+import { adminMsg } from './i18n.js'
 import type { ChannelOnboardingParamProperty, ChannelOnboardingParamsSchema } from './types.js'
 
 export type OnboardingParamsValidationResult =
@@ -22,11 +24,11 @@ function propertyLabel(prop: { title?: unknown } | undefined, key: string): stri
   return prop && typeof prop.title === 'string' && prop.title.trim() ? prop.title.trim() : key
 }
 
-function matchesScalarType(type: unknown, value: unknown): string | undefined {
-  if (type === 'string' && typeof value !== 'string') return '必须是字符串'
-  if (type === 'boolean' && typeof value !== 'boolean') return '必须是布尔值'
-  if (type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) return '必须是有效数字'
-  if (type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) return '必须是整数'
+function matchesScalarType(type: unknown, value: unknown, locale: SupportedLocale): string | undefined {
+  if (type === 'string' && typeof value !== 'string') return adminMsg(locale, 'onboarding.type.string')
+  if (type === 'boolean' && typeof value !== 'boolean') return adminMsg(locale, 'onboarding.type.boolean')
+  if (type === 'number' && (typeof value !== 'number' || !Number.isFinite(value))) return adminMsg(locale, 'onboarding.type.number')
+  if (type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value))) return adminMsg(locale, 'onboarding.type.integer')
   return undefined
 }
 
@@ -38,12 +40,13 @@ function matchesScalarType(type: unknown, value: unknown): string | undefined {
 export function validateOnboardingParams(
   schema: ChannelOnboardingParamsSchema | undefined,
   rawParams: unknown,
+  locale: SupportedLocale = 'zh-CN',
 ): OnboardingParamsValidationResult {
   if (!isPlainRecord(schema)) {
     return { ok: true, params: rawParams as Record<string, unknown> | undefined }
   }
   if (rawParams !== undefined && !isPlainRecord(rawParams)) {
-    return { ok: false, error: 'params 必须是 JSON 对象' }
+    return { ok: false, error: adminMsg(locale, 'onboarding.paramsMustBeObject') }
   }
 
   const normalized: Record<string, unknown> = rawParams ? { ...rawParams } : {}
@@ -68,10 +71,10 @@ export function validateOnboardingParams(
       const label = propertyLabel(prop, rawKey)
       const val = hasOwn(normalized, rawKey) ? normalized[rawKey] : undefined
       if (val === undefined || val === null) {
-        return { ok: false, error: `缺少必填参数：${label}` }
+        return { ok: false, error: adminMsg(locale, 'onboarding.missingRequiredParam', { label }) }
       }
       if (prop?.type === 'string' && typeof val === 'string' && val.trim().length === 0) {
-        return { ok: false, error: `必填参数不能为空：${label}` }
+        return { ok: false, error: adminMsg(locale, 'onboarding.emptyRequiredParam', { label }) }
       }
     }
   }
@@ -80,12 +83,12 @@ export function validateOnboardingParams(
     if (!hasOwn(normalized, key) || normalized[key] === undefined) continue
     const val = normalized[key]
     const label = propertyLabel(prop, key)
-    const typeError = matchesScalarType(prop.type, val)
+    const typeError = matchesScalarType(prop.type, val, locale)
     if (typeError) {
-      return { ok: false, error: `参数 ${label} ${typeError}` }
+      return { ok: false, error: adminMsg(locale, 'onboarding.paramTypeMismatch', { label, typeError }) }
     }
     if (Array.isArray(prop.enum) && !prop.enum.includes(val as string | number)) {
-      return { ok: false, error: `参数 ${label} 取值不在允许范围内` }
+      return { ok: false, error: adminMsg(locale, 'onboarding.paramOutOfRange', { label }) }
     }
   }
 

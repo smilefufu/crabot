@@ -3,6 +3,10 @@ name: DingTalk (钉钉)
 version: 0.1.3
 module_type: channel
 description: 钉钉 Channel 模块，Stream 模式长连接，无需公网回调
+i18n:
+  en:
+    name: DingTalk
+    description: DingTalk channel module using Stream mode long connection (no public webhook required)
 
 protocol_version: "0.1.0"
 
@@ -32,22 +36,38 @@ config_schema:
       type: string
       title: 钉钉 AppKey
       description: 企业内部应用 AppKey（同时用作 Stream clientId）
+      i18n:
+        en:
+          title: DingTalk AppKey
+          description: Internal enterprise app AppKey (also used as Stream clientId)
       x-runtime-path: credentials.app_key
     DINGTALK_APP_SECRET:
       type: string
       title: 钉钉 AppSecret
       description: 企业内部应用 AppSecret（同时用作 Stream clientSecret）
+      i18n:
+        en:
+          title: DingTalk AppSecret
+          description: Internal enterprise app AppSecret (also used as Stream clientSecret)
       format: password
       x-runtime-path: credentials.app_secret
     DINGTALK_ROBOT_CODE:
       type: string
       title: 机器人 robotCode
       description: 机器人 robotCode，出站发送必需
+      i18n:
+        en:
+          title: Bot robotCode
+          description: Bot robotCode required for sending outbound messages
       x-runtime-path: credentials.robot_code
     DINGTALK_OWNER_STAFF_ID:
       type: string
       title: 主人 staffId
       description: 主人钉钉账号 staffId（可选，跨渠道复用主人身份）
+      i18n:
+        en:
+          title: Owner staffId
+          description: Owner's DingTalk staffId (optional, shares Master identity across channels)
       x-runtime-path: credentials.owner_staff_id
     DINGTALK_ONLY_RESPOND_TO_MENTIONS:
       type: string
@@ -55,6 +75,11 @@ config_schema:
       description: 启用时群聊里只有 @ Crabot 的消息才会触发事件
       enum: ["true", "false"]
       enum_titles: ["是", "否"]
+      i18n:
+        en:
+          title: Respond Only to @CRABOT in Groups
+          description: When enabled, only messages mentioning @CRABOT trigger events in group chats
+          enum_titles: ["Yes", "No"]
       default: "true"
       x-runtime-path: group.only_respond_to_mentions
     DINGTALK_MARKDOWN_FORMAT:
@@ -63,6 +88,11 @@ config_schema:
       description: bot 给钉钉发文本时是否按 Markdown 渲染（启用时改用 sampleMarkdown）；auto 仅在检测到 markdown 标记时启用
       enum: ["auto", "on", "off"]
       enum_titles: ["自动", "启用", "关闭"]
+      i18n:
+        en:
+          title: Markdown Rendering
+          description: Whether outbound messages render as Markdown (sampleMarkdown); auto enables only when Markdown syntax is detected
+          enum_titles: ["Auto", "On", "Off"]
       default: "auto"
       x-runtime-path: markdown_format
 

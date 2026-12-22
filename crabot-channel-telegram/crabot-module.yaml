@@ -3,6 +3,10 @@ name: Telegram Bot
 version: 0.1.3
 module_type: channel
 description: Telegram Channel 模块，通过 Bot API 接入 Telegram
+i18n:
+  en:
+    name: Telegram Bot
+    description: Telegram channel module connected via the Telegram Bot API
 
 protocol_version: "0.1.0"
 
@@ -23,6 +27,10 @@ config_schema:
       type: string
       title: Bot Token
       description: 从 @BotFather 获取的 Bot Token
+      i18n:
+        en:
+          title: Bot Token
+          description: Bot token obtained from @BotFather
       format: password
     TELEGRAM_MARKDOWN_FORMAT:
       type: string
@@ -30,6 +38,11 @@ config_schema:
       description: bot 给 Telegram 发文本时是否按 Markdown 渲染（内部会转换为 HTML 后用 parse_mode=HTML 发送）。auto 仅在检测到 markdown 标记时启用
       enum: ["auto", "on", "off"]
       enum_titles: ["自动", "开启", "关闭"]
+      i18n:
+        en:
+          title: Send as Markdown
+          description: Whether outbound messages render as Markdown (converted to HTML with parse_mode=HTML). auto enables only when Markdown syntax is detected
+          enum_titles: ["Auto", "On", "Off"]
       default: "auto"
 
 author: Crabot Team

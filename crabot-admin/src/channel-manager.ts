@@ -11,7 +11,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import yaml from 'js-yaml'
 import semver from 'semver'
-import { generateTimestamp, RpcError, RpcCallError, type RpcClient, validateInstanceId, voiceSetupStatus, type VoiceSetupMetadata } from 'crabot-shared'
+import { generateTimestamp, RpcError, RpcCallError, type RpcClient, type SupportedLocale, validateInstanceId, voiceSetupStatus, type VoiceSetupMetadata } from 'crabot-shared'
 import type {
   ChannelImplementation,
   ChannelPluginCatalogEntry,
@@ -32,6 +32,7 @@ import type {
 import { ChannelPackageStore, type FetchMetadataOptions, type InstallOptions } from './channel-package.js'
 import { type ChannelCatalogItem } from './channel-catalog.js'
 import { ChannelRegistryStore, type EffectiveChannelCatalog } from './channel-registry.js'
+import { adminMsg, localizeChannelCatalogItem } from './i18n.js'
 import type { OnConflict } from './backup/import/import-types.js'
 
 const DEFAULT_POLL_INTERVAL_MS = 200
@@ -83,9 +84,9 @@ export class ChannelManager {
   private readonly activePluginOps = new Set<string>()
   private readonly pendingInstalls = new Map<string, Promise<ChannelImplementation>>()
   private pendingCatalogRefresh?: Promise<ChannelPluginRefreshCatalogResult>
-  private pendingAutoUpdateCheck?: Promise<ChannelPluginUpdateCheckResult>
+  private readonly pendingAutoUpdateChecks = new Map<SupportedLocale, Promise<ChannelPluginUpdateCheckResult>>()
   private lastCatalogRefreshAt?: number
-  private cachedUpdateCheck?: { checkedAt: number; result: ChannelPluginUpdateCheckResult }
+  private readonly cachedUpdateChecks = new Map<SupportedLocale, { checkedAt: number; result: ChannelPluginUpdateCheckResult }>()
   private updateCheckEpoch = 0
 
   private readonly dataDir: string
@@ -151,19 +152,44 @@ export class ChannelManager {
     }
   }
 
-  private assertNoPluginOpConflict(id: string): void {
+  private assertNoPluginOpConflict(id: string, locale: SupportedLocale = 'zh-CN'): void {
     if (this.activePluginOps.has(id) || this.pendingInstalls.has(id)) {
-      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', '该插件正在执行安装、升级或回滚操作，请稍后再试')
+      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', adminMsg(locale, 'channel.pluginOpConflict'))
     }
+  }
+
+  private mergeManifestI18n(
+    catalogI18n: ChannelCatalogItem['i18n'],
+    manifestI18n: unknown,
+  ): ChannelImplementation['i18n'] | undefined {
+    const merged: Record<string, { name?: string; description?: string }> = {}
+    if (catalogI18n) {
+      for (const [localeKey, value] of Object.entries(catalogI18n)) {
+        merged[localeKey] = { ...value }
+      }
+    }
+    if (manifestI18n && typeof manifestI18n === 'object' && !Array.isArray(manifestI18n)) {
+      for (const [localeKey, raw] of Object.entries(manifestI18n as Record<string, unknown>)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const entry = raw as Record<string, unknown>
+        const next = { ...(merged[localeKey] ?? {}) }
+        if (typeof entry.name === 'string') next.name = entry.name
+        if (typeof entry.description === 'string') next.description = entry.description
+        if (next.name !== undefined || next.description !== undefined) merged[localeKey] = next
+      }
+    }
+    return Object.keys(merged).length > 0 ? merged : undefined
   }
 
   private readImplementationFromPackage(item: ChannelCatalogItem, version: string, directory: string): ChannelImplementation {
     const metadata = yaml.load(fsSync.readFileSync(path.join(directory, 'crabot-module.yaml'), 'utf8')) as Record<string, unknown>
     const previous = this.implementations.get(item.implementation_id)
     const installedAt = fsSync.statSync(this.packageStore.installationRecordPath({ name: item.package_name, version })).mtime.toISOString()
+    const i18n = this.mergeManifestI18n(item.i18n, metadata.i18n)
     return {
       id: item.implementation_id,
       name: item.name,
+      ...(i18n ? { i18n } : {}),
       platform: item.platform,
       type: 'installed',
       installed_path: directory,
@@ -175,21 +201,22 @@ export class ChannelManager {
     }
   }
 
-  async listPlugins(): Promise<ChannelPluginCatalogResponse> {
+  async listPlugins(locale: SupportedLocale = 'zh-CN'): Promise<ChannelPluginCatalogResponse> {
     const catalog = this.effectiveCatalog()
     const items: ChannelPluginCatalogEntry[] = catalog.items.map(item => {
       const revoked = catalog.revokedVersions[item.package_name]
       const active = this.packageStore.resolveActiveSync(item, revoked)
+      const localized = localizeChannelCatalogItem(item, locale)
       return {
         implementation_id: item.implementation_id,
-        name: item.name,
+        name: localized.name,
         platform: item.platform,
         package_name: item.package_name,
         version: active?.version ?? item.baseline_version,
         installed: Boolean(active),
         baseline_version: item.baseline_version,
         rollback_available: active?.rollback_available ?? false,
-        ...(item.description !== undefined ? { description: item.description } : {}),
+        ...(localized.description !== undefined ? { description: localized.description } : {}),
         ...(item.experimental !== undefined ? { experimental: item.experimental } : {}),
         ...(active ? {
           installed_version: active.version,
@@ -206,19 +233,20 @@ export class ChannelManager {
 
   private invalidateUpdateCheckCache(): void {
     this.updateCheckEpoch += 1
-    this.cachedUpdateCheck = undefined
+    this.cachedUpdateChecks.clear()
   }
 
   /** 从国内 npm 源刷新 @crabot/channel-registry 官方签名目录并原子更新本地缓存；force=false 时在冷却窗口内复用已验签缓存。 */
-  async refreshCatalog(options: { force?: boolean } = {}): Promise<ChannelPluginRefreshCatalogResult> {
+  async refreshCatalog(options: { force?: boolean; locale?: SupportedLocale } = {}): Promise<ChannelPluginRefreshCatalogResult> {
     const force = options.force !== false
+    const locale = options.locale ?? 'zh-CN'
     if (!force) {
       const catalog = this.effectiveCatalog()
       if (catalog.serial !== undefined && catalog.refreshedAt) {
         const refreshedMs = this.lastCatalogRefreshAt ?? Date.parse(catalog.refreshedAt)
         const age = this.now() - refreshedMs
         if (Number.isFinite(age) && age >= 0 && age < this.catalogRefreshCooldownMs) {
-          const listed = await this.listPlugins()
+          const listed = await this.listPlugins(locale)
           return {
             items: listed.items,
             registry_serial: catalog.serial,
@@ -227,13 +255,22 @@ export class ChannelManager {
         }
       }
     }
-    if (this.pendingCatalogRefresh) return this.pendingCatalogRefresh
+    if (this.pendingCatalogRefresh) {
+      await this.pendingCatalogRefresh
+      const catalog = this.effectiveCatalog()
+      const listed = await this.listPlugins(locale)
+      return {
+        items: listed.items,
+        registry_serial: catalog.serial ?? 1,
+        refreshed_at: catalog.refreshedAt ?? new Date().toISOString(),
+      }
+    }
     const pending = (async (): Promise<ChannelPluginRefreshCatalogResult> => {
       try {
         const refreshed = await this.registryStore.refresh(this.metadataOptions())
         this.lastCatalogRefreshAt = this.now()
         this.invalidateUpdateCheckCache()
-        const listed = await this.listPlugins()
+        const listed = await this.listPlugins(locale)
         return {
           items: listed.items,
           registry_serial: refreshed.serial ?? 1,
@@ -242,7 +279,7 @@ export class ChannelManager {
       } catch {
         throw new RpcError(
           'CHANNEL_REGISTRY_REFRESH_FAILED',
-          '刷新官方渠道目录失败，请检查国内 npm 源及网络后重试；已保留本地目录缓存。',
+          adminMsg(locale, 'channel.registryRefreshFailed'),
         )
       } finally {
         this.pendingCatalogRefresh = undefined
@@ -252,12 +289,12 @@ export class ChannelManager {
     return pending
   }
 
-  async installPlugin(id: string): Promise<ChannelImplementation> {
+  async installPlugin(id: string, locale: SupportedLocale = 'zh-CN'): Promise<ChannelImplementation> {
     const catalog = this.effectiveCatalog()
     const item = this.catalogItem(id, catalog)
     const revokedVersions = catalog.revokedVersions[item.package_name]
     if (this.activePluginOps.has(id)) {
-      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', '该插件正在执行升级或回滚操作，请稍后再试')
+      throw new RpcError('CHANNEL_UPGRADE_CONFLICT', adminMsg(locale, 'channel.pluginOpConflict'))
     }
     const existing = this.getImplementation(id)
     if (existing) return existing
@@ -271,17 +308,17 @@ export class ChannelManager {
           revokedVersions,
         })
         if (!version) {
-          throw new RpcError('CHANNEL_INSTALL_FAILED', '未找到兼容当前主程序的插件版本，请检查国内 npm 源或升级主程序')
+          throw new RpcError('CHANNEL_INSTALL_FAILED', adminMsg(locale, 'channel.installNoCompatibleVersion'))
         }
         await this.packageStore.ensure({ name: item.package_name, version }, this.installOptions())
         await this.packageStore.writeActiveVersion(item.package_name, version)
         this.invalidateUpdateCheckCache()
         const implementation = this.getImplementation(id)
-        if (!implementation) throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装不完整，请重试')
+        if (!implementation) throw new RpcError('CHANNEL_INSTALL_FAILED', adminMsg(locale, 'channel.installIncomplete'))
         return implementation
       } catch (error) {
         if (error instanceof RpcError) throw error
-        throw new RpcError('CHANNEL_INSTALL_FAILED', '插件安装失败，请检查国内 npm 源及网络后重试；缓存和原有版本已保留。')
+        throw new RpcError('CHANNEL_INSTALL_FAILED', adminMsg(locale, 'channel.installFailed'))
       }
     })()
 
@@ -290,46 +327,52 @@ export class ChannelManager {
     finally { this.pendingInstalls.delete(id) }
   }
 
-  /** 向国内 npm 源检查单个或全部官方插件的兼容新版本；全量检查且 force=false 时复用冷却缓存，先刷新官方目录并优雅降级。 */
+  /** 向国内 npm 源检查单个或全部官方插件的兼容新版本；全量检查且 force=false 时复用按语言隔离的冷却缓存，先刷新官方目录并优雅降级。 */
   async checkPluginUpdates(
     implementationId?: string,
-    options: { force?: boolean } = {},
+    options: { force?: boolean; locale?: SupportedLocale } = {},
   ): Promise<ChannelPluginUpdateCheckResult> {
     const force = options.force !== false
+    const locale = options.locale ?? 'zh-CN'
     if (implementationId === undefined) {
-      if (!force && this.cachedUpdateCheck) {
-        const age = this.now() - this.cachedUpdateCheck.checkedAt
-        if (age >= 0 && age < this.updateCheckCooldownMs) {
-          return structuredClone(this.cachedUpdateCheck.result)
+      if (!force) {
+        const cached = this.cachedUpdateChecks.get(locale)
+        if (cached) {
+          const age = this.now() - cached.checkedAt
+          if (age >= 0 && age < this.updateCheckCooldownMs) {
+            return structuredClone(cached.result)
+          }
         }
+        const pending = this.pendingAutoUpdateChecks.get(locale)
+        if (pending) return pending
       }
-      if (!force && this.pendingAutoUpdateCheck) {
-        return this.pendingAutoUpdateCheck
-      }
-      const run = this.performPluginUpdateCheck(undefined, force)
+      const run = this.performPluginUpdateCheck(undefined, force, locale)
       if (!force) {
         const wrapped = run.finally(() => {
-          if (this.pendingAutoUpdateCheck === wrapped) this.pendingAutoUpdateCheck = undefined
+          if (this.pendingAutoUpdateChecks.get(locale) === wrapped) {
+            this.pendingAutoUpdateChecks.delete(locale)
+          }
         })
-        this.pendingAutoUpdateCheck = wrapped
+        this.pendingAutoUpdateChecks.set(locale, wrapped)
         return wrapped
       }
       return run
     }
-    return this.performPluginUpdateCheck(implementationId, force)
+    return this.performPluginUpdateCheck(implementationId, force, locale)
   }
 
   private async performPluginUpdateCheck(
     implementationId: string | undefined,
     force: boolean,
+    locale: SupportedLocale = 'zh-CN',
   ): Promise<ChannelPluginUpdateCheckResult> {
     const epoch = this.updateCheckEpoch
     let registryRefreshError: string | undefined
     if (implementationId === undefined) {
       try {
-        await this.refreshCatalog({ force })
+        await this.refreshCatalog({ force, locale })
       } catch {
-        registryRefreshError = '刷新官方渠道目录失败，已继续使用本地目录检查更新。'
+        registryRefreshError = adminMsg(locale, 'channel.registryRefreshFallback')
       }
     }
     const catalog = this.effectiveCatalog()
@@ -348,7 +391,7 @@ export class ChannelManager {
             package_name: item.package_name,
             ...(installed_version ? { installed_version } : {}),
             update_available: false,
-            error: '未找到兼容当前主程序的稳定版本',
+            error: adminMsg(locale, 'channel.updateNoStableVersion'),
           }
         }
         return {
@@ -364,7 +407,7 @@ export class ChannelManager {
           package_name: item.package_name,
           ...(installed_version ? { installed_version } : {}),
           update_available: false,
-          error: '检查更新失败，请检查国内 npm 源及网络后重试',
+          error: adminMsg(locale, 'channel.updateCheckFailed'),
         }
       }
     }))
@@ -378,7 +421,7 @@ export class ChannelManager {
       && !result.registry_refresh_error
       && result.items.some(item => !item.error)
     ) {
-      this.cachedUpdateCheck = { checkedAt: this.now(), result: structuredClone(result) }
+      this.cachedUpdateChecks.set(locale, { checkedAt: this.now(), result: structuredClone(result) })
     }
     return result
   }
@@ -386,17 +429,18 @@ export class ChannelManager {
   /** 升级已安装的官方插件至同兼容线最高稳定版；运行中实例重启失败时自动回滚至上一版本。 */
   async upgradePlugin(
     id: string,
-    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
+    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void>; locale?: SupportedLocale },
   ): Promise<ChannelPluginUpgradeResult> {
+    const locale = hooks?.locale ?? 'zh-CN'
     const catalog = this.effectiveCatalog()
     const item = this.catalogItem(id, catalog)
     const revokedVersions = catalog.revokedVersions[item.package_name]
-    this.assertNoPluginOpConflict(id)
+    this.assertNoPluginOpConflict(id, locale)
     this.activePluginOps.add(id)
     try {
       const current = this.getImplementation(id)
       const activeBefore = this.packageStore.resolveActiveSync(item, revokedVersions)
-      if (!current || !activeBefore) throw new RpcError('CHANNEL_NOT_INSTALLED', '请先在模块页安装此 Channel 插件')
+      if (!current || !activeBefore) throw new RpcError('CHANNEL_NOT_INSTALLED', adminMsg(locale, 'channel.notInstalled'))
 
       let latest: string | undefined
       try {
@@ -405,7 +449,7 @@ export class ChannelManager {
           revokedVersions,
         })
       } catch {
-        throw new RpcError('CHANNEL_UPGRADE_FAILED', '检查更新失败，请检查国内 npm 源及网络后重试；原有版本已保留。')
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', adminMsg(locale, 'channel.upgradeCheckFailed'))
       }
       if (!latest || !semver.gt(latest, current.version)) {
         return { implementation: current, previous_version: current.version, restarted_instances: [] }
@@ -414,7 +458,7 @@ export class ChannelManager {
       try {
         await this.packageStore.ensure({ name: item.package_name, version: latest }, this.installOptions())
       } catch {
-        throw new RpcError('CHANNEL_UPGRADE_FAILED', '新版插件下载或核验失败，现有运行实例未受影响。')
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', adminMsg(locale, 'channel.upgradeDownloadFailed'))
       }
 
       await this.packageStore.writeActiveVersion(item.package_name, latest, current.version)
@@ -423,7 +467,7 @@ export class ChannelManager {
       if (!nextImpl) {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
         this.invalidateUpdateCheckCache()
-        throw new RpcError('CHANNEL_UPGRADE_FAILED', '新版插件核验失败，已保留原版本。')
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', adminMsg(locale, 'channel.upgradeVerifyFailed'))
       }
       try {
         await hooks?.onReload?.(nextImpl)
@@ -431,7 +475,7 @@ export class ChannelManager {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, activeBefore.previous_version)
         this.invalidateUpdateCheckCache()
         await hooks?.onReload?.(current).catch(() => {})
-        throw new RpcError('CHANNEL_UPGRADE_FAILED', '插件授权入口重载失败，已保留原版本。')
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', adminMsg(locale, 'channel.upgradeReloadFailed'))
       }
 
       const restarted_instances = await this.applyImplementationToInstances(item, nextImpl, {
@@ -450,26 +494,27 @@ export class ChannelManager {
   /** 将已安装的官方插件人工回滚到上一已保留的兼容未吊销版本。 */
   async rollbackPlugin(
     id: string,
-    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void> },
+    hooks?: { onReload?: (implementation: ChannelImplementation) => Promise<void>; locale?: SupportedLocale },
   ): Promise<ChannelPluginUpgradeResult> {
+    const locale = hooks?.locale ?? 'zh-CN'
     const catalog = this.effectiveCatalog()
     const item = this.catalogItem(id, catalog)
     const revokedVersions = catalog.revokedVersions[item.package_name]
-    this.assertNoPluginOpConflict(id)
+    this.assertNoPluginOpConflict(id, locale)
     this.activePluginOps.add(id)
     try {
       const current = this.getImplementation(id)
       const active = this.packageStore.resolveActiveSync(item, revokedVersions)
       if (!current || !active || !active.rollback_available || !active.previous_version) {
-        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '当前没有可用的上一版本可回滚')
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', adminMsg(locale, 'channel.rollbackUnavailable'))
       }
       const previousVersion = active.previous_version
       if (revokedVersions?.includes(previousVersion)) {
-        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '上一版本已被安全吊销，无法回滚')
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', adminMsg(locale, 'channel.rollbackRevoked'))
       }
       const previousDirectory = this.packageStore.installedSync({ name: item.package_name, version: previousVersion })
       if (!previousDirectory) {
-        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', '上一版本目录缺失或未通过完整性校验，无法回滚')
+        throw new RpcError('CHANNEL_ROLLBACK_UNAVAILABLE', adminMsg(locale, 'channel.rollbackMissingDir'))
       }
       const previousImpl = this.readImplementationFromPackage(item, previousVersion, previousDirectory)
       await this.packageStore.writeActiveVersion(item.package_name, previousVersion, current.version)
@@ -480,7 +525,7 @@ export class ChannelManager {
         await this.packageStore.writeActiveVersion(item.package_name, current.version, previousVersion)
         this.invalidateUpdateCheckCache()
         await hooks?.onReload?.(current).catch(() => {})
-        throw new RpcError('CHANNEL_UPGRADE_FAILED', '回滚版本授权入口重载失败，已维持当前版本。')
+        throw new RpcError('CHANNEL_UPGRADE_FAILED', adminMsg(locale, 'channel.rollbackReloadFailed'))
       }
 
       const restarted_instances = await this.applyImplementationToInstances(item, previousImpl, {

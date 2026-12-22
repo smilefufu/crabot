@@ -55,6 +55,19 @@ function validateModelInfo(raw: unknown): ModelInfo | null {
   return info
 }
 
+function validateVendorI18n(raw: unknown): PresetVendor['i18n'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: Record<string, { name?: string }> = {}
+  for (const [localeKey, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!localeKey.trim() || !value || typeof value !== 'object' || Array.isArray(value)) continue
+    const entry = value as Record<string, unknown>
+    if (isNonEmptyString(entry.name)) {
+      out[localeKey] = { name: entry.name }
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 /** 校验单条 vendor；非法返回 null。 */
 export function validatePresetVendor(raw: unknown): PresetVendor | null {
   if (!raw || typeof raw !== 'object') return null
@@ -75,6 +88,8 @@ export function validatePresetVendor(raw: unknown): PresetVendor | null {
     format: v.format as ApiFormat,
     endpoint: v.endpoint,
   }
+  const i18n = validateVendorI18n(v.i18n)
+  if (i18n) vendor.i18n = i18n
   if (isNonEmptyString(v.models_api)) vendor.models_api = v.models_api
   if (isNonEmptyString(v.docs_url)) vendor.docs_url = v.docs_url
   if (isNonEmptyString(v.api_key_help_url)) vendor.api_key_help_url = v.api_key_help_url

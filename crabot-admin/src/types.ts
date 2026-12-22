@@ -1323,9 +1323,30 @@ export interface ModelProvider {
 /**
  * 预置厂商定义
  */
+/**
+ * 通用的多语言叠加映射（前向兼容任意语言键，如 'zh-CN'、'en'）。
+ */
+export type LocalizedTextMap<T> = Record<string, T>
+
+export interface PresetVendorLocalizedText {
+  name?: string
+}
+
+export interface ChannelLocalizedText {
+  name?: string
+  description?: string
+}
+
+export interface ChannelSchemaPropertyI18n {
+  title?: string
+  description?: string
+  enum_titles?: string[]
+}
+
 export interface PresetVendor {
   id: string
   name: string
+  i18n?: LocalizedTextMap<PresetVendorLocalizedText>
   format: ApiFormat
   endpoint: string
   models_api?: string
@@ -2155,6 +2176,7 @@ export interface ChannelOnboardingParamProperty {
   default?: string | boolean | number
   enum?: (string | number)[]
   enum_titles?: string[]
+  i18n?: LocalizedTextMap<ChannelSchemaPropertyI18n>
   format?: 'password' | 'uri' | 'email' | string
   readOnly?: boolean
   'x-ui-hidden'?: boolean
@@ -2179,6 +2201,8 @@ export interface ChannelOnboardingMethod {
   name: string
   /** 用户可读说明 */
   description?: string
+  /** 可选多语言叠加字段（crabot-module-spec v0.2.2） */
+  i18n?: LocalizedTextMap<ChannelLocalizedText>
   /** UI 类型词表：device_code / redirect / pending / challenge_code */
   type: 'device_code' | 'redirect' | 'pending' | 'challenge_code'
   /** handler 文件，相对模块根目录；导出 createOnboarder() 工厂 */
@@ -2240,6 +2264,7 @@ export interface ChannelPluginUpgradeResult {
 export interface ChannelImplementation {
   id: string
   name: string
+  i18n?: LocalizedTextMap<ChannelLocalizedText>
   type: 'builtin' | 'installed'
   platform: string
   module_path?: string // builtin 类型使用

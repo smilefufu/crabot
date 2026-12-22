@@ -3,6 +3,10 @@ name: 语音渠道
 version: 0.1.3
 module_type: channel
 description: 配对 Android 手机或桌宠，前台有限语音轮次与语音群对话
+i18n:
+  en:
+    name: Voice Channel
+    description: Pair an Android phone or desktop pet for foreground voice turns and group voice chat
 protocol_version: "0.9.0"
 runtime:
   type: nodejs

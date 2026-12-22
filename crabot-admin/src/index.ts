@@ -106,14 +106,24 @@ import { canonicalizeJson,
   CLAIM_COMMANDS,
   CLAIM_PAIR_COMMANDS,
   normalizeSlash,
-  UNCLAIMED_HINT_TEXT,
-  ALREADY_CLAIMED_HINT_TEXT,
-  GOAL_SHOW_PREFIX,
-  GOAL_CLEAR_PREFIX,
-  GOAL_LIST_EXACT,
-  GOAL_SHOW_BARE,
-  GOAL_CLEAR_BARE,
+  parseGoalSlashCommand,
+  getSlashCommandLocale,
+  getUnclaimedHintText,
+  getAlreadyClaimedHintText,
 } from 'crabot-shared'
+import {
+  adminMsg,
+  localizeBuiltinSchedule,
+  localizeBuiltinSkill,
+  localizeBuiltinSubAgent,
+  localizeChannelImplementation,
+  localizeCoreAgentImplementation,
+  localizeOnboardingParamsSchema,
+  localizePresetVendor,
+  localizeSystemPermissionTemplate,
+  resolveEffectiveGlobalLocale,
+  resolveRequestLocale,
+} from './i18n.js'
 import {
   isRetiredNonAgentSkill,
   maskDomainSummary,
@@ -2532,84 +2542,88 @@ export class AdminModule extends ModuleBase {
       }
 
       if (pathname === '/api/channel-plugins' && req.method === 'GET') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
-        sendJson(res, 200, await this.channelManager.listPlugins())
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
+        sendJson(res, 200, await this.channelManager.listPlugins(locale))
         return
       }
-      const parseOptionalForceFlag = (rawBody: unknown): boolean | undefined => {
+      const parseOptionalForceFlag = (rawBody: unknown, locale: SupportedLocale): boolean | undefined => {
         if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) return undefined
         const raw = (rawBody as { force?: unknown }).force
         if (raw === undefined) return undefined
-        if (typeof raw !== 'boolean') throw new RpcError('INVALID_PARAMS', 'force 必须为布尔值')
+        if (typeof raw !== 'boolean') throw new RpcError('INVALID_PARAMS', adminMsg(locale, 'channel.forceMustBeBoolean'))
         return raw
       }
       if (pathname === '/api/channel-plugins/refresh-catalog' && req.method === 'POST') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
         const body = await this.readJsonBody<{ force?: unknown }>(req).catch(() => ({} as { force?: unknown }))
         let force: boolean | undefined
         try {
-          force = parseOptionalForceFlag(body)
+          force = parseOptionalForceFlag(body, locale)
         } catch (error) {
-          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : 'force 必须为布尔值' })
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : adminMsg(locale, 'channel.forceMustBeBoolean') })
           return
         }
         try {
-          sendJson(res, 200, await this.channelManager.refreshCatalog(force !== undefined ? { force } : {}))
+          sendJson(res, 200, await this.channelManager.refreshCatalog({ ...(force !== undefined ? { force } : {}), locale }))
         } catch (error) {
           const message = error instanceof RpcError && error.code === 'CHANNEL_REGISTRY_REFRESH_FAILED'
             ? error.message
-            : '刷新官方渠道目录失败，请检查国内 npm 源及网络后重试；已保留本地目录缓存。'
+            : adminMsg(locale, 'channel.registryRefreshFailed')
           sendJson(res, 503, { code: 'CHANNEL_REGISTRY_REFRESH_FAILED', error: message })
         }
         return
       }
       if (/^\/api\/channel-plugins\/[^/]+\/install$/.test(pathname) && req.method === 'POST') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
         try {
-          const implementation = await this.channelManager.installPlugin(decodePathSegment(pathname, 3))
+          const implementation = await this.channelManager.installPlugin(decodePathSegment(pathname, 3), locale)
           this.onboardingManager.loadFromImplementations([implementation])
-          sendJson(res, 200, { implementation })
+          sendJson(res, 200, { implementation: localizeChannelImplementation(implementation, locale) })
         } catch (error) {
           const code = (error as { code?: string }).code
-          if (code === 'NOT_FOUND') sendJson(res, 404, { code: 'NOT_FOUND', error: '未知 Channel 插件' })
+          if (code === 'NOT_FOUND') sendJson(res, 404, { code: 'NOT_FOUND', error: adminMsg(locale, 'channel.unknownPlugin') })
           else if (code === 'CHANNEL_UPGRADE_CONFLICT') {
-            sendJson(res, 409, { code, error: error instanceof Error ? error.message : '该插件正在执行升级或回滚操作，请稍后再试' })
+            sendJson(res, 409, { code, error: error instanceof Error ? error.message : adminMsg(locale, 'channel.pluginOpConflict') })
           } else {
-            sendJson(res, 503, { code: 'CHANNEL_INSTALL_FAILED', error: '插件安装失败，请检查国内 npm 源及网络后重试；缓存和原有版本已保留。' })
+            sendJson(res, 503, { code: 'CHANNEL_INSTALL_FAILED', error: adminMsg(locale, 'channel.installFailed') })
           }
         }
         return
       }
       if (pathname === '/api/channel-plugins/check-updates' && req.method === 'POST') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
         const body = await this.readJsonBody<{ implementation_id?: unknown; force?: unknown }>(req).catch(() => ({} as { implementation_id?: unknown; force?: unknown }))
         const implementationId = body && typeof body === 'object' && !Array.isArray(body) ? body.implementation_id : undefined
         if (implementationId !== undefined && (typeof implementationId !== 'string' || !implementationId.trim())) {
-          sendJson(res, 400, { code: 'INVALID_PARAMS', error: 'implementation_id 无效' })
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: adminMsg(locale, 'channel.invalidImplementationId') })
           return
         }
         let force: boolean | undefined
         try {
-          force = parseOptionalForceFlag(body)
+          force = parseOptionalForceFlag(body, locale)
         } catch (error) {
-          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : 'force 必须为布尔值' })
+          sendJson(res, 400, { code: 'INVALID_PARAMS', error: error instanceof Error ? error.message : adminMsg(locale, 'channel.forceMustBeBoolean') })
           return
         }
         try {
-          sendJson(res, 200, await this.channelManager.checkPluginUpdates(implementationId as string | undefined, force !== undefined ? { force } : {}))
+          sendJson(res, 200, await this.channelManager.checkPluginUpdates(implementationId as string | undefined, { ...(force !== undefined ? { force } : {}), locale }))
         } catch (error) {
           const code = error instanceof RpcError ? error.code : undefined
           sendJson(res, code === 'NOT_FOUND' ? 404 : 500, {
             code: code === 'NOT_FOUND' ? 'NOT_FOUND' : 'INTERNAL_ERROR',
-            error: code === 'NOT_FOUND' ? '未知 Channel 插件' : '检查插件更新失败，请稍后重试。',
+            error: code === 'NOT_FOUND' ? adminMsg(locale, 'channel.unknownPlugin') : adminMsg(locale, 'channel.updateCheckGenericFailed'),
           })
         }
         return
       }
-      const sendChannelPluginMutationError = (error: unknown, fallbackError: string) => {
+      const sendChannelPluginMutationError = (error: unknown, fallbackError: string, locale: SupportedLocale) => {
         if (error instanceof RpcError) {
           if (error.code === 'NOT_FOUND') {
-            sendJson(res, 404, { code: 'NOT_FOUND', error: '未知 Channel 插件' })
+            sendJson(res, 404, { code: 'NOT_FOUND', error: adminMsg(locale, 'channel.unknownPlugin') })
             return
           }
           if (error.code === 'CHANNEL_NOT_INSTALLED' || error.code === 'CHANNEL_UPGRADE_CONFLICT' || error.code === 'CHANNEL_ROLLBACK_UNAVAILABLE') {
@@ -2624,26 +2638,30 @@ export class AdminModule extends ModuleBase {
         sendJson(res, 503, { code: 'CHANNEL_UPGRADE_FAILED', error: fallbackError })
       }
       if (/^\/api\/channel-plugins\/[^/]+\/upgrade$/.test(pathname) && req.method === 'POST') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
         try {
           const result = await this.channelManager.upgradePlugin(decodePathSegment(pathname, 3), {
             onReload: impl => this.onboardingManager.reloadImplementation(impl),
+            locale,
           })
-          sendJson(res, 200, result)
+          sendJson(res, 200, { ...result, implementation: localizeChannelImplementation(result.implementation, locale) })
         } catch (error) {
-          sendChannelPluginMutationError(error, '插件升级失败，原有版本已保留，请检查日志后重试。')
+          sendChannelPluginMutationError(error, adminMsg(locale, 'channel.upgradeFailed'), locale)
         }
         return
       }
       if (/^\/api\/channel-plugins\/[^/]+\/rollback$/.test(pathname) && req.method === 'POST') {
-        if (!onboardingHuman) { sendJson(res, 403, { error: 'Human Admin credential required' }); return }
+        const locale = this.resolveRequestLocale(req)
+        if (!onboardingHuman) { sendJson(res, 403, { error: adminMsg(locale, 'auth.humanAdminRequired') }); return }
         try {
           const result = await this.channelManager.rollbackPlugin(decodePathSegment(pathname, 3), {
             onReload: impl => this.onboardingManager.reloadImplementation(impl),
+            locale,
           })
-          sendJson(res, 200, result)
+          sendJson(res, 200, { ...result, implementation: localizeChannelImplementation(result.implementation, locale) })
         } catch (error) {
-          sendChannelPluginMutationError(error, '插件回滚失败，请检查日志后重试。')
+          sendChannelPluginMutationError(error, adminMsg(locale, 'channel.rollbackFailed'), locale)
         }
         return
       }
@@ -2776,12 +2794,16 @@ export class AdminModule extends ModuleBase {
 
       // Permission Template 路由
       if (pathname === '/api/permission-templates' && req.method === 'GET') {
+        const locale = this.resolveRequestLocale(req)
         const systemOnly = url.searchParams.get('system_only') === 'true'
         const page = parseInt(url.searchParams.get('page') ?? '1', 10)
         const pageSize = parseInt(url.searchParams.get('page_size') ?? '50', 10)
         const result = await this.handleListPermissionTemplates({ system_only: systemOnly, page, page_size: pageSize })
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(result))
+        res.end(JSON.stringify({
+          ...result,
+          items: result.items.map(item => localizeSystemPermissionTemplate(item, locale)),
+        }))
         return
       }
 
@@ -2794,10 +2816,13 @@ export class AdminModule extends ModuleBase {
       }
 
       if (pathname.match(/^\/api\/permission-templates\/[^/]+$/) && req.method === 'GET') {
+        const locale = this.resolveRequestLocale(req)
         const id = decodeURIComponent(pathname.split('/')[3])
         const result = await this.handleGetPermissionTemplate({ template_id: id })
         res.writeHead(200, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify(result))
+        res.end(JSON.stringify({
+          template: localizeSystemPermissionTemplate(result.template, locale),
+        }))
         return
       }
 
@@ -3036,6 +3061,7 @@ export class AdminModule extends ModuleBase {
       // ── 通用 Channel onboarding（base-protocol §10）─────────────────────
       // SSE poll 走 query string token（EventSource 不支持自定义 header），其他三条走标准 Bearer
       if (req.method === 'POST' && pathname === '/api/channels/onboard/begin') {
+        const locale = this.resolveRequestLocale(req)
         const body = await this.readJsonBody<{ implementation_id?: string; method_id?: string; params?: unknown }>(req).catch(() => ({} as { implementation_id?: string; method_id?: string; params?: unknown }))
         let preparedImplementation: ChannelImplementation | undefined
         if (body.implementation_id) {
@@ -3044,8 +3070,10 @@ export class AdminModule extends ModuleBase {
             if (preparedImplementation) this.onboardingManager.loadFromImplementations([preparedImplementation])
           } catch (error) {
             const missing = (error as { code?: string }).code === 'CHANNEL_NOT_INSTALLED'
-            sendJson(res, missing ? 409 : 404, { code: missing ? 'CHANNEL_NOT_INSTALLED' : 'NOT_FOUND',
-              error: missing ? '请先在模块页安装此 Channel 插件' : '未知 Channel 插件' })
+            sendJson(res, missing ? 409 : 404, {
+              code: missing ? 'CHANNEL_NOT_INSTALLED' : 'NOT_FOUND',
+              error: adminMsg(locale, missing ? 'channel.notInstalled' : 'channel.unknownPlugin'),
+            })
             return
           }
         }
@@ -3064,7 +3092,8 @@ export class AdminModule extends ModuleBase {
               : undefined
           )
           const method = impl?.onboarding_methods?.find((m) => m.id === body.method_id)
-          const validated = validateOnboardingParams(method?.params_schema, body.params)
+          const localizedSchema = localizeOnboardingParamsSchema(method?.params_schema, locale)
+          const validated = validateOnboardingParams(localizedSchema, body.params, locale)
           if (!validated.ok) {
             sendJson(res, 400, { code: 'invalid_params', error: validated.error })
             return
@@ -3847,7 +3876,12 @@ export class AdminModule extends ModuleBase {
     return !!payload && (payload.sub !== 'admin' || !!payload.agent_cli)
   }
 
+  private resolveRequestLocale(req?: IncomingMessage): SupportedLocale {
+    return resolveRequestLocale(req, this.modelProviderManager?.getGlobalConfig?.().locale)
+  }
+
   private async handleLogin(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const body = await this.readJsonBody<LoginRequest>(req)
 
     const cred = await readCredentials(this.adminConfig.data_dir)
@@ -3855,7 +3889,7 @@ export class AdminModule extends ModuleBase {
       res.writeHead(503)
       res.end(JSON.stringify({
         error: AdminErrorCode.SERVER_NOT_INITIALIZED,
-        message: 'Admin password not configured. Run `crabot start` once on the terminal.',
+        message: adminMsg(locale, 'auth.serverNotInitialized'),
       }))
       return
     }
@@ -3865,7 +3899,7 @@ export class AdminModule extends ModuleBase {
       res.writeHead(401)
       res.end(JSON.stringify({
         error: AdminErrorCode.INVALID_PASSWORD,
-        message: 'Invalid password',
+        message: adminMsg(locale, 'auth.invalidPassword'),
       }))
       return
     }
@@ -3913,10 +3947,11 @@ export class AdminModule extends ModuleBase {
       res.end(JSON.stringify({ error: 'Unauthorized' }))
       return
     }
+    const locale = this.resolveRequestLocale(req)
     const payload = await this.verifyHumanToken(token)
     if (!payload) {
       res.writeHead(403)
-      res.end(JSON.stringify({ error: 'Forbidden', message: 'internal-token cannot change human password' }))
+      res.end(JSON.stringify({ error: 'Forbidden', message: adminMsg(locale, 'auth.internalTokenCannotChangePassword') }))
       return
     }
 
@@ -3925,7 +3960,7 @@ export class AdminModule extends ModuleBase {
       res.writeHead(400)
       res.end(JSON.stringify({
         error: AdminErrorCode.INVALID_PASSWORD,
-        message: 'New password must be at least 4 characters.',
+        message: adminMsg(locale, 'auth.passwordTooShort'),
       }))
       return
     }
@@ -3935,7 +3970,7 @@ export class AdminModule extends ModuleBase {
       if (payload.desktop) {
         const created = await createCredentialsIfAbsent(this.adminConfig.data_dir,
           await newCredentialsFromPassword(body.new_password, { is_temp: false, changed_via: 'ui' }))
-        if (!created) { sendJson(res, 409, { error: 'Browser password was configured concurrently; refresh before changing it' }); return }
+        if (!created) { sendJson(res, 409, { error: adminMsg(locale, 'auth.concurrentPasswordConfigured') }); return }
         sendJson(res, 200, {})
         return
       }
@@ -5350,7 +5385,10 @@ export class AdminModule extends ModuleBase {
     const control = (perform: () => Promise<boolean>) => ({ state: 'control', perform }) as const
     if (CLAIM_COMMANDS.has(body)) {
       if (message.session.type !== 'private') return { state: 'ignored' } as const
-      if (friend) return control(() => this.replyClaimHint(channel, message.session.session_id, sender, ALREADY_CLAIMED_HINT_TEXT))
+      if (friend) {
+        const hint = getAlreadyClaimedHintText(getSlashCommandLocale(body))
+        return control(() => this.replyClaimHint(channel, message.session.session_id, sender, hint))
+      }
       return control(async () => {
         await this.handleUpsertPendingMessage({ channel_id: channel, platform_user_id: sender, platform_display_name: name,
           content_preview: body, intent: CLAIM_PAIR_COMMANDS.has(body) ? 'pair' : 'apply', raw_message: message })
@@ -5358,14 +5396,19 @@ export class AdminModule extends ModuleBase {
       })
     }
     if (friend?.permission === 'master') {
-      if (body.startsWith(GOAL_SHOW_PREFIX)) return control(() => this.handleGoalShowSlash(channel, message, body))
-      if (body.startsWith(GOAL_CLEAR_PREFIX)) return control(() => this.handleGoalClearSlash(channel, message, body))
-      if (body === GOAL_LIST_EXACT) return control(() => this.handleGoalListSlash(channel, message))
-      if (body === GOAL_SHOW_BARE || body === GOAL_CLEAR_BARE) return control(() => this.handleGoalSlashMissingId(channel, message, body))
+      const goalSlash = parseGoalSlashCommand(body)
+      if (goalSlash?.kind === 'show') return control(() => this.handleGoalShowSlash(channel, message, goalSlash.input, goalSlash.locale, goalSlash.command))
+      if (goalSlash?.kind === 'clear') return control(() => this.handleGoalClearSlash(channel, message, goalSlash.input, goalSlash.locale, goalSlash.command))
+      if (goalSlash?.kind === 'list') return control(() => this.handleGoalListSlash(channel, message, goalSlash.locale))
+      if (goalSlash?.kind === 'missing_id') return control(() => this.handleGoalSlashMissingId(channel, message, goalSlash.command, goalSlash.locale))
     }
     if (friend) return { state: 'authorized', message: { ...message, sender: { ...message.sender, friend_id: friend.id } }, friend } as const
     if (message.session.type === 'private') return this.isChannelClaimed(channel)
-      ? { state: 'ignored' } as const : control(() => this.replyClaimHint(channel, message.session.session_id, sender, UNCLAIMED_HINT_TEXT))
+      ? { state: 'ignored' } as const
+      : control(() => {
+        const hint = getUnclaimedHintText(resolveEffectiveGlobalLocale(this.modelProviderManager?.getGlobalConfig?.().locale))
+        return this.replyClaimHint(channel, message.session.session_id, sender, hint)
+      })
     const now = generateTimestamp()
     const guest: Friend = {
       id: `guest:${channel}:${sender}` as FriendId, display_name: name || sender, permission: 'normal',
@@ -6067,75 +6110,85 @@ export class AdminModule extends ModuleBase {
   }
 
   /**
-   * `/目标 <task-id>`：显示某 task 的 goal 详情。
+   * `/目标 <task-id>` 或 `/goal <task-id>`：显示某 task 的 goal 详情。
    * Spec: 2026-05-25-goal-slash-commands-design.md §4.1 / §5.2
    */
   private async handleGoalShowSlash(
     channelId: ModuleId,
     message: ChannelMessageRef,
-    body: string,
+    input: string,
+    locale: SupportedLocale = 'zh-CN',
+    command: '/目标' | '/goal' = '/目标',
   ): Promise<boolean> {
-    const input = body.slice(GOAL_SHOW_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
+    const prefix = locale === 'en' ? '[System Response ' : '[系统响应 '
     let text: string
     if (input.length === 0) {
-      text = formatMissingIdResponse('/目标', activeTasks)
+      text = formatMissingIdResponse(command, activeTasks, locale)
     } else {
-      const r = resolveTaskByShortIdPrefix(input, activeTasks)
+      const r = resolveTaskByShortIdPrefix(input, activeTasks, locale)
       if (r.kind === 'invalid-input') {
-        text = `[系统响应 /目标 ${input}]\n${r.reason}`
+        text = `${prefix}${command} ${input}]\n${r.reason}`
       } else if (r.kind === 'not-found') {
-        text = formatGoalShowNotFound(input, activeTasks)
+        text = formatGoalShowNotFound(input, activeTasks, locale)
       } else if (r.kind === 'ambiguous') {
-        text = formatGoalShowNotFound(input, r.candidates)
+        text = formatGoalShowNotFound(input, r.candidates, locale)
       } else {
         text = r.task.goal
-          ? formatGoalShowResponse(input, r.task)
-          : formatGoalShowNoGoal(input, r.task)
+          ? formatGoalShowResponse(input, r.task, locale)
+          : formatGoalShowNoGoal(input, r.task, locale)
       }
     }
     return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
   /**
-   * `/清除目标 <task-id>`：清除某 task 的 goal。
+   * `/清除目标 <task-id>` 或 `/clear-goal <task-id>`：清除某 task 的 goal。
    * Spec: 2026-05-25-goal-slash-commands-design.md §4.2 / §5.2
    */
   private async handleGoalClearSlash(
     channelId: ModuleId,
     message: ChannelMessageRef,
-    body: string,
+    input: string,
+    locale: SupportedLocale = 'zh-CN',
+    command: '/清除目标' | '/clear-goal' = '/清除目标',
   ): Promise<boolean> {
-    const input = body.slice(GOAL_CLEAR_PREFIX.length).trim()
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
+    const prefix = locale === 'en' ? '[System Response ' : '[系统响应 '
     let text: string
     if (input.length === 0) {
-      text = formatMissingIdResponse('/清除目标', activeTasks)
+      text = formatMissingIdResponse(command, activeTasks, locale)
     } else {
-      const r = resolveTaskByShortIdPrefix(input, activeTasks)
+      const r = resolveTaskByShortIdPrefix(input, activeTasks, locale)
       if (r.kind === 'invalid-input') {
-        text = `[系统响应 /清除目标 ${input}]\n${r.reason}`
+        text = `${prefix}${command} ${input}]\n${r.reason}`
       } else if (r.kind === 'not-found') {
-        text = `[系统响应 /清除目标 ${input}]\n未找到 task ${input}（前缀匹配无果）。`
+        text = locale === 'en'
+          ? `${prefix}${command} ${input}]\nTask ${input} not found (no prefix match).`
+          : `${prefix}${command} ${input}]\n未找到 task ${input}（前缀匹配无果）。`
       } else if (r.kind === 'ambiguous') {
-        text = formatGoalClearAmbiguous(input, r.candidates)
+        text = formatGoalClearAmbiguous(input, r.candidates, locale)
       } else if (!r.task.goal) {
-        text = `[系统响应 /清除目标 ${input}]\n该 task 没有 goal，无需清除。`
+        text = locale === 'en'
+          ? `${prefix}${command} ${input}]\nThis task has no goal to clear.`
+          : `${prefix}${command} ${input}]\n该 task 没有 goal，无需清除。`
       } else if (r.task.goal.status !== 'active') {
-        text = formatGoalClearAlreadyTerminal(input, r.task.goal.status)
+        text = formatGoalClearAlreadyTerminal(input, r.task.goal.status, locale)
       } else {
         try {
           await this.handleClearTaskGoal({ task_id: r.task.id })
-          text = formatGoalClearResponse(input, r.task.id)
+          text = formatGoalClearResponse(input, r.task.id, locale)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
-          text = `[系统响应 /清除目标 ${input}]\n清除失败：${msg}`
+          text = locale === 'en'
+            ? `${prefix}${command} ${input}]\nFailed to clear goal: ${msg}`
+            : `${prefix}${command} ${input}]\n清除失败：${msg}`
         }
       }
     }
@@ -6143,33 +6196,34 @@ export class AdminModule extends ModuleBase {
   }
 
   /**
-   * `/目标列表`：列出当前 channel + session 的 active task。
+   * `/目标列表` 或 `/goals`：列出当前 channel + session 的 active task。
    * Spec: 2026-05-25-goal-slash-commands-design.md §4.3 / §5.2
    */
   private async handleGoalListSlash(
     channelId: ModuleId,
     message: ChannelMessageRef,
+    locale: SupportedLocale = 'zh-CN',
   ): Promise<boolean> {
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
-    const text = formatGoalListResponse(activeTasks)
+    const text = formatGoalListResponse(activeTasks, locale)
     return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
-  /** `/目标` 或 `/清除目标`（漏 id）的引导话术 */
+  /** `/目标`、`/清除目标`、`/goal` 或 `/clear-goal`（漏 id）的引导话术 */
   private async handleGoalSlashMissingId(
     channelId: ModuleId,
     message: ChannelMessageRef,
-    body: string,
+    command: '/目标' | '/清除目标' | '/goal' | '/clear-goal',
+    locale: SupportedLocale = 'zh-CN',
   ): Promise<boolean> {
-    const command = body === GOAL_SHOW_BARE ? '/目标' : '/清除目标'
     const activeTasks = this.listActiveTasksForChannelSession(
       channelId,
       message.session.session_id,
     )
-    const text = formatMissingIdResponse(command, activeTasks)
+    const text = formatMissingIdResponse(command, activeTasks, locale)
     return this.sendSlashResponse(channelId, message.session.session_id, text)
   }
 
@@ -7493,11 +7547,12 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleListSchedulesApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     url: URL,
     auth?: AgentCliWebAuth,
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const params: ListSchedulesParams = {
       page: parseInt(url.searchParams.get('page') ?? '1', 10),
       page_size: parseInt(url.searchParams.get('page_size') ?? '50', 10),
@@ -7515,7 +7570,10 @@ export class AdminModule extends ModuleBase {
       auth ? (schedule) => this.scheduleVisibleToAgent(schedule, auth) : undefined,
     )
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(result))
+    res.end(JSON.stringify({
+      ...result,
+      items: result.items.map(item => localizeBuiltinSchedule(item, locale)),
+    }))
   }
 
   private async handleCreateScheduleApi(
@@ -7744,19 +7802,23 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleGetScheduleApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string,
     url: URL,
     auth?: AgentCliWebAuth,
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     try {
       if (auth) this.scheduleForAgent(id, auth)
       const includeSource = url.searchParams.get('include_script_source') === 'true'
       if (auth && includeSource) this.requireAgentShell(auth)
       const result = await this.handleGetSchedule({ schedule_id: id, include_script_source: includeSource })
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(result))
+      res.end(JSON.stringify({
+        ...result,
+        schedule: localizeBuiltinSchedule(result.schedule, locale),
+      }))
     } catch (err) {
       const status = err instanceof RpcError && err.code === 'FORBIDDEN'
         ? 403
@@ -7989,8 +8051,9 @@ export class AdminModule extends ModuleBase {
     res.end(JSON.stringify(result))
   }
 
-  private async handleListPresetVendorsApi(_req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const vendors = getPresetVendors()
+  private async handleListPresetVendorsApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
+    const vendors = getPresetVendors().map(vendor => localizePresetVendor(vendor, locale))
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
       items: vendors,
@@ -8323,21 +8386,22 @@ export class AdminModule extends ModuleBase {
   // Config Status
   // ============================================================================
 
-  private async handleGetConfigStatusApi(_req: IncomingMessage, res: ServerResponse): Promise<void> {
+  private async handleGetConfigStatusApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const missing: string[] = []
     const warnings: string[] = []
 
     // 检查全局配置
     const globalConfig = this.modelProviderManager.getGlobalConfig()
     if (!globalConfig.default_llm_provider_id || !globalConfig.default_llm_model_id) {
-      missing.push('全局 LLM 模型未配置')
+      missing.push(adminMsg(locale, 'config.missingLlm'))
     }
 
     // 检查 Provider 是否存在
     if (globalConfig.default_llm_provider_id) {
       const provider = this.modelProviderManager.getProvider(globalConfig.default_llm_provider_id)
       if (!provider) {
-        warnings.push(`LLM Provider ${globalConfig.default_llm_provider_id} 不存在`)
+        warnings.push(adminMsg(locale, 'config.warningProviderMissing', { providerId: globalConfig.default_llm_provider_id }))
       }
     }
 
@@ -8345,10 +8409,10 @@ export class AdminModule extends ModuleBase {
     try {
       const memoryStatus = await this.checkMemoryStatus()
       if (!memoryStatus.configured) {
-        warnings.push('Memory 模块未配置')
+        warnings.push(adminMsg(locale, 'config.warningMemoryUnconfigured'))
       }
     } catch (error) {
-      warnings.push('Memory 模块不可达')
+      warnings.push(adminMsg(locale, 'config.warningMemoryUnreachable'))
     }
 
     const status = {
@@ -9215,12 +9279,14 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
 
   private async handleListSkillsApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const skills = this.skillManager.list()
+    const entries = await this.skillManager.toRestEntries(skills)
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(await this.skillManager.toRestEntries(skills)))
+    res.end(JSON.stringify(entries.map(entry => localizeBuiltinSkill(entry, locale))))
   }
 
   private async handleCreateSkillApi(
@@ -9239,29 +9305,32 @@ export class AdminModule extends ModuleBase {
   }
 
   private async handleGetSkillApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const skill = this.skillManager.get(id)
     if (!skill) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ error: 'Skill not found' }))
       return
     }
+    const entry = await this.skillManager.toRestEntry(skill)
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(await this.skillManager.toRestEntry(skill)))
+    res.end(JSON.stringify(localizeBuiltinSkill(entry, locale)))
   }
 
   private async handleGetSkillPreviousContentApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string,
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const data = await this.skillManager.readPreviousContent(id)
     if (!data) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ error: '没有上一版' }))
+      res.end(JSON.stringify({ error: adminMsg(locale, 'skill.noPreviousVersion') }))
       return
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -9306,19 +9375,21 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
 
   private async handleListSubAgentsApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
-    const list = this.subAgentManager.list()
+    const locale = this.resolveRequestLocale(req)
+    const list = this.subAgentManager.list().map(entry => localizeBuiltinSubAgent(entry, locale))
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(list))
   }
 
   private async handleGetSubAgentApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string,
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const entry = this.subAgentManager.get(id)
     if (!entry) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
@@ -9326,7 +9397,7 @@ export class AdminModule extends ModuleBase {
       return
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(entry))
+    res.end(JSON.stringify(localizeBuiltinSubAgent(entry, locale)))
   }
 
   private async handleCreateSubAgentApi(
@@ -9699,10 +9770,11 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
 
   private async handleListImplementationsApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     url: URL
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const type = url.searchParams.get('type') as 'builtin' | 'installed' | null
     const engine = url.searchParams.get('engine') as AgentImplementation['engine'] | null
     const page = parseInt(url.searchParams.get('page') ?? '1', 10)
@@ -9716,14 +9788,18 @@ export class AdminModule extends ModuleBase {
     })
 
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(result))
+    res.end(JSON.stringify({
+      ...result,
+      items: result.items.map(impl => localizeCoreAgentImplementation(impl, locale)),
+    }))
   }
 
   private async handleGetImplementationApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     if (id !== 'default' && id !== 'crabot-agent') {
       res.writeHead(404)
       res.end(JSON.stringify({ error: 'Implementation not found' }))
@@ -9736,7 +9812,7 @@ export class AdminModule extends ModuleBase {
       return
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ implementation: impl }))
+    res.end(JSON.stringify({ implementation: localizeCoreAgentImplementation(impl, locale) }))
   }
 
   // ============================================================================
@@ -9920,10 +9996,11 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
 
   private async handleListChannelImplementationsApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     url: URL
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     const type = url.searchParams.get('type') as 'builtin' | 'installed' | null
     const platform = url.searchParams.get('platform')
     const page = parseInt(url.searchParams.get('page') ?? '1', 10)
@@ -9937,23 +10014,30 @@ export class AdminModule extends ModuleBase {
     })
 
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify(result))
+    res.end(JSON.stringify({
+      ...result,
+      items: result.items.map(impl => localizeChannelImplementation(impl, locale)),
+    }))
   }
 
   private async handleGetChannelImplementationApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     id: string
   ): Promise<void> {
+    const locale = this.resolveRequestLocale(req)
     let impl
     try { impl = this.channelManager.requireInstalled(id) }
     catch (error) {
       const missing = (error as { code?: string }).code === 'CHANNEL_NOT_INSTALLED'
-      sendJson(res, missing ? 409 : 404, { code: missing ? 'CHANNEL_NOT_INSTALLED' : 'NOT_FOUND', error: missing ? '请先在模块页安装此 Channel 插件' : '未知 Channel 插件' })
+      sendJson(res, missing ? 409 : 404, {
+        code: missing ? 'CHANNEL_NOT_INSTALLED' : 'NOT_FOUND',
+        error: adminMsg(locale, missing ? 'channel.notInstalled' : 'channel.unknownPlugin'),
+      })
       return
     }
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    res.end(JSON.stringify({ implementation: impl }))
+    res.end(JSON.stringify({ implementation: localizeChannelImplementation(impl, locale) }))
   }
 
   // ============================================================================

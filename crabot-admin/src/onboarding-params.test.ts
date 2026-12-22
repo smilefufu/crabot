@@ -115,4 +115,25 @@ describe('validateOnboardingParams', () => {
     })
     expect(validateOnboardingParams(method?.params_schema, { domain: 'invalid' }).ok).toBe(false)
   })
+
+  it('locale=en 时返回英文校验错误', () => {
+    const schema: ChannelOnboardingParamsSchema = {
+      type: 'object',
+      required: ['domain'],
+      properties: {
+        domain: { type: 'string', title: 'Service Region', enum: ['feishu', 'lark'] },
+        port: { type: 'integer', title: 'Port' },
+      },
+    }
+    const missing = validateOnboardingParams(schema, {}, 'en')
+    expect(missing).toEqual({ ok: false, error: 'Missing required parameter: Service Region' })
+    const blank = validateOnboardingParams(schema, { domain: '  ' }, 'en')
+    expect(blank).toEqual({ ok: false, error: 'Required parameter cannot be empty: Service Region' })
+    const badEnum = validateOnboardingParams(schema, { domain: 'other' }, 'en')
+    expect(badEnum).toEqual({ ok: false, error: 'Parameter Service Region value is not in the allowed range' })
+    const badInt = validateOnboardingParams(schema, { domain: 'feishu', port: 1.5 }, 'en')
+    expect(badInt).toEqual({ ok: false, error: 'Parameter Port must be an integer' })
+    const badObj = validateOnboardingParams(schema, [], 'en')
+    expect(badObj).toEqual({ ok: false, error: 'params must be a JSON object' })
+  })
 })
