@@ -146,6 +146,12 @@ export async function setLocalePreference(
 ): Promise<SupportedLocale> {
   const valid = LocalePreferenceSchema.parse(preference)
   const resolved = resolveCurrentLocale(valid)
+
+  if (options.persistRemote) {
+    const { api } = await import('../services/api')
+    await api.put('/config/global', { locale: valid })
+  }
+
   try {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem(LOCALE_STORAGE_KEY, valid)
@@ -158,11 +164,6 @@ export async function setLocalePreference(
 
   if (options.syncDesktop !== false && typeof window !== 'undefined' && window.crabotDesktop?.setLocale) {
     try { await window.crabotDesktop.setLocale(valid) } catch { /* best effort */ }
-  }
-
-  if (options.persistRemote) {
-    const { api } = await import('../services/api')
-    await api.put('/config/global', { locale: valid })
   }
 
   return resolved

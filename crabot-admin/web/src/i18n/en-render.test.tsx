@@ -1,7 +1,8 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import i18n from './index'
+import { api } from '../services/api'
 import { Sidebar } from '../components/Layout/Sidebar'
 import { Header } from '../components/Layout/Header'
 import { DesktopWelcome } from '../pages/DesktopWelcome'
@@ -100,5 +101,28 @@ describe('English locale rendering smoke tests', () => {
     expect(screen.getByText('Follow System')).toBeInTheDocument()
     expect(screen.getByText('简体中文')).toBeInTheDocument()
     expect(screen.getByText('English')).toBeInTheDocument()
+  })
+
+  it('does not write failed remote locale to Desktop and keeps previous language on save error', async () => {
+    const setDesktopLocale = vi.fn().mockResolvedValue('zh-CN')
+    window.crabotDesktop = { setLocale: setDesktopLocale } as never
+    vi.mocked(api.put).mockRejectedValueOnce(new Error('network error'))
+    localStorage.setItem('crabot_locale', 'en')
+    try {
+      render(
+        <ToastProvider>
+          <LanguageSettingsCard />
+        </ToastProvider>,
+      )
+      fireEvent.click(screen.getByDisplayValue('zh-CN'))
+      await waitFor(() => {
+        expect(screen.getByText('Failed to save language preference')).toBeInTheDocument()
+      })
+      expect(i18n.language).toBe('en')
+      expect(localStorage.getItem('crabot_locale')).toBe('en')
+      expect(setDesktopLocale).not.toHaveBeenCalledWith('zh-CN')
+    } finally {
+      delete window.crabotDesktop
+    }
   })
 })

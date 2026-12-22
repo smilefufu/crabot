@@ -10466,6 +10466,7 @@ export class AdminModule extends ModuleBase {
         image_slot_user_set: global.image_slot_user_set ?? null,
         public_base_url: global.public_base_url ?? null,
         observability_retention_days: global.observability_retention_days ?? 7,
+        locale: global.locale ?? null,
       },
       providers,
       // Keep new fingerprints distinct even if hiding Git happens to reproduce an old before/after value.

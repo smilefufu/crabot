@@ -20,7 +20,7 @@ export const LanguageSettingsCard: React.FC = () => {
       toast.success(t('language.saved'))
     } catch {
       setPreference(previous)
-      await setLocalePreference(previous, { persistRemote: false, syncDesktop: false }).catch(() => {})
+      await setLocalePreference(previous, { persistRemote: false, syncDesktop: true }).catch(() => {})
       toast.error(t('language.saveFailed'))
     } finally {
       setSaving(false)
