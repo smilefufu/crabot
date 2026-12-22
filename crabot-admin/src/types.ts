@@ -1382,6 +1382,8 @@ export interface GlobalModelConfig {
   public_base_url?: string
   /** 统一 Manager episode/trace/Worker runtime history 保留天数；默认30；不适用于 workspace。 */
   observability_retention_days?: number | null
+  /** 界面与主动消息语言偏好；缺省等效 'auto'（跟随宿主机/系统语言）。 */
+  locale?: import('crabot-shared').LocalePreference
   /** @deprecated 仅供读取旧配置时一次迁移。 */
   trace_retention_days?: number | null
 
@@ -1735,6 +1737,8 @@ export interface AgentInstanceConfig {
 /** Agent 实例配置的解析后格式（RPC 返回给 Agent，model_config 已从引用解析为连接信息） */
 export interface ResolvedAgentConfig extends Omit<AgentInstanceConfig, 'model_config'> {
   observability_retention_days?: number
+  /** 已解析的实例语言（Admin 将 'auto' 解析为明确值后下发） */
+  locale?: import('crabot-shared').SupportedLocale
   model_config: Record<string, LLMConnectionInfo>
   /** startup pull 时一并下发已解析的 subagents（与 push 同源），避免 agent 启动期 subagents 空窗 */
   subagents?: SubAgentConfig[]

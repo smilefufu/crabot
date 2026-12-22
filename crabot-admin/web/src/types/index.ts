@@ -1,4 +1,5 @@
 import { EFFECTIVE_TOOL_CATEGORIES, TOOL_ENTRY_EXPLANATIONS } from 'crabot-shared/dist/permission-entries.js'
+import i18n from '../i18n'
 export { TOOL_ENTRY_EXPLANATIONS }
 /**
  * Admin Web UI 类型定义
@@ -503,16 +504,16 @@ export const CLI_DOMAINS: readonly CliDomain[] = [
 export type CliAccessConfig = Record<CliDomain, CliPerm>
 
 export const CLI_DOMAIN_LABELS: Record<CliDomain, string> = {
-  provider: 'Provider（模型提供商）',
-  agent: 'Agent（AI 实例）',
-  mcp: 'MCP（工具市场）',
-  skill: 'Skill（技能）',
-  schedule: 'Schedule（定时任务）',
-  channel: 'Channel（消息通道）',
-  friend: '好友',
-  permission: 'Permission（权限模板）',
-  config: 'Config（全局配置）',
-  undo: 'Undo（撤销）',
+  get provider() { return i18n.t('common:cliDomains.provider') },
+  get agent() { return i18n.t('common:cliDomains.agent') },
+  get mcp() { return i18n.t('common:cliDomains.mcp') },
+  get skill() { return i18n.t('common:cliDomains.skill') },
+  get schedule() { return i18n.t('common:cliDomains.schedule') },
+  get channel() { return i18n.t('common:cliDomains.channel') },
+  get friend() { return i18n.t('common:cliDomains.friend') },
+  get permission() { return i18n.t('common:cliDomains.permission') },
+  get config() { return i18n.t('common:cliDomains.config') },
+  get undo() { return i18n.t('common:cliDomains.undo') },
 }
 
 export function createCliAccessConfig(defaultValue: CliPerm): CliAccessConfig {
@@ -545,18 +546,20 @@ export interface PermissionTemplate {
 
 /** Tool category labels for display */
 export const TOOL_CATEGORY_LABELS: Record<ToolCategory, string> = {
-  memory: '记忆读写',
-  messaging: '消息操作',
-  task: '任务管理',
-  mcp_skill: 'MCP 技能',
-  file_io: '文件操作',
-  browser: '浏览器',
-  shell: '本地命令',
-  remote_exec: '远程执行',
-  desktop: '桌面控制（仅 Master 私聊）',
+  get memory() { return i18n.t('common:toolCategories.memory') },
+  get messaging() { return i18n.t('common:toolCategories.messaging') },
+  get task() { return i18n.t('common:toolCategories.task') },
+  get mcp_skill() { return i18n.t('common:toolCategories.mcp_skill') },
+  get file_io() { return i18n.t('common:toolCategories.file_io') },
+  get browser() { return i18n.t('common:toolCategories.browser') },
+  get shell() { return i18n.t('common:toolCategories.shell') },
+  get remote_exec() { return i18n.t('common:toolCategories.remote_exec') },
+  get desktop() { return i18n.t('common:toolCategories.desktop') },
 }
 
-export const MCP_SKILL_PERMISSION_DESCRIPTION = '授权 Worker 使用 MCP/Skill，并授权普通 Manager 直接调用全部已启用的非桌面 MCP。启用 MCP server 也表示信任其工具元数据；本权限不逐次弹窗确认。'
+export function getMcpSkillPermissionDescription(): string {
+  return i18n.t('common:mcpSkillPermissionDescription')
+}
 
 export const TOOL_CATEGORIES: readonly ToolCategory[] = [
   'memory', 'messaging', 'task', 'mcp_skill', 'file_io', 'browser', 'shell', 'remote_exec', 'desktop',

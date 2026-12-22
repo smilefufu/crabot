@@ -32,7 +32,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, type VerifyExecutionReadyParams,
+import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, detectSystemLocale, resolveLocale, type SupportedLocale, type VerifyExecutionReadyParams,
   type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId,
   type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
@@ -656,11 +656,11 @@ const SILENT_EPISODE_WARN_THRESHOLD = 3
 /** 兜底文案里回带的原始错误信息截断长度（够人转述给管理员，又不至于糊一屏）。 */
 const FAIL_LOUD_ERROR_MAX_CHARS = 200
 
-function failureDetail(error: string | undefined): string {
+function failureDetail(error: string | undefined, locale: SupportedLocale = 'zh-CN'): string {
   if (!error) return ''
   const safe = redactSecrets(error, [])
   const detail = safe.length > FAIL_LOUD_ERROR_MAX_CHARS ? `${safe.slice(0, FAIL_LOUD_ERROR_MAX_CHARS)}…` : safe
-  return `错误：${detail}。`
+  return locale === 'en' ? ` Error: ${detail}.` : `错误：${detail}。`
 }
 
 /**
@@ -669,9 +669,15 @@ function failureDetail(error: string | undefined): string {
  * 唯一做特判的是 model slot 缺失（`resolveManagerModelConfig` 抛的那条）：它不是故障
  * 而是配置没做完，人类看到"去 Admin 配 manager 槽位"就能自己解决。
  */
-function buildFailLoudText(failure: ManagerEpisodeFailure): string {
+function buildFailLoudText(failure: ManagerEpisodeFailure, locale: SupportedLocale = 'zh-CN'): string {
   if (failure.kind === 'outcome') {
-    const detail = failureDetail(failure.error)
+    const detail = failureDetail(failure.error, locale)
+    if (locale === 'en') {
+      return (
+        `I couldn't finish processing your message (the model turn ${failure.outcome}), so I can't reply right now.${detail} ` +
+        'Please ask the administrator to check the LLM configuration or upstream service, then try sending it again.'
+      )
+    }
     return (
       `我这条消息没处理完（模型这一轮 ${failure.outcome} 了），暂时回不了你。${detail}` +
       '请管理员检查 LLM 配置或上游服务，之后再发一次。'
@@ -680,12 +686,24 @@ function buildFailLoudText(failure: ManagerEpisodeFailure): string {
 
   const raw = failure.error instanceof Error ? failure.error.message : String(failure.error)
   if (raw.includes("model_config 缺少")) {
+    if (locale === 'en') {
+      return (
+        'CRABOT does not have a model configured for the manager slot yet, so I cannot process messages right now. ' +
+        'Please ask the administrator to open Admin → Settings and select a provider and model for the manager (or powerful) slot, then send your message again.'
+      )
+    }
     return (
       'Crabot 还没配好 manager 用的模型，我现在没法处理消息。' +
       '请管理员打开 Admin → 全局设置，给 manager（没有就给 powerful）槽位选好 provider 和模型，然后再发一次。'
     )
   }
   const detail = raw.length > FAIL_LOUD_ERROR_MAX_CHARS ? `${raw.slice(0, FAIL_LOUD_ERROR_MAX_CHARS)}…` : raw
+  if (locale === 'en') {
+    return (
+      `Something went wrong while processing your message, so I can't reply right now. Error: ${detail}. ` +
+      'You can try sending it again later; if this keeps happening, please ask the administrator to check the agent logs.'
+    )
+  }
   return (
     `我这条消息没处理完就出错了，暂时回不了你。错误：${detail}。` +
     '可以稍后再发一次；一直这样的话请管理员看一下 agent 日志。'
@@ -703,9 +721,15 @@ function buildFailLoudText(failure: ManagerEpisodeFailure): string {
  * `subject` 直接做句子主语，例：`定时任务「每日早报」` / `worker「w-3f2a」的状态更新`。
  * model slot 缺失的特判与人类那份同源（同一条错误、同一个解法）。
  */
-function buildBackgroundFailLoudText(subject: string, failure: ManagerEpisodeFailure): string {
+function buildBackgroundFailLoudText(subject: string, failure: ManagerEpisodeFailure, locale: SupportedLocale = 'zh-CN'): string {
   if (failure.kind === 'outcome') {
-    const detail = failureDetail(failure.error)
+    const detail = failureDetail(failure.error, locale)
+    if (locale === 'en') {
+      return (
+        `${subject} did not complete (the model turn ${failure.outcome}).${detail} ` +
+        'Please ask the administrator to check the LLM configuration or upstream service, then rerun it manually.'
+      )
+    }
     return (
       `${subject}没跑成（模型这一轮 ${failure.outcome} 了）。${detail}` +
       '请管理员检查 LLM 配置或上游服务，之后手动重跑一次。'
@@ -714,12 +738,24 @@ function buildBackgroundFailLoudText(subject: string, failure: ManagerEpisodeFai
 
   const raw = failure.error instanceof Error ? failure.error.message : String(failure.error)
   if (raw.includes("model_config 缺少")) {
+    if (locale === 'en') {
+      return (
+        `CRABOT does not have a model configured for the manager slot yet, so ${subject} did not run. ` +
+        'Please ask the administrator to open Admin → Settings and select a provider and model for the manager (or powerful) slot, then rerun it manually.'
+      )
+    }
     return (
       `Crabot 还没配好 manager 用的模型，${subject}没跑成。` +
       '请管理员打开 Admin → 全局设置，给 manager（没有就给 powerful）槽位选好 provider 和模型，然后手动重跑一次。'
     )
   }
   const detail = raw.length > FAIL_LOUD_ERROR_MAX_CHARS ? `${raw.slice(0, FAIL_LOUD_ERROR_MAX_CHARS)}…` : raw
+  if (locale === 'en') {
+    return (
+      `${subject} failed to run. Error: ${detail}. ` +
+      'You can rerun it manually later; if this keeps happening, please ask the administrator to check the agent logs.'
+    )
+  }
   return (
     `${subject}没跑成，出错了。错误：${detail}。` +
     '可以稍后手动重跑；一直这样的话请管理员看一下 agent 日志。'
@@ -1382,6 +1418,7 @@ export class UnifiedAgent extends ModuleBase {
       now: () => new Date().toISOString(),
       // Admin「AI 性格提示词」→ manager system prompt(§4.2);thunk 现读,配置热更下次 episode 生效
       managerPersonality: () => this.agentConfig?.system_prompt,
+      locale: () => this.getResolvedLocale(),
       // P6-A：Manager episode trace writer（窄接口 + 脱敏收口在 TraceStore.managerTraceWriter）。
       traceWriter: this.traceStore.managerTraceWriter((text) => redactSecrets(text, [...this.knownSecrets])),
       redactFailureReason: (text) => redactSecrets(text, [...this.knownSecrets]),
@@ -3102,6 +3139,10 @@ export class UnifiedAgent extends ModuleBase {
    *
    * @see crabot-docs/superpowers/plans/2026-08-01-mw-p7-j-cutover.md §三
    */
+  private getResolvedLocale(): SupportedLocale {
+    return resolveLocale(this.agentConfig?.locale, detectSystemLocale())
+  }
+
   private async sendFailLoudReply(
     channelId: string,
     sessionId: string,
@@ -3131,7 +3172,9 @@ export class UnifiedAgent extends ModuleBase {
       const safeFailure: ManagerEpisodeFailure = failure.kind === 'outcome'
         ? { ...failure, error: failure.error === undefined ? undefined : redact(failure.error) }
         : { kind: 'threw', error: redact(failure.error instanceof Error ? failure.error.message : String(failure.error)) }
-      const text = subject === undefined ? buildFailLoudText(safeFailure) : buildBackgroundFailLoudText(subject, safeFailure)
+      const text = subject === undefined
+        ? buildFailLoudText(safeFailure, this.getResolvedLocale())
+        : buildBackgroundFailLoudText(subject, safeFailure, this.getResolvedLocale())
       if (adminChatRequestId !== undefined) {
         // P6-A §11.11：fail-loud 直回同样走 admin-web send_message 入口（delivery 事务）。
         await this.deliverDirectAdminChatReply(adminChatRequestId, text)
@@ -4339,10 +4382,12 @@ export class UnifiedAgent extends ModuleBase {
         isBuiltin: params.is_builtin,
       })
       const target = params.target_session
-      const subject = `定时任务「${params.title ?? params.schedule_name}」`
+      const locale = this.getResolvedLocale()
+      const scheduleLabel = params.title ?? params.schedule_name
+      const subject = locale === 'en' ? `Scheduled task "${scheduleLabel}"` : `定时任务「${scheduleLabel}」`
       void this.sendBackgroundFailLoud(target, subject, {
         kind: 'threw',
-        error: new Error('memory_curate 已退役，请使用每日反思'),
+        error: new Error(locale === 'en' ? 'memory_curate has been retired; please use daily reflection' : 'memory_curate 已退役，请使用每日反思'),
       })
       return { accepted: true }
     }
@@ -4363,7 +4408,8 @@ export class UnifiedAgent extends ModuleBase {
       return { accepted: true }
     }
     const target = params.target_session
-    const subject = `定时任务「${params.title ?? params.schedule_name}」`
+    const scheduleLabel = params.title ?? params.schedule_name
+    const subject = this.getResolvedLocale() === 'en' ? `Scheduled task "${scheduleLabel}"` : `定时任务「${scheduleLabel}」`
     const { completion } = await registry.admitSchedule({
       scheduleId: params.schedule_id,
       triggerId: params.trigger_id,

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react'
 import { useLocation } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -13,6 +14,7 @@ import { PublicBaseUrlCard } from './PublicBaseUrlCard'
 import { VersionUpgradeCard } from './VersionUpgradeCard'
 import { ComputerUseSetupCard } from './ComputerUseSetupCard'
 import { ExecutionProtectionCard } from './ExecutionProtectionCard'
+import { LanguageSettingsCard } from './LanguageSettingsCard'
 import { EXECUTION_PROTECTION_SECTION } from '../../components/Layout/ExecutionProtectionNotice'
 
 interface ConfigStatus {
@@ -28,6 +30,7 @@ interface BrowserState {
 }
 
 export const GlobalSettings: React.FC = () => {
+  const { t } = useTranslation('settings')
   const [status, setStatus] = useState<ConfigStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [browser, setBrowser] = useState<BrowserState | null>(null)
@@ -54,10 +57,10 @@ export const GlobalSettings: React.FC = () => {
     browserService.getConfig()
       .then(setBrowser)
       .catch(() => {
-        toast.error('加载浏览器配置失败')
+        toast.error(t('global.browser.loadFailed'))
       })
       .finally(() => setBrowserLoading(false))
-  }, [toast])
+  }, [toast, t])
 
   useEffect(() => {
     loadBrowserConfig()
@@ -68,10 +71,10 @@ export const GlobalSettings: React.FC = () => {
     setBrowser({ ...browser, profile_mode: mode })
     browserService.updateConfig({ profile_mode: mode })
       .then(() => {
-        toast.success('Profile 模式已更新')
+        toast.success(t('global.browser.profileModeUpdated'))
       })
       .catch(() => {
-        toast.error('更新失败')
+        toast.error(t('global.browser.updateFailed'))
         loadBrowserConfig()
       })
   }
@@ -80,11 +83,11 @@ export const GlobalSettings: React.FC = () => {
     setBrowserActionLoading(true)
     browserService.start()
       .then(() => {
-        toast.success('浏览器已启动')
+        toast.success(t('global.browser.started'))
         loadBrowserConfig()
       })
       .catch(() => {
-        toast.error('启动浏览器失败')
+        toast.error(t('global.browser.startFailed'))
       })
       .finally(() => setBrowserActionLoading(false))
   }
@@ -93,11 +96,11 @@ export const GlobalSettings: React.FC = () => {
     setBrowserActionLoading(true)
     browserService.stop()
       .then(() => {
-        toast.success('浏览器已停止')
+        toast.success(t('global.browser.stopped'))
         loadBrowserConfig()
       })
       .catch(() => {
-        toast.error('停止浏览器失败')
+        toast.error(t('global.browser.stopFailed'))
       })
       .finally(() => setBrowserActionLoading(false))
   }
@@ -107,13 +110,15 @@ export const GlobalSettings: React.FC = () => {
   return (
     <MainLayout>
       <header className="settings-page__header">
-        <h1 className="settings-page__title">全局设置</h1>
-        <p className="settings-page__subtitle">默认模型、浏览器、对外访问地址和网络代理的配置。</p>
+        <h1 className="settings-page__title">{t('global.title')}</h1>
+        <p className="settings-page__subtitle">{t('global.subtitle')}</p>
       </header>
+
+      <LanguageSettingsCard />
 
       {status && !status.configured && (
         <Card variant="outlined" className="settings-warning-card">
-          <div className="settings-warning__title">配置清单</div>
+          <div className="settings-warning__title">{t('global.checklistTitle')}</div>
           <ul className="settings-warning__list">
             {(status.missing ?? []).map(msg => (
               <li key={msg} className="settings-warning__item settings-warning__item--error">
@@ -131,20 +136,20 @@ export const GlobalSettings: React.FC = () => {
 
       <Card className="settings-card">
         <p className="settings-card__hint">
-          默认模型配置已移至「模型供应商」页面顶部。
+          {t('global.defaultModelMovedHint')}
         </p>
       </Card>
 
-      <section id={EXECUTION_PROTECTION_SECTION} aria-label="执行保护"><ExecutionProtectionCard /></section>
+      <section id={EXECUTION_PROTECTION_SECTION} aria-label={t('global.executionProtectionAria')}><ExecutionProtectionCard /></section>
       <ComputerUseSetupCard />
 
-      <Card title="浏览器管理" className="settings-card">
+      <Card title={t('global.browser.title')} className="settings-card">
         {browserLoading ? (
           <Loading />
         ) : browser ? (
           <div className="browser-settings">
             <fieldset className="browser-settings__group">
-              <legend className="browser-settings__group-title">Profile 模式</legend>
+              <legend className="browser-settings__group-title">{t('global.browser.profileModeLegend')}</legend>
 
               <label className="browser-settings__option">
                 <input
@@ -155,9 +160,9 @@ export const GlobalSettings: React.FC = () => {
                   onChange={() => handleProfileModeChange('isolated')}
                 />
                 <div className="browser-settings__option-body">
-                  <div className="browser-settings__option-title">独立 Profile</div>
+                  <div className="browser-settings__option-title">{t('global.browser.isolatedTitle')}</div>
                   <div className="browser-settings__option-hint">
-                    CRABOT 专属浏览器配置，不影响日常使用的 Chrome
+                    {t('global.browser.isolatedHint')}
                   </div>
                 </div>
               </label>
@@ -171,16 +176,16 @@ export const GlobalSettings: React.FC = () => {
                   onChange={() => handleProfileModeChange('user')}
                 />
                 <div className="browser-settings__option-body">
-                  <div className="browser-settings__option-title">复用用户 Profile</div>
+                  <div className="browser-settings__option-title">{t('global.browser.userTitle')}</div>
                   <div className="browser-settings__option-hint">
-                    使用系统 Chrome 的登录状态和配置
+                    {t('global.browser.userHint')}
                   </div>
                 </div>
               </label>
 
               {browser.profile_mode === 'user' && (
                 <div className="browser-settings__warning" role="alert">
-                  ⚠️ 启用复用模式后，CRABOT 启动浏览器时会关闭当前正在运行的 Chrome。未保存的标签页和表单数据将丢失。
+                  {t('global.browser.userWarning')}
                 </div>
               )}
             </fieldset>
@@ -193,8 +198,8 @@ export const GlobalSettings: React.FC = () => {
                 />
                 <span>
                   {browser.is_running
-                    ? `运行中（CDP port ${browser.cdp_port}）`
-                    : '已停止'}
+                    ? t('global.browser.runningStatus', { port: browser.cdp_port })
+                    : t('global.browser.stoppedStatus')}
                 </span>
               </div>
 
@@ -205,7 +210,7 @@ export const GlobalSettings: React.FC = () => {
                     onClick={handleBrowserStop}
                     disabled={browserActionLoading}
                   >
-                    {browserActionLoading ? '停止中…' : '停止浏览器'}
+                    {browserActionLoading ? t('global.browser.stopping') : t('global.browser.stop')}
                   </Button>
                 ) : (
                   <Button
@@ -213,14 +218,14 @@ export const GlobalSettings: React.FC = () => {
                     onClick={handleBrowserStart}
                     disabled={browserActionLoading}
                   >
-                    {browserActionLoading ? '启动中…' : '启动浏览器'}
+                    {browserActionLoading ? t('global.browser.starting') : t('global.browser.start')}
                   </Button>
                 )}
               </div>
             </div>
           </div>
         ) : (
-          <p className="settings-card__hint">无法加载浏览器配置</p>
+          <p className="settings-card__hint">{t('global.browser.loadUnavailable')}</p>
         )}
       </Card>
 

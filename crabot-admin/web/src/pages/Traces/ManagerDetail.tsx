@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useParams } from 'react-router-dom'
 import { Loading } from '../../components/Common/Loading'
 import { MainLayout } from '../../components/Layout/MainLayout'
+import i18n from '../../i18n'
+import { formatDateTime, formatTime } from '../../utils/format'
 import {
   agentObservabilityService,
   type LedgerWorker,
@@ -28,21 +31,21 @@ const SPAN_STATUS_COLOR: Record<ManagerEpisodeSpan['status'], string> = {
   running: 'var(--warning)', completed: 'var(--success)', failed: 'var(--error)',
 }
 
-const TRIGGER_LABEL: Record<ManagerEpisodeTrace['trigger']['type'], string> = {
-  human_message: '你发来消息',
-  attention_flush: '群聊消息',
-  schedule: '定时触发',
-  worker_event: '执行器进展',
-  sub_agent_call: '子代理调用',
-  system: '系统提示',
+function triggerLabel(type: ManagerEpisodeTrace['trigger']['type']): string {
+  return i18n.t(`tasks:managerDetail.trigger.${type}`)
 }
 
 function SpanRow({ span }: { span: ManagerEpisodeSpan }) {
+  const { t } = useTranslation('tasks')
+  const status = t(`managerDetail.spanStatus.${span.status}`)
+  const duration = span.duration_ms !== undefined
+    ? t('common.durationMs', { ms: span.duration_ms })
+    : t('managerDetail.spanStatus.durationUnrecorded')
   return (
     <div className="manager-detail__span-row">
       <span style={{ color: SPAN_STATUS_COLOR[span.status] }}>●</span>
       <span>{span.type}</span>
-      <span>{span.status === 'running' ? '未结束' : span.status === 'failed' ? '失败' : '已完成'} · {span.duration_ms !== undefined ? `${span.duration_ms} 毫秒` : '耗时未记录'}</span>
+      <span>{status} · {duration}</span>
       <span>{span.details === undefined ? '' : JSON.stringify(span.details)}</span>
     </div>
   )
@@ -52,128 +55,142 @@ function displayTime(iso: string): string {
   const date = new Date(iso)
   const today = new Date()
   return date.toDateString() === today.toDateString()
-    ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
-    : date.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+    ? formatTime(date, { hour: '2-digit', minute: '2-digit', hour12: false })
+    : formatDateTime(date, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 function elapsedLabel(fromIso: string, snapshotIso: string): string {
   const parsedSeconds = Math.floor((Date.parse(snapshotIso) - Date.parse(fromIso)) / 1000)
   const elapsedSeconds = Number.isFinite(parsedSeconds) ? Math.max(0, parsedSeconds) : 0
-  if (elapsedSeconds < 60) return `${elapsedSeconds} 秒`
+  if (elapsedSeconds < 60) return i18n.t('tasks:common.durationSeconds', { seconds: elapsedSeconds })
   const minutes = Math.floor(elapsedSeconds / 60)
-  if (minutes < 60) return `${minutes} 分 ${elapsedSeconds % 60} 秒`
+  if (minutes < 60) return i18n.t('tasks:common.durationMinutesSeconds', { minutes, seconds: elapsedSeconds % 60 })
   const hours = Math.floor(minutes / 60)
-  return `${hours} 小时 ${minutes % 60} 分`
+  return i18n.t('tasks:common.durationHoursMinutes', { hours, minutes: minutes % 60 })
 }
 
 function channelLabel(managerKey: string): string {
-  if (managerKey.startsWith('feishu-') || managerKey.startsWith('feishu::')) return '飞书'
-  if (managerKey.startsWith('wechat-') || managerKey.startsWith('wechat::')) return '微信'
-  return '会话'
+  if (managerKey.startsWith('feishu-') || managerKey.startsWith('feishu::')) return i18n.t('tasks:managerDetail.channel.feishu')
+  if (managerKey.startsWith('wechat-') || managerKey.startsWith('wechat::')) return i18n.t('tasks:managerDetail.channel.wechat')
+  return i18n.t('tasks:managerDetail.channel.default')
 }
 
 function managerTitle(managerKey: string, summary?: ManagerAdminSummary): string {
   const displayName = summary?.display_name?.trim()
-  return displayName && displayName !== managerKey ? displayName : `${channelLabel(managerKey)}会话`
+  return displayName && displayName !== managerKey
+    ? displayName
+    : i18n.t('tasks:managerDetail.defaultTitle', { channel: channelLabel(managerKey) })
 }
 
 function triggerText(episode: ManagerEpisodeTrace): string {
   const summary = episode.trigger.summary
-  const excerpt = summary.includes('：') ? summary.slice(summary.indexOf('：') + 1).replace(/（合并 \d+ 个唤醒）$/, '') : ''
+  const excerpt = summary.includes('：') ? summary.slice(summary.indexOf('：') + 1).replace(/（合并 \d+ 个唤醒）$/, '') : '' // i18n-ignore backend summary parsing
   switch (episode.trigger.type) {
-    case 'human_message': return excerpt ? `你：「${excerpt}」` : '你发来一条消息（历史记录无摘要）'
-    case 'attention_flush': return excerpt ? `群聊消息：「${excerpt}」` : '群聊注意力放行'
-    case 'schedule': return `定时任务：${summary.replace(/^定时任务:/, '')}`
-    case 'worker_event': return episode.worker_ref?.title
-      ? `「${episode.worker_ref.title}」进展${episode.worker_ref.state_to ? `：${workerStateLabel(episode.worker_ref.state_to)}` : ''}`
-      : summary
-    case 'sub_agent_call': return `子代理调用：${summary}`
-    case 'system': return summary
+    case 'human_message':
+      return excerpt
+        ? i18n.t('tasks:managerDetail.triggerText.humanExcerpt', { excerpt })
+        : i18n.t('tasks:managerDetail.triggerText.humanNoSummary')
+    case 'attention_flush':
+      return excerpt
+        ? i18n.t('tasks:managerDetail.triggerText.groupExcerpt', { excerpt })
+        : i18n.t('tasks:managerDetail.triggerText.groupFlush')
+    case 'schedule':
+      return i18n.t('tasks:managerDetail.triggerText.schedule', { summary: summary.replace(/^定时任务:/, '') }) // i18n-ignore backend prefix
+    case 'worker_event':
+      return episode.worker_ref?.title
+        ? (episode.worker_ref.state_to
+          ? i18n.t('tasks:managerDetail.triggerText.workerProgressState', { title: episode.worker_ref.title, state: workerStateLabel(episode.worker_ref.state_to) })
+          : i18n.t('tasks:managerDetail.triggerText.workerProgress', { title: episode.worker_ref.title }))
+        : summary
+    case 'sub_agent_call':
+      return i18n.t('tasks:managerDetail.triggerText.subAgentCall', { summary })
+    case 'system':
+      return summary
   }
 }
 
 function workerStateLabel(status: string): string {
-  const labels: Record<string, string> = {
-    queued: '排队', running: '执行中', halted: '已停止待处置', closed: '已关闭', waiting_input: '等输入',
-    completed: '已完成', failed: '失败', cancelled: '已取消',
-  }
-  return labels[status] ?? status
+  const known = ['queued', 'running', 'halted', 'closed', 'waiting_input', 'completed', 'failed', 'cancelled']
+  return known.includes(status) ? i18n.t(`tasks:managerDetail.workerState.${status}`) : status
 }
 
 function episodeStatusLabel(status: ManagerEpisodeTrace['status']): string {
-  return status === 'running' ? '回合未结束' : status === 'failed' ? '失败' : '已完成'
+  return i18n.t(`tasks:managerDetail.episodeStatus.${status}`)
 }
 
 function episodeActivityStatusLabel(status: ManagerEpisodeTrace['status']): string {
-  return status === 'running' ? '回合未结束' : status === 'failed' ? '失败' : '已处理'
-}
-
-const SPAN_LABEL: Record<ManagerEpisodeSpan['type'], string> = {
-  agent_loop: '主控循环', llm_call: '模型调用', tool_call: '工具调用', sub_agent_call: '子代理调用',
-  decision: '决策', context_assembly: '上下文组装', memory_write: '记忆写入', rpc_call: '模块调用',
+  return status === 'completed'
+    ? i18n.t('tasks:managerDetail.episodeStatus.handled')
+    : i18n.t(`tasks:managerDetail.episodeStatus.${status}`)
 }
 
 function spanLabel(span: ManagerEpisodeSpan): string {
   const details = span.details
   const name = details && typeof details === 'object' && 'name' in details && typeof details.name === 'string'
     ? details.name : ''
-  return `${SPAN_LABEL[span.type]}${name ? ` ${name}` : ''}`
+  return `${i18n.t(`tasks:managerDetail.span.${span.type}`)}${name ? ` ${name}` : ''}`
 }
 
 function latestExecutionRecord(episode: ManagerEpisodeTrace): { at: string; label: string } {
   const latestReplyAt = episode.latest_reply_at ?? episode.replies?.[episode.replies.length - 1]?.sent_at
   const records = [
-    { at: episode.started_at, label: '回合开始' },
+    { at: episode.started_at, label: i18n.t('tasks:managerDetail.latestRecord.turnStart') },
     ...episode.spans.map(span => ({
       at: span.ended_at ?? span.started_at,
-      label: `${spanLabel(span)} · ${span.status === 'running' ? '未结束' : span.status === 'failed' ? '失败' : '已完成'}`,
+      label: `${spanLabel(span)} · ${i18n.t(`tasks:managerDetail.spanStatus.${span.status}`)}`,
     })),
     ...(episode.actions ?? []).flatMap(action => action.occurred_at ? [{ at: action.occurred_at, label: action.label }] : []),
-    ...(latestReplyAt ? [{ at: latestReplyAt, label: '已发送回复' }] : []),
+    ...(latestReplyAt ? [{ at: latestReplyAt, label: i18n.t('tasks:managerDetail.latestRecord.replySent') }] : []),
   ]
   return records.reduce((a, b) => Date.parse(b.at) >= Date.parse(a.at) ? b : a)
 }
 
 function EpisodeExecution({ episode, now }: { episode: ManagerEpisodeTrace; now: string }) {
+  const { t } = useTranslation('tasks')
   if (episode.status !== 'running') return null
   const openSteps = episode.spans.filter(span => span.status === 'running' && span.type !== 'agent_loop')
   const latest = latestExecutionRecord(episode)
   return (
-    <div className="manager-detail__execution" aria-label="主控执行记录">
+    <div className="manager-detail__execution" aria-label={t('managerDetail.execution.ariaLabel')}>
       {openSteps.length > 0 ? openSteps.map(span => (
         <div key={span.span_id}>
-          <strong>未结束步骤：{spanLabel(span)}</strong>
-          <span>步骤已持续 {elapsedLabel(span.started_at, now)}</span>
+          <strong>{t('managerDetail.execution.openStep', { step: spanLabel(span) })}</strong>
+          <span>{t('managerDetail.execution.stepElapsed', { elapsed: elapsedLabel(span.started_at, now) })}</span>
         </div>
-      )) : <strong>当前执行步骤未知</strong>}
-      <div>最后记录：{latest.label}</div>
+      )) : <strong>{t('managerDetail.execution.stepUnknown')}</strong>}
+      <div>{t('managerDetail.execution.lastRecord', { label: latest.label })}</div>
       <div className="manager-detail__execution-time">
         <time dateTime={latest.at}>{displayTime(latest.at)}</time>
-        <span>距最近记录 {elapsedLabel(latest.at, now)}</span>
-        <span>回合已持续 {elapsedLabel(episode.started_at, now)}</span>
+        <span>{t('managerDetail.execution.sinceLast', { elapsed: elapsedLabel(latest.at, now) })}</span>
+        <span>{t('managerDetail.execution.turnElapsed', { elapsed: elapsedLabel(episode.started_at, now) })}</span>
       </div>
     </div>
   )
 }
 
 function TechnicalDetails({ episode }: { episode: ManagerEpisodeTrace }) {
+  const { t } = useTranslation('tasks')
   const [open, setOpen] = useState(false)
   return (
     <div className="manager-detail__technical-details">
       <button className="manager-detail__technical-toggle" type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
-        {open ? '收起技术详情' : '查看技术详情'}
+        {open ? t('managerDetail.technical.toggleCollapse') : t('managerDetail.technical.toggleExpand')}
       </button>
       {open && (
         <div className="manager-detail__technical-body">
           <div className="manager-detail__technical-meta">
-            运行标识：{episode.trace_id} · 耗时：{episode.duration_ms === undefined ? '—' : `${episode.duration_ms} 毫秒`} · 状态：{episodeStatusLabel(episode.status)}
+            {t('managerDetail.technical.meta', {
+              traceId: episode.trace_id,
+              duration: episode.duration_ms === undefined ? '—' : t('common.durationMs', { ms: episode.duration_ms }),
+              status: episodeStatusLabel(episode.status),
+            })}
           </div>
-          <div>最初触发：{triggerText(episode)}</div>
-          {episode.outcome && <div>处理结果：{episode.outcome.summary}{episode.outcome.error ? ` · ${episode.outcome.error}` : ''}</div>}
+          <div>{t('managerDetail.technical.initialTrigger', { trigger: triggerText(episode) })}</div>
+          {episode.outcome && <div>{t('managerDetail.technical.outcome', { summary: episode.outcome.summary })}{episode.outcome.error ? ` · ${episode.outcome.error}` : ''}</div>}
           {episode.total_usage && (
             <div>
-              用量：输入 {episode.total_usage.input_tokens} / 输出 {episode.total_usage.output_tokens}
-              {episode.total_usage.cache_read_tokens ? ` / 缓存读取 ${episode.total_usage.cache_read_tokens}` : ''}
+              {t('managerDetail.technical.usage', { input: episode.total_usage.input_tokens, output: episode.total_usage.output_tokens })}
+              {episode.total_usage.cache_read_tokens ? t('managerDetail.technical.usageCache', { cache: episode.total_usage.cache_read_tokens }) : ''}
             </div>
           )}
           {episode.spans.map((span) => <SpanRow key={span.span_id} span={span} />)}
@@ -183,10 +200,11 @@ function TechnicalDetails({ episode }: { episode: ManagerEpisodeTrace }) {
   )
 }
 
-const ACTION_LABEL: Partial<Record<ManagerAction['kind'], string>> = {
-  spawn_worker: '派给执行器',
-  send_to_worker: '继续交给执行器',
-  cancel_worker: '停止执行器',
+function actionLabel(kind: ManagerAction['kind']): string | undefined {
+  if (kind === 'spawn_worker' || kind === 'send_to_worker' || kind === 'cancel_worker') {
+    return i18n.t(`tasks:managerDetail.action.${kind}`)
+  }
+  return undefined
 }
 
 function actionWorkerTitle(action: ManagerAction): string {
@@ -198,26 +216,30 @@ function EpisodeIdChip({ traceId }: { traceId: string }) {
 }
 
 function WorkerRefLink({ episode }: { episode: ManagerEpisodeTrace }) {
+  const { t } = useTranslation('tasks')
   if (!episode.worker_ref) return null
+  const name = episode.worker_ref.title ?? episode.worker_ref.worker_id
   return (
     <Link className="manager-detail__worker-ref-link" to={`/traces/workers/${encodeURIComponent(episode.worker_ref.worker_id)}`}>
-      来自执行器：{episode.worker_ref.title ?? episode.worker_ref.worker_id}
-      {episode.worker_ref.state_to ? `（${workerStateLabel(episode.worker_ref.state_to)}）` : ''}
+      {episode.worker_ref.state_to
+        ? t('managerDetail.workerRefState', { name, state: workerStateLabel(episode.worker_ref.state_to) })
+        : t('managerDetail.workerRef', { name })}
     </Link>
   )
 }
 
 function InboundDetails({ item }: { item: ManagerInboundMessageSnapshot }) {
+  const { t } = useTranslation('tasks')
   const [open, setOpen] = useState(false)
   return (
     <div className="manager-detail__inbound-details">
       <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}>
-        {open ? '收起消息详情' : '查看消息详情'}
+        {open ? t('managerDetail.inbound.toggleCollapse') : t('managerDetail.inbound.toggleExpand')}
       </button>
       {open && (
         <div className="manager-detail__inbound-detail-body">
-          <span>消息标识：{item.platform_message_id}</span>
-          {item.episode_id && <span>Episode：{item.episode_id}</span>}
+          <span>{t('managerDetail.inbound.messageId', { id: item.platform_message_id })}</span>
+          {item.episode_id && <span>{t('managerDetail.inbound.episodeId', { id: item.episode_id })}</span>}
         </div>
       )}
     </div>
@@ -233,11 +255,12 @@ function InboundEntry({
   queuePosition?: number
   snapshotAt: string
 }) {
+  const { t } = useTranslation('tasks')
   const processing = item.status === 'processing'
-  const statusLabel = processing ? '处理中' : '排队中'
+  const statusLabel = processing ? t('managerDetail.inbound.processing') : t('managerDetail.inbound.queued')
   const statusMeta = processing
     ? elapsedLabel(item.platform_timestamp, snapshotAt)
-    : `第 ${queuePosition ?? 1} 位 · ${elapsedLabel(item.platform_timestamp, snapshotAt)}`
+    : t('managerDetail.inbound.queuePosition', { position: queuePosition ?? 1, elapsed: elapsedLabel(item.platform_timestamp, snapshotAt) })
   return (
     <article className={`manager-detail__event manager-detail__event--inbound is-${item.status}`}>
       <time className="manager-detail__event-time" dateTime={item.platform_timestamp}>{displayTime(item.platform_timestamp)}</time>
@@ -254,7 +277,7 @@ function InboundEntry({
         </div>
         <div className="manager-detail__event-title">{item.preview}</div>
         <div className="manager-detail__message-meta">
-          <span>{item.sender_display_name || '未知发送者'}</span>
+          <span>{item.sender_display_name || t('managerDetail.inbound.unknownSender')}</span>
           {item.episode_id && <EpisodeIdChip traceId={item.episode_id} />}
         </div>
       </div>
@@ -277,28 +300,29 @@ function HumanEntry({
   processing: boolean
   partialNote: boolean
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className={`manager-detail__event manager-detail__event--human${unreplied ? ' is-unreplied' : ''}${processing ? ' is-processing' : ''}`}>
       <time className="manager-detail__event-time" dateTime={item.platform_timestamp}>{displayTime(item.platform_timestamp)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>{requiresReply ? '人类消息' : '群聊旁观'}</span>
+            <span>{requiresReply ? t('managerDetail.human.humanMessage') : t('managerDetail.human.groupObserve')}</span>
             {processing && (
               <span className="manager-detail__event-status">
                 <span className="manager-detail__status-dot" aria-hidden="true" />
-                处理中
+                {t('managerDetail.human.processing')}
               </span>
             )}
-            {unreplied && <span className="manager-detail__unreplied-badge">未回复</span>}
+            {unreplied && <span className="manager-detail__unreplied-badge">{t('managerDetail.human.unreplied')}</span>}
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         <div className="manager-detail__event-title">{item.preview}</div>
         <div className="manager-detail__message-meta">
-          <span>{item.sender_display_name || '未知发送者'}</span>
+          <span>{item.sender_display_name || t('managerDetail.inbound.unknownSender')}</span>
           <EpisodeIdChip traceId={episode.trace_id} />
-          {partialNote && <span>消息记录不完整</span>}
+          {partialNote && <span>{t('managerDetail.human.partialNote')}</span>}
         </div>
       </div>
     </article>
@@ -306,20 +330,21 @@ function HumanEntry({
 }
 
 function LegacyHumanEntry({ episode }: { episode: ManagerEpisodeTrace }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className="manager-detail__event manager-detail__event--human">
       <time className="manager-detail__event-time" dateTime={episode.started_at}>{displayTime(episode.started_at)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            <span>{triggerLabel(episode.trigger.type)}</span>
             <span className="manager-detail__episode-status">{episodeActivityStatusLabel(episode.status)}</span>
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         <div className="manager-detail__event-title">{triggerText(episode)}</div>
         <div className="manager-detail__message-meta">
-          <span>历史消息明细未记录</span>
+          <span>{t('managerDetail.human.legacyNoDetail')}</span>
           <EpisodeIdChip traceId={episode.trace_id} />
         </div>
       </div>
@@ -336,21 +361,22 @@ function ReplyEntry({
   episode: ManagerEpisodeTrace
   sentAt: string
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className="manager-detail__event manager-detail__event--reply">
       <time className="manager-detail__event-time" dateTime={sentAt}>{displayTime(sentAt)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>主控回复</span>
+            <span>{t('managerDetail.reply.label')}</span>
             {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         <div className="manager-detail__reply">
           {reply.verified
-            ? <><strong>已发送回复</strong>：{reply.excerpt}</>
-            : <><strong>历史首条回复摘要（投递状态未核实）</strong>：{reply.excerpt}</>}
+            ? <><strong>{t('managerDetail.reply.verified')}</strong>{t('common.colon')}{reply.excerpt}</>
+            : <><strong>{t('managerDetail.reply.legacyUnverified')}</strong>{t('common.colon')}{reply.excerpt}</>}
         </div>
         <div className="manager-detail__message-meta">
           <EpisodeIdChip traceId={episode.trace_id} />
@@ -371,23 +397,24 @@ function ActionEntry({
   episode: ManagerEpisodeTrace
   runningWorkerIds: ReadonlySet<string>
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className="manager-detail__event manager-detail__event--action">
       <time className="manager-detail__event-time" dateTime={occurredAt}>{displayTime(occurredAt)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>主控操作</span>
+            <span>{t('managerDetail.actionEntry.label')}</span>
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         <div className="manager-detail__action">
           {action.worker_id ? (
             <>
-              <span className="manager-detail__action-kind">{ACTION_LABEL[action.kind] ?? action.label}</span>
+              <span className="manager-detail__action-kind">{actionLabel(action.kind) ?? action.label}</span>
               <Link to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{actionWorkerTitle(action)}</Link>
               <Link className="manager-detail__action-worker-id" to={`/traces/workers/${encodeURIComponent(action.worker_id)}`}>{action.worker_id}</Link>
-              {runningWorkerIds.has(action.worker_id) && <span className="manager-detail__action-current">当前：执行中</span>}
+              {runningWorkerIds.has(action.worker_id) && <span className="manager-detail__action-current">{t('managerDetail.actionEntry.currentRunning')}</span>}
             </>
           ) : (
             <span className="manager-detail__action-kind">{action.label}</span>
@@ -412,6 +439,7 @@ function ExecutionEntry({
   hasHumanEntries: boolean
   now: string
 }) {
+  const { t } = useTranslation('tasks')
   const hasVerifiedReply = extractVerifiedReplies(episode).length > 0
   return (
     <article className="manager-detail__event is-processing">
@@ -421,9 +449,9 @@ function ExecutionEntry({
           <div className="manager-detail__event-labels">
             <span className="manager-detail__event-status">
               <span className="manager-detail__status-dot" aria-hidden="true" />
-              {hasVerifiedReply ? '本轮已回复，回合未结束' : '回合未结束'}
+              {hasVerifiedReply ? t('managerDetail.executionEntry.repliedOpen') : t('managerDetail.executionEntry.open')}
             </span>
-            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            <span>{triggerLabel(episode.trigger.type)}</span>
             {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
           </div>
           <TechnicalDetails episode={episode} />
@@ -447,20 +475,21 @@ function FailureEntry({
   timestamp: string
   hasHumanEntries: boolean
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className="manager-detail__event is-failed">
       <time className="manager-detail__event-time" dateTime={timestamp}>{displayTime(timestamp)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span className="manager-detail__episode-status">失败</span>
-            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            <span className="manager-detail__episode-status">{t('managerDetail.failure.label')}</span>
+            <span>{triggerLabel(episode.trigger.type)}</span>
             {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         {!hasHumanEntries && <div className="manager-detail__event-title">{triggerText(episode)}</div>}
-        <div className="manager-detail__failure">失败原因：{episode.outcome?.error ?? episode.outcome?.summary ?? '未知原因'}</div>
+        <div className="manager-detail__failure">{t('managerDetail.failure.reason', { reason: episode.outcome?.error ?? episode.outcome?.summary ?? t('managerDetail.failure.unknown') })}</div>
         <div className="manager-detail__message-meta">
           <EpisodeIdChip traceId={episode.trace_id} />
         </div>
@@ -488,7 +517,7 @@ function extractFailedOpenDelegationReviews(episode: ManagerEpisodeTrace): Faile
       const details = span.details as Record<string, unknown>
       const error = typeof details.technical_error === 'string' && details.technical_error.trim()
         ? details.technical_error
-        : '派工复核服务异常，已按 failed-open 直放行'
+        : i18n.t('tasks:managerDetail.delegationReview.defaultError')
       const reviewId = typeof details.reviewId === 'string' && details.reviewId
         ? details.reviewId
         : undefined
@@ -510,23 +539,26 @@ function DelegationReviewWarningEntry({
   episode: ManagerEpisodeTrace
   review: FailedOpenDelegationReview
 }) {
+  const { t } = useTranslation('tasks')
   return (
     <article className="manager-detail__event is-warning">
       <time className="manager-detail__event-time" dateTime={review.timestamp}>{displayTime(review.timestamp)}</time>
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span className="manager-detail__episode-status">派工复核失败（已放行）</span>
-            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            <span className="manager-detail__episode-status">{t('managerDetail.delegationReview.badge')}</span>
+            <span>{triggerLabel(episode.trigger.type)}</span>
           </div>
           <TechnicalDetails episode={episode} />
         </div>
         <div className="manager-detail__event-title">
-          后台派工复核异常{review.callCount > 0 ? `（涉及 ${review.callCount} 个派工调用已直放行）` : '（已直放行）'}
+          {review.callCount > 0
+            ? t('managerDetail.delegationReview.titleCount', { count: review.callCount })
+            : t('managerDetail.delegationReview.title')}
         </div>
         <div className="manager-detail__warning">
-          复核报错：{review.error}
-          {review.reviewId && <div className="manager-detail__warning-detail">复核 ID：{review.reviewId}</div>}
+          {t('managerDetail.delegationReview.error', { error: review.error })}
+          {review.reviewId && <div className="manager-detail__warning-detail">{t('managerDetail.delegationReview.reviewId', { id: review.reviewId })}</div>}
         </div>
         <div className="manager-detail__message-meta">
           <EpisodeIdChip traceId={episode.trace_id} />
@@ -537,12 +569,13 @@ function DelegationReviewWarningEntry({
 }
 
 function SilentWakeSummary({ episode, nested }: { episode: ManagerEpisodeTrace; nested: boolean }) {
+  const { t } = useTranslation('tasks')
   const body = (
     <>
       <div className="manager-detail__event-header">
         <div className="manager-detail__event-labels">
-          <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
-          <span className="manager-detail__silent-tag">静默唤醒</span>
+          <span>{triggerLabel(episode.trigger.type)}</span>
+          <span className="manager-detail__silent-tag">{t('managerDetail.silent.tag')}</span>
           {episode.trigger.type === 'worker_event' && <WorkerRefLink episode={episode} />}
         </div>
         <TechnicalDetails episode={episode} />
@@ -577,9 +610,9 @@ function silentBreakdownLabel(episodes: ReadonlyArray<ManagerEpisodeTrace>): str
     }
   }
   const parts: string[] = []
-  if (counts.schedule > 0) parts.push(`定时任务×${counts.schedule}`)
-  if (counts.worker_event > 0) parts.push(`执行器进展×${counts.worker_event}`)
-  if (counts.system > 0) parts.push(`系统唤醒×${counts.system}`)
+  if (counts.schedule > 0) parts.push(i18n.t('tasks:managerDetail.silent.breakdownSchedule', { count: counts.schedule }))
+  if (counts.worker_event > 0) parts.push(i18n.t('tasks:managerDetail.silent.breakdownWorker', { count: counts.worker_event }))
+  if (counts.system > 0) parts.push(i18n.t('tasks:managerDetail.silent.breakdownSystem', { count: counts.system }))
   return parts.join(' · ')
 }
 
@@ -594,6 +627,7 @@ function SilentWakeGroupEntry({
   expanded: boolean
   onToggle: (id: string) => void
 }) {
+  const { t } = useTranslation('tasks')
   const newest = episodes[0]
   const oldest = episodes[episodes.length - 1]
   const breakdown = silentBreakdownLabel(episodes)
@@ -606,7 +640,7 @@ function SilentWakeGroupEntry({
       <div className="manager-detail__event-body">
         <div className="manager-detail__silent-group-row">
           <div className="manager-detail__silent-group-summary">
-            <span>期间 {episodes.length} 次静默后台检查{breakdown ? ` · ${breakdown}` : ''}</span>
+            <span>{t('managerDetail.silent.groupSummary', { count: episodes.length })}{breakdown ? ` · ${breakdown}` : ''}</span>
             {episodes.length > 1 && <span className="manager-detail__silent-span">{timeSpan}</span>}
           </div>
           <button
@@ -615,7 +649,7 @@ function SilentWakeGroupEntry({
             onClick={() => onToggle(groupId)}
             aria-expanded={expanded}
           >
-            {expanded ? '收起明细' : `展开 ${episodes.length} 条明细`}
+            {expanded ? t('managerDetail.silent.collapse') : t('managerDetail.silent.expand', { count: episodes.length })}
           </button>
         </div>
         {expanded && (
@@ -635,7 +669,7 @@ function SystemEventEntry({ episode }: { episode: ManagerEpisodeTrace }) {
       <div className="manager-detail__event-body">
         <div className="manager-detail__event-header">
           <div className="manager-detail__event-labels">
-            <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+            <span>{triggerLabel(episode.trigger.type)}</span>
           </div>
           <TechnicalDetails episode={episode} />
         </div>
@@ -649,14 +683,15 @@ function SystemEventEntry({ episode }: { episode: ManagerEpisodeTrace }) {
 }
 
 function TechnicalEventList({ episodes }: { episodes: ManagerEpisodeTrace[] }) {
+  const { t } = useTranslation('tasks')
   return (
-    <div className="manager-detail__technical-list" role="tabpanel" aria-label="技术事件">
+    <div className="manager-detail__technical-list" role="tabpanel" aria-label={t('managerDetail.technical.listAria')}>
       {episodes.map((episode) => (
         <article className="manager-detail__technical-event" key={episode.trace_id}>
           <time>{displayTime(episode.started_at)}</time>
           <div>
             <div className="manager-detail__technical-event-header">
-              <span>{TRIGGER_LABEL[episode.trigger.type]}</span>
+              <span>{triggerLabel(episode.trigger.type)}</span>
               <span>{episodeStatusLabel(episode.status)}</span>
             </div>
             <TechnicalDetails episode={episode} />
@@ -668,11 +703,12 @@ function TechnicalEventList({ episodes }: { episodes: ManagerEpisodeTrace[] }) {
 }
 
 function Pagination({ page, totalPages, onPageChange }: { page: number; totalPages: number; onPageChange: (page: number) => void }) {
+  const { t } = useTranslation('tasks')
   return (
     <div className="manager-detail__pagination">
-      <button disabled={page <= 1} onClick={() => onPageChange(page - 1)}>上一页</button>
-      <span>第 {page} / {totalPages} 页</span>
-      <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>下一页</button>
+      <button disabled={page <= 1} onClick={() => onPageChange(page - 1)}>{t('common.prevPage')}</button>
+      <span>{t('common.pageOf', { page, total: totalPages })}</span>
+      <button disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>{t('common.nextPage')}</button>
     </div>
   )
 }
@@ -1049,6 +1085,7 @@ async function listRunningWorkers(managerKey: string): Promise<LedgerWorker[]> {
 }
 
 const ManagerDetailContent: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const { managerKey = '' } = useParams()
   const [episodes, setEpisodes] = useState<ManagerEpisodeTrace[]>([])
   const [manager, setManager] = useState<ManagerAdminSummary | undefined>()
@@ -1209,24 +1246,24 @@ const ManagerDetailContent: React.FC = () => {
     <div className="manager-detail">
       <header className="manager-detail__heading">
         <div>
-          <Link to="/traces" className="manager-detail__back">返回会话列表</Link>
+          <Link to="/traces" className="manager-detail__back">{t('managerDetail.backToList')}</Link>
           <h1>{managerTitle(managerKey, manager)}</h1>
-          <div className="manager-detail__session-id">会话标识：{managerKey}</div>
+          <div className="manager-detail__session-id">{t('managerDetail.sessionId', { key: managerKey })}</div>
         </div>
-        {manager?.last_activity_at && <div className="manager-detail__last-activity">最近活动：{displayTime(manager.last_activity_at)}</div>}
+        {manager?.last_activity_at && <div className="manager-detail__last-activity">{t('managerDetail.lastActivity', { time: displayTime(manager.last_activity_at) })}</div>}
       </header>
       {loading ? <Loading /> : (
         <>
-          <div className="manager-detail__tabs" role="tablist" aria-label="会话视图">
-            <button className={view === 'conversation' ? 'is-active' : ''} type="button" role="tab" aria-selected={view === 'conversation'} onClick={() => setView('conversation')}>对话与操作</button>
-            <button className={view === 'technical' ? 'is-active' : ''} type="button" role="tab" aria-selected={view === 'technical'} onClick={() => setView('technical')}>技术事件</button>
+          <div className="manager-detail__tabs" role="tablist" aria-label={t('managerDetail.viewsAria')}>
+            <button className={view === 'conversation' ? 'is-active' : ''} type="button" role="tab" aria-selected={view === 'conversation'} onClick={() => setView('conversation')}>{t('managerDetail.tabConversation')}</button>
+            <button className={view === 'technical' ? 'is-active' : ''} type="button" role="tab" aria-selected={view === 'technical'} onClick={() => setView('technical')}>{t('managerDetail.tabTechnical')}</button>
           </div>
           {view === 'conversation' ? (
-            <div className="manager-detail__content-grid" role="tabpanel" aria-label="对话与操作">
+            <div className="manager-detail__content-grid" role="tabpanel" aria-label={t('managerDetail.tabConversation')}>
               <section>
                 <div className="manager-detail__stream-heading">
                   <div className="manager-detail__stream-title-group">
-                    <strong>会话动态</strong>
+                    <strong>{t('managerDetail.streamTitle')}</strong>
                     {silentWakeCount > 0 && (
                       <button
                         className="manager-detail__silent-toggle"
@@ -1234,16 +1271,16 @@ const ManagerDetailContent: React.FC = () => {
                         aria-pressed={showSilentWakes}
                         onClick={() => setShowSilentWakes((value) => !value)}
                       >
-                        显示静默后台唤醒（{silentWakeCount}）
+                        {t('managerDetail.silent.toggleShow', { count: silentWakeCount })}
                       </button>
                     )}
                   </div>
                   <span className={`manager-detail__live-state${error || inboundStatus.status === 'unknown' ? ' is-unknown' : ''}`}>
-                    {error ? '回合刷新失败' : inboundStatus.status === 'unknown' ? '在途状态暂不可用' : '最新在上'}
-                    {episodesRefreshedAt && <time dateTime={episodesRefreshedAt}>回合数据刷新于 {new Date(episodesRefreshedAt).toLocaleTimeString('zh-CN', { hour12: false })}</time>}
+                    {error ? t('managerDetail.liveRefreshFailed') : inboundStatus.status === 'unknown' ? t('managerDetail.liveInboundUnknown') : t('managerDetail.liveLatestFirst')}
+                    {episodesRefreshedAt && <time dateTime={episodesRefreshedAt}>{t('managerDetail.episodesRefreshedAt', { time: formatTime(episodesRefreshedAt, { hour12: false }) })}</time>}
                   </span>
                 </div>
-                {error && <div className="manager-detail__history-error">历史活动暂不可用：{error}</div>}
+                {error && <div className="manager-detail__history-error">{t('managerDetail.historyError', { error })}</div>}
                 <div className={`manager-detail__event-list${timelineRows.length === 0 ? ' is-empty' : ''}`} aria-live="polite">
                   {timelineRows.map((row) => {
                     switch (row.kind) {
@@ -1313,57 +1350,57 @@ const ManagerDetailContent: React.FC = () => {
                   })}
                   {timelineRows.length === 0 && (
                     <div className="manager-detail__empty">
-                      {inboundStatus.status === 'unknown' ? '当前消息状态未知，且暂无可显示的历史活动。' : '该会话暂无动态。'}
+                      {inboundStatus.status === 'unknown' ? t('managerDetail.emptyUnknown') : t('managerDetail.empty')}
                     </div>
                   )}
                 </div>
                 <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
               </section>
-              <aside className="manager-detail__summary" aria-label="会话摘要">
+              <aside className="manager-detail__summary" aria-label={t('managerDetail.summary.ariaLabel')}>
                 <section>
-                  <h2>会话</h2>
+                  <h2>{t('managerDetail.summary.headingSession')}</h2>
                   <div className="manager-detail__summary-name">{managerTitle(managerKey, manager)}</div>
-                  <div>{channelLabel(managerKey)} · 会话记录</div>
+                  <div>{t('managerDetail.summary.recordSuffix', { channel: channelLabel(managerKey) })}</div>
                 </section>
                 <section>
-                  <h2>当前状态</h2>
+                  <h2>{t('managerDetail.summary.headingState')}</h2>
                   <dl>
-                    {processingCount !== undefined && <div><dt>回合内消息</dt><dd>{processingCount} 条</dd></div>}
-                    {queuedCount !== undefined && <div><dt>排队中</dt><dd>{queuedCount} 条</dd></div>}
-                    {inboundStatus.status === 'unknown' && <div><dt>消息状态</dt><dd className="is-unknown">未知</dd></div>}
-                    {manager && <div><dt>执行中</dt><dd>{manager.running_worker_count ?? 0} 个</dd></div>}
-                    {manager && <div><dt>待执行</dt><dd>{manager.queued_worker_count ?? 0} 个</dd></div>}
-                    {manager && <div><dt>续办候选</dt><dd>{manager.continuation_candidate_count ? `${manager.continuation_candidate_count} 个` : '—'}</dd></div>}
-                    {manager?.worker_attention_count ? <div><dt>待核实</dt><dd>{manager.worker_attention_count} 个</dd></div> : null}
-                    <div><dt>本页记录</dt><dd>{episodes.length} 条</dd></div>
-                    <div><dt>当前页</dt><dd>{page} / {totalPages}</dd></div>
+                    {processingCount !== undefined && <div><dt>{t('managerDetail.summary.inTurnMessages')}</dt><dd>{t('managerDetail.summary.countMessages', { count: processingCount })}</dd></div>}
+                    {queuedCount !== undefined && <div><dt>{t('managerDetail.summary.queued')}</dt><dd>{t('managerDetail.summary.countMessages', { count: queuedCount })}</dd></div>}
+                    {inboundStatus.status === 'unknown' && <div><dt>{t('managerDetail.summary.messageStatus')}</dt><dd className="is-unknown">{t('managerDetail.summary.unknown')}</dd></div>}
+                    {manager && <div><dt>{t('managerDetail.summary.running')}</dt><dd>{t('managerDetail.summary.countWorkers', { count: manager.running_worker_count ?? 0 })}</dd></div>}
+                    {manager && <div><dt>{t('managerDetail.summary.pending')}</dt><dd>{t('managerDetail.summary.countWorkers', { count: manager.queued_worker_count ?? 0 })}</dd></div>}
+                    {manager && <div><dt>{t('managerDetail.summary.continuationCandidates')}</dt><dd>{manager.continuation_candidate_count ? t('managerDetail.summary.countWorkers', { count: manager.continuation_candidate_count }) : '—'}</dd></div>}
+                    {manager?.worker_attention_count ? <div><dt>{t('managerDetail.summary.attention')}</dt><dd>{t('managerDetail.summary.countWorkers', { count: manager.worker_attention_count })}</dd></div> : null}
+                    <div><dt>{t('managerDetail.summary.pageRecords')}</dt><dd>{t('managerDetail.summary.countMessages', { count: episodes.length })}</dd></div>
+                    <div><dt>{t('managerDetail.summary.currentPage')}</dt><dd>{page} / {totalPages}</dd></div>
                   </dl>
                 </section>
                 <section>
-                  <h2>正在执行</h2>
-                  {runningWorkers.status === 'loading' && <div className="manager-detail__running-state">读取中…</div>}
-                  {runningWorkers.status === 'unknown' && <div className="manager-detail__running-state is-unknown">暂不可用（unknown）</div>}
+                  <h2>{t('managerDetail.summary.headingRunning')}</h2>
+                  {runningWorkers.status === 'loading' && <div className="manager-detail__running-state">{t('common.loading')}</div>}
+                  {runningWorkers.status === 'unknown' && <div className="manager-detail__running-state is-unknown">{t('managerDetail.summary.runningUnknown')}</div>}
                   {runningWorkers.status === 'ready' && (runningWorkers.items.length > 0 ? (
                     <div className="manager-detail__running-list">
                       {runningWorkers.items.map((worker) => (
                         <div key={worker.worker_id} className="manager-detail__running-worker">
-                          <span>执行中</span>
+                          <span>{t('managerDetail.summary.runningBadge')}</span>
                           <Link to={`/traces/workers/${encodeURIComponent(worker.worker_id)}`}>{worker.task.title}</Link>
                           <code>{worker.worker_id}</code>
                         </div>
                       ))}
                     </div>
-                  ) : <div className="manager-detail__running-state">无</div>)}
-                  <div className="manager-detail__running-note">仅展示此刻状态为执行中的执行器；未结束包含排队与等待输入。</div>
+                  ) : <div className="manager-detail__running-state">{t('common.none')}</div>)}
+                  <div className="manager-detail__running-note">{t('managerDetail.summary.runningNote')}</div>
                 </section>
               </aside>
             </div>
           ) : (
             <>
-              {error && <div className="manager-detail__history-error">技术事件暂不可用：{error}</div>}
+              {error && <div className="manager-detail__history-error">{t('managerDetail.technical.unavailable', { error })}</div>}
               {episodes.length > 0
                 ? <TechnicalEventList episodes={episodes} />
-                : !error && <div className="manager-detail__empty">该会话暂无技术事件。</div>}
+                : !error && <div className="manager-detail__empty">{t('managerDetail.technical.empty')}</div>}
               <Pagination page={page} totalPages={totalPages} onPageChange={setPage} />
             </>
           )}

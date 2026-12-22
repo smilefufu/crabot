@@ -1,18 +1,22 @@
 import type { ExecutionObservation } from 'crabot-shared/dist/execution-observation.js'
+import { useTranslation } from 'react-i18next'
 
 export function ExecutionFacts({ observation }: { observation?: ExecutionObservation }) {
-  return <section aria-label="执行事实" style={{ margin: '24px 0' }}>
-    <h2 style={{ fontSize: 16 }}>该执行化身的工具装配记录</h2>
+  const { t } = useTranslation('tasks')
+  const sep = t('common.listSeparator')
+  const none = t('common.none')
+  return <section aria-label={t('executionFacts.ariaLabel')} style={{ margin: '24px 0' }}>
+    <h2 style={{ fontSize: 16 }}>{t('executionFacts.title')}</h2>
     {!observation || observation.state === 'legacy_unknown'
-      ? <p>历史工具未知：未找到该化身记录，不能从当前配置补推。</p>
+      ? <p>{t('executionFacts.legacyUnknown')}</p>
       : <div>
-        <p>已记录 · {observation.source} · {observation.observed_at} · 策略版本 {observation.policy_version}</p>
-        <p>工具：{observation.tools?.join('、') || (observation.tools === null ? '原生工具未知' : '无')}</p>
-        <p>子 Agent：{observation.child_profiles.join('、') || '无'}；MCP：{observation.mcp_servers.join('、') || '无'}</p>
-        <p>Skill：{observation.skills.join('、') || '无'}</p>
+        <p>{t('executionFacts.recordedLine', { source: observation.source, observedAt: observation.observed_at, policyVersion: observation.policy_version })}</p>
+        <p>{t('executionFacts.tools', { tools: observation.tools?.join(sep) || (observation.tools === null ? t('executionFacts.nativeToolsUnknown') : none) })}</p>
+        <p>{t('executionFacts.childAndMcp', { children: observation.child_profiles.join(sep) || none, mcp: observation.mcp_servers.join(sep) || none })}</p>
+        <p>{t('executionFacts.skills', { skills: observation.skills.join(sep) || none })}</p>
         <p>{observation.constraints.join(' ')}</p>
-        <small>记录版本：{observation.revision}</small>
+        <small>{t('executionFacts.revision', { revision: observation.revision })}</small>
       </div>}
-    <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>此处是该化身实际装配记录。请求绑定的 Worker 每次动作还需通过原授权上限与当前同源授权复核；撤权会阻止后续动作。旧 Worker 保留原主体快照，不追认新个人授权。</p>
+    <p style={{ fontSize: 12, color: 'var(--text-muted)' }}>{t('executionFacts.footnote')}</p>
   </section>
 }

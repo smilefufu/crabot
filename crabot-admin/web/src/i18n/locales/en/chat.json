@@ -1,0 +1,141 @@
+{
+  "connection": {
+    "startingUp": "Starting service…",
+    "synced": "Synced",
+    "syncing": "Syncing...",
+    "partial": "Partially synced",
+    "connecting": "Connecting...",
+    "disconnected": "Disconnected",
+    "error": "Connection error",
+    "replaced": "Chat opened in another window",
+    "resync": "Resync",
+    "reconnect": "Reconnect"
+  },
+  "date": {
+    "today": "Today",
+    "yesterday": "Yesterday"
+  },
+  "header": {
+    "title": "Chat",
+    "settingsTitle": "Chat media settings",
+    "clearTitle": "Clear chat history",
+    "clearButton": "Clear"
+  },
+  "activity": {
+    "disconnected": "Connection lost; reply status cannot be confirmed",
+    "thinking": "CRABOT is thinking…",
+    "unknown": "Reply status cannot be confirmed",
+    "waiting": "Still waiting for a reply",
+    "sending": "Sending…"
+  },
+  "empty": {
+    "greeting": "Hi, I'm CRABOT. Send a message to start chatting with your AI Partner."
+  },
+  "history": {
+    "loadingMore": "Loading more...",
+    "allLoaded": "All messages loaded"
+  },
+  "scroll": {
+    "unread": "{{count}} new message(s)",
+    "backToLatest": "Back to latest"
+  },
+  "quote": {
+    "floatingButton": "Quote",
+    "prefixMe": "Quoting me: {{text}}",
+    "prefixBot": "Quoting CRABOT: {{text}}",
+    "composedHeaderMe": "> Quoting my message:",
+    "composedHeaderBot": "> Quoting CRABOT's message:"
+  },
+  "attachments": {
+    "oversized": "{{count}} file(s) over 25MB skipped",
+    "removeTitle": "Remove attachment",
+    "addTitle": "Add attachment"
+  },
+  "input": {
+    "placeholder": "Type a message, or paste / drag attachments...",
+    "waitingPlaceholder": "Waiting for connection...",
+    "send": "Send",
+    "sending": "Sending...",
+    "modeEnterLabel": "Enter to send ⇄",
+    "modeModLabel": "{{key}} to send ⇄",
+    "modeEnterTitle": "Current: Enter to send, Shift+Enter for newline (click to switch)",
+    "modeModTitle": "Current: Enter for newline, {{key}} to send (click to switch)"
+  },
+  "errors": {
+    "processFailed": "Failed to process message",
+    "executionProtectionUnavailable": "Execution Protection is currently unavailable, so the message was not sent. Go to Settings → Execution Protection to check the cause and fix it before retrying.",
+    "sendUncertain": "Send status is not yet confirmed; your draft is kept. Retrying unchanged will check the same message.",
+    "sendFailed": "Failed to send; your draft is kept. Please retry.",
+    "copySuccess": "Copied",
+    "copyFailed": "Copy failed",
+    "deleteFailed": "Delete failed",
+    "clearSuccess": "Cleared",
+    "clearFailed": "Failed to clear"
+  },
+  "clearModal": {
+    "title": "Clear Chat History",
+    "message": "Clear all chat history? This action cannot be undone.",
+    "confirm": "Clear"
+  },
+  "contextMenu": {
+    "quote": "Quote",
+    "copy": "Copy",
+    "delete": "Delete"
+  },
+  "media": {
+    "imageAlt": "Image",
+    "imageUnavailable": "Image expired or unavailable",
+    "lightboxAlt": "Zoom view"
+  },
+  "settings": {
+    "title": "Chat Media Settings",
+    "loadFailed": "Failed to load",
+    "invalidTtl": "Enter an integer from 1 to 365",
+    "saveFailed": "Failed to save",
+    "usage": "Current storage usage: {{count}} file(s), {{size}} total",
+    "loading": "Loading…",
+    "ttlLabel": "Media retention days (1-365; expired files are auto-cleaned)",
+    "saved": "Saved; expired files have been cleaned up under the new retention period",
+    "close": "Close",
+    "save": "Save",
+    "saving": "Saving…"
+  },
+  "message": {
+    "detailsLink": "Details →",
+    "taskCompleted": "✓ Task completed",
+    "taskFailed": "✗ Task failed",
+    "acknowledged": "Received {{time}}"
+  },
+  "taskStatus": {
+    "haltedSelfReportFailed": "Halted: self-reported failure ({{summary}})",
+    "haltedSelfReportCompleted": "Halted: self-reported completion ({{summary}})",
+    "haltedUnverified": "Halted: stop unverified",
+    "haltedCrashed": "Halted: crashed",
+    "haltedDefault": "Halted: needs attention",
+    "statusLabel": "Status: {{status}}",
+    "progress": "Progress {{current}}/{{total}}: {{description}}",
+    "labels": {
+      "pending": "Queued",
+      "planning": "Planning",
+      "executing": "Executing",
+      "waiting": "Waiting",
+      "waiting_human": "Awaiting reply",
+      "completed": "Completed",
+      "failed": "Failed",
+      "cancelled": "Cancelled",
+      "queued": "Queued",
+      "running": "Running",
+      "halted": "Halted",
+      "closed": "Closed",
+      "waiting_input": "Awaiting reply"
+    },
+    "aria": {
+      "waiting": "Waiting",
+      "completed": "Completed",
+      "closed": "Closed",
+      "failed": "Failed",
+      "taskWithTitle": "Task: {{title}}",
+      "taskWithId": "Task {{id}}"
+    }
+  }
+}

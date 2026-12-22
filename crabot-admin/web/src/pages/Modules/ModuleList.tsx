@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { legacyArchiveService, type LegacyAgentArchiveSummary } from '../../services/legacy-archive'
 import { channelService } from '../../services/channel'
 import { api } from '../../services/api'
@@ -64,7 +66,7 @@ const CORE_AGENT_ITEM: ModuleItem = {
 function toModuleItemFromArchive(record: LegacyAgentArchiveSummary): ModuleItem {
   return {
     id: `legacy:${record.archive_id}`,
-    name: `[不受支持的 legacy] ${record.display_name ?? record.archive_id}`,
+    name: i18n.t('settings:modules.legacyPrefix', { name: record.display_name ?? record.archive_id }),
     module_type: 'agent',
     install_type: 'installed',
     version: record.version ?? '-',
@@ -99,12 +101,6 @@ const BUILTIN_MEMORY: ModuleItem = {
   },
 }
 
-const TYPE_LABELS: Record<ModuleType, string> = {
-  agent: 'Agent',
-  memory: 'Memory',
-  channel: '协作插件',
-}
-
 const TYPE_COLORS: Record<ModuleType, string> = {
   agent: 'var(--color-primary, #6366f1)',
   memory: 'var(--color-success, #22c55e)',
@@ -124,34 +120,35 @@ function getNavigationTarget(item: ModuleItem): string {
   }
 }
 
-function renderDetail(item: ModuleItem): React.ReactNode {
+function renderDetail(item: ModuleItem, t: (key: string, opts?: Record<string, unknown>) => string): React.ReactNode {
   const detail = item.detail
   switch (detail.type) {
     case 'agent':
       return (
         <div style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-          <p>引擎: {detail.engine}</p>
-          <p>支持角色: {detail.supported_roles.join(', ')}</p>
-          <p>模型格式: {detail.model_format}</p>
+          <p>{t('modules.details.engine', { engine: detail.engine })}</p>
+          <p>{t('modules.details.supportedRoles', { roles: detail.supported_roles.join(', ') })}</p>
+          <p>{t('modules.details.modelFormat', { format: detail.model_format })}</p>
         </div>
       )
     case 'memory':
       return (
         <div style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-          <p>运行时: {detail.runtime}</p>
+          <p>{t('modules.details.runtime', { runtime: detail.runtime })}</p>
         </div>
       )
     case 'channel':
       return (
         <div style={{ color: 'var(--text-secondary)', fontSize: '0.9rem' }}>
-          <p>平台: {detail.platform}</p>
-          {detail.module_path && <p>模块路径: {detail.module_path}</p>}
+          <p>{t('modules.details.platform', { platform: detail.platform })}</p>
+          {detail.module_path && <p>{t('modules.details.modulePath', { path: detail.module_path })}</p>}
         </div>
       )
   }
 }
 
 export const ModuleList: React.FC = () => {
+  const { t } = useTranslation('settings')
   const navigate = useNavigate()
   const [modules, setModules] = useState<ModuleItem[]>([])
   const [loading, setLoading] = useState(true)
@@ -202,17 +199,17 @@ export const ModuleList: React.FC = () => {
       const result = await api.getModuleLog(moduleId, 500)
       setLogModal({ id: moduleId, content: result.content })
     } catch (err) {
-      setLogModal({ id: moduleId, content: `加载日志失败: ${err instanceof Error ? err.message : String(err)}` })
+      setLogModal({ id: moduleId, content: t('modules.running.loadLogFailed', { error: err instanceof Error ? err.message : String(err) }) })
     }
   }
 
   const onRestart = async (moduleId: string) => {
-    if (!confirm(`确定重启模块 ${moduleId}？`)) return
+    if (!confirm(t('modules.running.confirmRestart', { id: moduleId }))) return
     try {
       await api.restartModule(moduleId)
       setTimeout(loadRunningModules, 2000)
     } catch (err) {
-      alert(`重启失败: ${err instanceof Error ? err.message : String(err)}`)
+      alert(t('modules.running.restartFailed', { error: err instanceof Error ? err.message : String(err) }))
     }
   }
 
@@ -232,7 +229,7 @@ export const ModuleList: React.FC = () => {
             if (item.update_available) upgradableCount += 1
           }
           setUpdateChecks(nextChecks)
-          if (upgradableCount > 0) setUpdateCheckSummary(`发现 ${upgradableCount} 个插件可升级`)
+          if (upgradableCount > 0) setUpdateCheckSummary(t('modules.plugins.updatesAvailable', { count: upgradableCount }))
           try {
             const refreshedCatalog = await channelService.listPlugins?.()
             if (mountedRef.current && updateCheckSeqRef.current === seq && Array.isArray(refreshedCatalog?.items)) {
@@ -271,7 +268,7 @@ export const ModuleList: React.FC = () => {
       setPlugins(pluginResponse.items)
       return true
     } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : '加载失败')
+      if (mountedRef.current) setError(err instanceof Error ? err.message : t('modules.loadFailed'))
       return false
     } finally {
       if (mountedRef.current) setLoading(false)
@@ -285,9 +282,9 @@ export const ModuleList: React.FC = () => {
     try {
       const response = await channelService.refreshPluginCatalog({ force: true })
       setPlugins(response.items)
-      setUpdateCheckSummary(`已刷新官方插件目录（共 ${response.items.length} 个官方插件）`)
+      setUpdateCheckSummary(t('modules.plugins.catalogRefreshed', { count: response.items.length }))
     } catch (error) {
-      setUpdateCheckError(error instanceof Error ? error.message : '刷新目录失败，请重试')
+      setUpdateCheckError(error instanceof Error ? error.message : t('modules.plugins.refreshCatalogFailed'))
     } finally {
       setRefreshingCatalog(false)
     }
@@ -320,12 +317,12 @@ export const ModuleList: React.FC = () => {
       setUpdateChecks(nextChecks)
       setInstallErrors(previous => ({ ...previous, ...nextErrors }))
       if (response.registry_refresh_error) setUpdateCheckError(response.registry_refresh_error)
-      if (upgradableCount > 0) setUpdateCheckSummary(`发现 ${upgradableCount} 个插件可升级`)
-      else if (failedCount > 0) setUpdateCheckSummary('部分插件检查更新失败，请查看对应卡片提示')
-      else setUpdateCheckSummary('已安装插件均为最新兼容版本')
+      if (upgradableCount > 0) setUpdateCheckSummary(t('modules.plugins.updatesAvailable', { count: upgradableCount }))
+      else if (failedCount > 0) setUpdateCheckSummary(t('modules.plugins.someChecksFailed'))
+      else setUpdateCheckSummary(t('modules.plugins.allUpToDate'))
     } catch (error) {
       if (mountedRef.current && updateCheckSeqRef.current === seq) {
-        setUpdateCheckError(error instanceof Error ? error.message : '检查更新失败，请重试')
+        setUpdateCheckError(error instanceof Error ? error.message : t('modules.plugins.checkUpdatesFailed'))
       }
     } finally {
       if (mountedRef.current && updateCheckSeqRef.current === seq) setCheckingUpdates(false)
@@ -361,22 +358,22 @@ export const ModuleList: React.FC = () => {
   }
 
   const installPlugin = (id: string) =>
-    runPluginMutation(id, 'install', () => channelService.installPlugin(id), '安装失败，请重试')
+    runPluginMutation(id, 'install', () => channelService.installPlugin(id), t('modules.plugins.installFailed'))
 
   const upgradePlugin = (id: string) =>
-    runPluginMutation(id, 'upgrade', () => channelService.upgradePlugin(id), '升级失败，请重试', {
+    runPluginMutation(id, 'upgrade', () => channelService.upgradePlugin(id), t('modules.plugins.upgradeFailed'), {
       refreshRunning: true,
       formatNotice: result => result.restarted_instances.length > 0
-        ? `已升级至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
-        : `已升级至 v${result.implementation.version}`,
+        ? t('modules.plugins.upgradedRestarted', { version: result.implementation.version, instances: result.restarted_instances.join(t('modules.plugins.instanceSeparator')) })
+        : t('modules.plugins.upgraded', { version: result.implementation.version }),
     })
 
   const rollbackPlugin = (id: string) =>
-    runPluginMutation(id, 'rollback', () => channelService.rollbackPlugin(id), '回滚失败，请重试', {
+    runPluginMutation(id, 'rollback', () => channelService.rollbackPlugin(id), t('modules.plugins.rollbackFailed'), {
       refreshRunning: true,
       formatNotice: result => result.restarted_instances.length > 0
-        ? `已回滚至 v${result.implementation.version}，已重启实例：${result.restarted_instances.join('、')}`
-        : `已回滚至 v${result.implementation.version}`,
+        ? t('modules.plugins.rolledBackRestarted', { version: result.implementation.version, instances: result.restarted_instances.join(t('modules.plugins.instanceSeparator')) })
+        : t('modules.plugins.rolledBack', { version: result.implementation.version }),
     })
 
   const filteredModules = filter === 'all'
@@ -398,25 +395,25 @@ export const ModuleList: React.FC = () => {
           <span style={{ marginLeft: '0.75rem', color: 'var(--text-secondary)' }}>v{plugin.version}</span>
           {hasUpdate && (
             <span style={{ marginLeft: '0.5rem', color: 'var(--color-primary, #2563eb)', fontSize: '0.875rem', fontWeight: 500 }}>
-              可升级至 v{updateItem!.latest_compatible_version}
+              {t('modules.plugins.canUpgradeTo', { version: updateItem!.latest_compatible_version })}
             </span>
           )}
         </div>
         <div className="collaboration-plugin-actions">
           <Button variant="secondary" disabled={plugin.installed || busy} onClick={() => installPlugin(plugin.implementation_id)}>
-            {plugin.installed ? '已安装' : activeOp === 'install' ? '安装中…' : '安装插件'}
+            {plugin.installed ? t('modules.plugins.installed') : activeOp === 'install' ? t('modules.plugins.installing') : t('modules.plugins.install')}
           </Button>
           {hasUpdate && (
             <Button disabled={busy} onClick={() => upgradePlugin(plugin.implementation_id)}>
-              {activeOp === 'upgrade' ? '升级中…' : `升级到 v${updateItem!.latest_compatible_version}`}
+              {activeOp === 'upgrade' ? t('modules.plugins.upgrading') : t('modules.plugins.upgradeTo', { version: updateItem!.latest_compatible_version })}
             </Button>
           )}
           {plugin.installed && plugin.rollback_available && plugin.previous_version && (
             <Button variant="secondary" disabled={busy} onClick={() => rollbackPlugin(plugin.implementation_id)}>
-              {activeOp === 'rollback' ? '回滚中…' : `回滚到 v${plugin.previous_version}`}
+              {activeOp === 'rollback' ? t('modules.plugins.rollingBack') : t('modules.plugins.rollbackTo', { version: plugin.previous_version })}
             </Button>
           )}
-          {plugin.installed && <Button aria-label={`添加${plugin.name}协作入口`} disabled={busy} onClick={() => navigate(`/channels/new?implementation_id=${encodeURIComponent(plugin.implementation_id)}`)}>添加协作入口</Button>}
+          {plugin.installed && <Button aria-label={t('modules.plugins.addChannelAria', { name: plugin.name })} disabled={busy} onClick={() => navigate(`/channels/new?implementation_id=${encodeURIComponent(plugin.implementation_id)}`)}>{t('modules.plugins.addChannel')}</Button>}
         </div>
       </div>
       {plugin.description && <p className="collaboration-muted" style={{ marginTop: '0.35rem', marginBottom: 0, fontSize: '0.875rem' }}>{plugin.description}</p>}
@@ -430,38 +427,38 @@ export const ModuleList: React.FC = () => {
   return (
     <MainLayout>
       <div style={{ marginBottom: '2rem' }}>
-        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '1rem' }}>模块管理</h1>
+        <h1 style={{ fontSize: '2rem', fontWeight: 700, marginBottom: '1rem' }}>{t('modules.title')}</h1>
         <p style={{ color: 'var(--text-secondary)' }}>
-          管理所有已安装的 Agent、Memory 和协作插件
+          {t('modules.subtitle')}
         </p>
       </div>
 
       {/* 运行状态面板 */}
       <div style={{ marginBottom: '2rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '1rem', marginBottom: '0.75rem' }}>
-          <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>运行状态</h2>
+          <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>{t('modules.running.title')}</h2>
           <Button variant="secondary" onClick={loadRunningModules} disabled={runningLoading}>
-            {runningLoading ? '刷新中...' : '刷新'}
+            {runningLoading ? t('modules.running.refreshing') : t('modules.running.refresh')}
           </Button>
         </div>
         <div style={{ overflowX: 'auto' }}>
           <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>
               <tr>
-                <th>模块 ID</th>
-                <th>类型</th>
-                <th>状态</th>
-                <th>PID</th>
-                <th>内部地址</th>
-                <th>健康</th>
-                <th>操作</th>
+                <th>{t('modules.running.colModuleId')}</th>
+                <th>{t('modules.running.colType')}</th>
+                <th>{t('modules.running.colStatus')}</th>
+                <th>{t('modules.running.colPid')}</th>
+                <th>{t('modules.running.colAddress')}</th>
+                <th>{t('modules.running.colHealth')}</th>
+                <th>{t('modules.running.colActions')}</th>
               </tr>
             </thead>
             <tbody>
               {runningModules.length === 0 ? (
                 <tr>
                   <td colSpan={7} style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: '1rem' }}>
-                    {runningLoading ? '加载中...' : '暂无模块数据'}
+                    {runningLoading ? t('modules.running.loading') : t('modules.running.empty')}
                   </td>
                 </tr>
               ) : (
@@ -484,8 +481,8 @@ export const ModuleList: React.FC = () => {
                     <td>{m.last_health_status ?? '-'}</td>
                     <td>
                       <div style={{ display: 'flex', gap: '0.5rem' }}>
-                        <Button variant="secondary" onClick={() => onViewLog(m.module_id)}>查看日志</Button>
-                        <Button variant="secondary" onClick={() => onRestart(m.module_id)}>重启</Button>
+                        <Button variant="secondary" onClick={() => onViewLog(m.module_id)}>{t('modules.running.viewLog')}</Button>
+                        <Button variant="secondary" onClick={() => onRestart(m.module_id)}>{t('modules.running.restart')}</Button>
                       </div>
                     </td>
                   </tr>
@@ -504,29 +501,29 @@ export const ModuleList: React.FC = () => {
         >
           <div style={{ background: 'var(--bg-primary, #fff)', borderRadius: '8px', padding: '1.5rem', width: '80vw', maxWidth: '900px', maxHeight: '80vh', display: 'flex', flexDirection: 'column', boxShadow: '0 8px 32px rgba(0,0,0,0.3)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-              <h3 style={{ fontWeight: 600, fontSize: '1.1rem' }}>日志：{logModal.id}</h3>
-              <Button variant="secondary" onClick={() => setLogModal(null)}>关闭</Button>
+              <h3 style={{ fontWeight: 600, fontSize: '1.1rem' }}>{t('modules.running.logTitle', { id: logModal.id })}</h3>
+              <Button variant="secondary" onClick={() => setLogModal(null)}>{t('modules.running.close')}</Button>
             </div>
             <pre style={{ flex: 1, overflow: 'auto', background: '#1a1a2e', color: '#e0e0e0', padding: '1rem', borderRadius: '4px', fontSize: '0.8rem', lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
-              {logModal.content || '（日志为空）'}
+              {logModal.content || t('modules.running.logEmpty')}
             </pre>
           </div>
         </div>
       )}
 
-      <section aria-label="可安装的协作插件" style={{ marginBottom: '2rem' }}>
+      <section aria-label={t('modules.plugins.sectionTitle')} style={{ marginBottom: '2rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '1rem', marginBottom: '0.75rem', flexWrap: 'wrap' }}>
-          <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>可安装的协作插件</h2>
+          <h2 style={{ fontSize: '1.25rem', fontWeight: 600 }}>{t('modules.plugins.sectionTitle')}</h2>
           <div style={{ display: 'flex', gap: '0.5rem' }}>
             <Button variant="secondary" disabled={refreshingCatalog || checkingUpdates} onClick={handleRefreshCatalog}>
-              {refreshingCatalog ? '刷新目录中…' : '刷新目录'}
+              {refreshingCatalog ? t('modules.plugins.refreshingCatalog') : t('modules.plugins.refreshCatalog')}
             </Button>
             <Button variant="secondary" disabled={checkingUpdates || refreshingCatalog} onClick={handleCheckUpdates}>
-              {checkingUpdates ? '检查更新中…' : '检查更新'}
+              {checkingUpdates ? t('modules.plugins.checkingUpdates') : t('modules.plugins.checkUpdates')}
             </Button>
           </div>
         </div>
-        <p className="collaboration-muted" style={{ marginBottom: '1rem' }}>安装插件后添加协作入口，完成账号设置。在熟悉的平台上与 CRABOT 协作。</p>
+        <p className="collaboration-muted" style={{ marginBottom: '1rem' }}>{t('modules.plugins.description')}</p>
         {updateCheckSummary && <p style={{ marginBottom: '0.75rem', fontSize: '0.875rem', color: 'var(--text-secondary)' }}>{updateCheckSummary}</p>}
         {updateCheckError && <p role="alert" className="error-message" style={{ marginBottom: '0.75rem' }}>{updateCheckError}</p>}
         <div style={{ display: 'grid', gap: '0.75rem' }}>{plugins.filter(plugin => !isExperimentalChannel(plugin)).map(renderPlugin)}</div>
@@ -537,7 +534,7 @@ export const ModuleList: React.FC = () => {
 
       {/* 已安装模块列表 */}
       <div style={{ marginBottom: '1rem' }}>
-        <h2 style={{ fontSize: '1.25rem', fontWeight: 600, marginBottom: '0.75rem' }}>已安装模块</h2>
+        <h2 style={{ fontSize: '1.25rem', fontWeight: 600, marginBottom: '0.75rem' }}>{t('modules.installed.title')}</h2>
       </div>
 
       <div style={{ marginBottom: '1.5rem', display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
@@ -545,25 +542,25 @@ export const ModuleList: React.FC = () => {
           variant={filter === 'all' ? 'primary' : 'secondary'}
           onClick={() => setFilter('all')}
         >
-          全部 ({modules.length})
+          {t('modules.installed.filterAll', { count: modules.length })}
         </Button>
         <Button
           variant={filter === 'agent' ? 'primary' : 'secondary'}
           onClick={() => setFilter('agent')}
         >
-          Agent ({countByType('agent')})
+          {t('modules.installed.filterAgent', { count: countByType('agent') })}
         </Button>
         <Button
           variant={filter === 'memory' ? 'primary' : 'secondary'}
           onClick={() => setFilter('memory')}
         >
-          Memory ({countByType('memory')})
+          {t('modules.installed.filterMemory', { count: countByType('memory') })}
         </Button>
         <Button
           variant={filter === 'channel' ? 'primary' : 'secondary'}
           onClick={() => setFilter('channel')}
         >
-          协作插件 ({countByType('channel')})
+          {t('modules.installed.filterChannel', { count: countByType('channel') })}
         </Button>
       </div>
 
@@ -572,7 +569,7 @@ export const ModuleList: React.FC = () => {
       {filteredModules.length === 0 ? (
         <Card>
           <p style={{ textAlign: 'center', color: 'var(--text-secondary)' }}>
-            暂无模块
+            {t('modules.installed.empty')}
           </p>
         </Card>
       ) : (
@@ -594,10 +591,10 @@ export const ModuleList: React.FC = () => {
                         fontWeight: 500,
                       }}
                     >
-                      {TYPE_LABELS[item.module_type]}
+                      {t(`modules.types.${item.module_type}`)}
                     </span>
                     <span className="badge badge-primary">
-                      {item.id.startsWith('legacy:') ? '不受支持' : (item.install_type === 'builtin' ? '内置' : '已安装')}
+                      {item.id.startsWith('legacy:') ? t('modules.installed.badgeUnsupported') : (item.install_type === 'builtin' ? t('modules.installed.badgeBuiltin') : t('modules.installed.badgeInstalled'))}
                     </span>
                     {item.version !== '-' && (
                       <span style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
@@ -605,14 +602,14 @@ export const ModuleList: React.FC = () => {
                       </span>
                     )}
                   </div>
-                  {renderDetail(item)}
+                  {renderDetail(item, (key, opts) => String(t(key, opts ?? {})))}
                 </div>
                 <div style={{ display: 'flex', gap: '0.5rem' }}>
                   <Button
                     variant="secondary"
                     onClick={() => navigate(getNavigationTarget(item))}
                   >
-                    管理实例
+                    {t('modules.installed.manageInstance')}
                   </Button>
                 </div>
               </div>

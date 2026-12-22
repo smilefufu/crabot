@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react'
 import { authService } from '../services/auth'
 import { isDesktop } from '../services/desktop-host'
+import { syncLocaleAfterAuth, syncLocaleOnStartup } from '../i18n'
 
 interface AuthContextType {
   isAuthenticated: boolean
@@ -18,7 +19,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isTemp, setIsTemp] = useState<boolean | null>(isDesktop ? false : null)
 
   const refreshMe = useCallback(async () => {
-    if (isDesktop) { setIsTemp(false); return }
+    if (isDesktop) { setIsTemp(false); void syncLocaleAfterAuth(); return }
     if (!authService.isAuthenticated()) {
       setIsTemp(null)
       return
@@ -26,6 +27,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       const me = await authService.getMe()
       setIsTemp(me.is_temp)
+      void syncLocaleAfterAuth()
     } catch (e) {
       // api.ts 已经在 401 时自动 logout 跳 /login；这里只兜底网络/5xx
       setIsTemp(null)
@@ -33,6 +35,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [])
 
   useEffect(() => {
+    void syncLocaleOnStartup()
     setIsAuthenticated(authService.isAuthenticated())
     void refreshMe()
   }, [refreshMe])
@@ -41,6 +44,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const resp = await authService.login(password)
     setIsAuthenticated(true)
     setIsTemp(resp.is_temp)
+    void syncLocaleAfterAuth()
   }
 
   const markPasswordChanged = () => {

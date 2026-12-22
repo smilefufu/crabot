@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import { Tooltip } from '../../../../components/Common/Tooltip'
 
 export interface TrashRowActionsProps {
@@ -21,10 +22,11 @@ function isExpired(trashedAt: string, retentionDays: number, now: Date): boolean
 export const TrashRowActions: React.FC<TrashRowActionsProps> = ({
   trashedAt, retentionDays = DEFAULT_RETENTION_DAYS, now, onRestore,
 }) => {
+  const { t } = useTranslation('memory')
   const expired = isExpired(trashedAt, retentionDays, now ? now() : new Date())
   const tooltip = expired
-    ? `已过 ${retentionDays} 天保留期，无法恢复（spec §6.5）`
-    : `恢复并确认`
+    ? t('trash.expiredTooltip', { days: retentionDays })
+    : t('trash.restoreTooltip')
 
   return (
     <Tooltip content={tooltip}>
@@ -36,7 +38,7 @@ export const TrashRowActions: React.FC<TrashRowActionsProps> = ({
       onClick={() => { if (!expired) void onRestore() }}
       className={'mem-trash-restore' + (expired ? ' mem-trash-restore--expired' : '')}
     >
-      Restore
+      {t('trash.restore')}
     </button>
     </Tooltip>
   )

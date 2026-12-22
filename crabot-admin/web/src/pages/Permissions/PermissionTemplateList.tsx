@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -11,6 +12,7 @@ import type { PermissionTemplate } from '../../types'
 import { VISIBLE_TOOL_CATEGORIES, TOOL_CATEGORY_LABELS } from '../../types'
 
 export const PermissionTemplateList: React.FC = () => {
+  const { t } = useTranslation('social')
   const toast = useToast()
   const [templates, setTemplates] = useState<PermissionTemplate[]>([])
   const [loading, setLoading] = useState(true)
@@ -29,11 +31,11 @@ export const PermissionTemplateList: React.FC = () => {
       const result = await permissionTemplateService.list({ page_size: 100 })
       setTemplates(result.items)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载权限模板失败')
+      toast.error(err instanceof Error ? err.message : t('permissions.list.loadFailed'))
     } finally {
       setLoading(false)
     }
-  }, [toast])
+  }, [toast, t])
 
   useEffect(() => {
     load()
@@ -58,13 +60,13 @@ export const PermissionTemplateList: React.FC = () => {
     setDeleting(true)
     try {
       await permissionTemplateService.delete(id)
-      toast.success('已删除')
+      toast.success(t('permissions.list.deleted'))
       setConfirmDeleteId(null)
       await load()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '删除失败'
+      const msg = err instanceof Error ? err.message : t('permissions.list.deleteFailed')
       if (msg.includes('TEMPLATE_IN_USE') || msg.includes('in use')) {
-        toast.error('该模板正在被使用，无法删除')
+        toast.error(t('permissions.list.inUse'))
       } else {
         toast.error(msg)
       }
@@ -95,33 +97,33 @@ export const PermissionTemplateList: React.FC = () => {
           alignItems: 'center',
           marginBottom: '1.5rem',
         }}>
-          <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>权限模板</h1>
-          <Button variant="primary" onClick={openCreate}>创建模板</Button>
+          <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>{t('permissions.list.pageTitle')}</h1>
+          <Button variant="primary" onClick={openCreate}>{t('permissions.list.createButton')}</Button>
         </div>
 
         {/* List */}
         {templates.length === 0 ? (
           <Card>
             <div style={{ textAlign: 'center', padding: '3rem', color: 'var(--text-secondary)' }}>
-              暂无权限模板
+              {t('permissions.list.empty')}
             </div>
           </Card>
         ) : (
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-            {templates.map(t => {
-              const enabledCategories = getEnabledCategories(t)
-              const scopesDisplay = t.memory_scopes.length > 0
-                ? t.memory_scopes.join(', ')
-                : '无限制'
+            {templates.map(tpl => {
+              const enabledCategories = getEnabledCategories(tpl)
+              const scopesDisplay = tpl.memory_scopes.length > 0
+                ? tpl.memory_scopes.join(', ')
+                : t('permissions.list.unlimited')
 
               return (
-                <Card key={t.id}>
+                <Card key={tpl.id}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'start' }}>
                     <div style={{ flex: 1, minWidth: 0 }}>
                       {/* Name + badges */}
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '0.5rem' }}>
-                        <span style={{ fontWeight: 600, fontSize: '1rem' }}>{t.name}</span>
-                        {t.is_system && (
+                        <span style={{ fontWeight: 600, fontSize: '1rem' }}>{tpl.name}</span>
+                        {tpl.is_system && (
                           <span style={{
                             fontSize: '0.75rem',
                             padding: '0.1rem 0.5rem',
@@ -129,19 +131,19 @@ export const PermissionTemplateList: React.FC = () => {
                             color: '#8b5cf6',
                             borderRadius: '4px',
                           }}>
-                            系统
+                            {t('permissions.list.systemBadge')}
                           </span>
                         )}
                       </div>
 
                       {/* Description */}
-                      {t.description && (
+                      {tpl.description && (
                         <div style={{
                           fontSize: '0.85rem',
                           color: 'var(--text-secondary)',
                           marginBottom: '0.5rem',
                         }}>
-                          {t.description}
+                          {tpl.description}
                         </div>
                       )}
 
@@ -161,17 +163,17 @@ export const PermissionTemplateList: React.FC = () => {
                           ))
                         ) : (
                           <span style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-                            无工具权限
+                            {t('permissions.list.noToolAccess')}
                           </span>
                         )}
                       </div>
 
                       {/* Storage + Memory summary */}
                       <div style={{ display: 'flex', gap: '1rem', fontSize: '0.75rem', color: 'var(--text-tertiary)' }}>
-                        {t.storage && (
-                          <span>文件: {'scope' in t.storage ? '允许所有目录' : t.storage.workspace_path} ({t.storage.access})</span>
+                        {tpl.storage && (
+                          <span>{t('permissions.list.fileSummary', { target: 'scope' in tpl.storage ? t('permissions.list.allDirs') : tpl.storage.workspace_path, access: tpl.storage.access })}</span>
                         )}
-                        <span>Memory: {scopesDisplay}</span>
+                        <span>{t('permissions.list.memorySummary', { scopes: scopesDisplay })}</span>
                       </div>
                     </div>
 
@@ -179,37 +181,37 @@ export const PermissionTemplateList: React.FC = () => {
                     <div style={{ display: 'flex', gap: '0.5rem', flexShrink: 0, marginLeft: '1rem' }}>
                       <Button
                         variant="secondary"
-                        onClick={() => openEdit(t)}
+                        onClick={() => openEdit(tpl)}
                         style={{ fontSize: '0.8rem', padding: '0.3rem 0.75rem' }}
                       >
-                        {t.is_system ? '查看' : '编辑'}
+                        {tpl.is_system ? t('permissions.list.view') : t('permissions.list.edit')}
                       </Button>
-                      {!t.is_system && (
-                        confirmDeleteId === t.id ? (
+                      {!tpl.is_system && (
+                        confirmDeleteId === tpl.id ? (
                           <div style={{ display: 'flex', gap: '0.25rem' }}>
                             <Button
                               variant="danger"
-                              onClick={() => handleDelete(t.id)}
+                              onClick={() => handleDelete(tpl.id)}
                               disabled={deleting}
                               style={{ fontSize: '0.8rem', padding: '0.3rem 0.75rem' }}
                             >
-                              确认
+                              {t('permissions.list.confirm')}
                             </Button>
                             <Button
                               variant="secondary"
                               onClick={() => setConfirmDeleteId(null)}
                               style={{ fontSize: '0.8rem', padding: '0.3rem 0.75rem' }}
                             >
-                              取消
+                              {t('permissions.list.cancel')}
                             </Button>
                           </div>
                         ) : (
                           <Button
                             variant="danger"
-                            onClick={() => setConfirmDeleteId(t.id)}
+                            onClick={() => setConfirmDeleteId(tpl.id)}
                             style={{ fontSize: '0.8rem', padding: '0.3rem 0.75rem' }}
                           >
-                            删除
+                            {t('permissions.list.delete')}
                           </Button>
                         )
                       )}

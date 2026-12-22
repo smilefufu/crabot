@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useTranslation } from 'react-i18next'
 import { flushSync } from 'react-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Link, useNavigate } from 'react-router-dom'
@@ -44,6 +45,7 @@ export function hasErrorResponse(error: unknown, status: number, code: string): 
 }
 
 function CurrentExecutionProtectionNotice({ children }: { children: ReactNode }) {
+  const { t } = useTranslation('common')
   const scope = useServerScope()
   const navigate = useNavigate()
   const { warning, dismiss } = useToast()
@@ -109,7 +111,7 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
     let incident: string, message: string
     if (hasErrorResponse(observation.error, 503, 'SERVICE_UNAVAILABLE') && !suspended && !restored) {
       incident = readFailure
-      message = '暂时无法核实本实例的执行保护状态。'
+      message = t('executionProtection.unavailable')
     } else {
       if (notified.current?.incident === readFailure && !observation.isPending) clearNotice()
       if (!status || observation.isError) return
@@ -119,15 +121,15 @@ function CurrentExecutionProtectionNotice({ children }: { children: ReactNode })
       }
       if (status.state !== 'not_ready') return
       incident = scope + '/' + status.deployment_mode + '/' + [...new Set(status.reason_codes)].sort().join(',')
-      message = '本实例的沙盒未就绪，新任务暂时无法启动。请查看原因和管理员修复步骤。'
+      message = t('executionProtection.sandboxNotReady')
     }
     if (notified.current?.incident === incident) return
     clearNotice()
     const id = warning(message, {
-      action: { label: '查看原因', onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
+      action: { label: t('executionProtection.viewReason'), onClick: () => { if (notified.current?.incident === incident) navigate(settingsUrl) } },
     })
     notified.current = { incident, id }
-  }, [scope, status, unmanaged, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate])
+  }, [scope, status, unmanaged, observation.error, observation.isError, observation.isPending, suspended, restored, warning, clearNotice, navigate, t])
 
   const current = {
     scope, status: observation.isError ? undefined : status, error: observation.error, pending: observation.isPending, refetch: observation.refetch,
@@ -147,16 +149,17 @@ export function ExecutionProtectionNoticeProvider({ children }: { children: Reac
 }
 
 export function ExecutionProtectionNotice() {
+  const { t } = useTranslation('common')
   const status = useContext(NoticeContext)
   if (!status.restoredUnknown) return null
 
   return <details className="sandbox-status">
     <summary>
-      <span aria-hidden="true">⚠</span> 执行保护状态暂时无法核验
+      <span aria-hidden="true">⚠</span> {t('executionProtection.unverifiedSummary')}
     </summary>
     <div className="sandbox-status__panel">
-      <p>请在「执行保护」设置中点「重新核验」，查看最新结果。</p>
-      <Link to={settingsUrl} onClick={event => event.currentTarget.closest('details')?.removeAttribute('open')}>查看执行保护设置</Link>
+      <p>{t('executionProtection.reverifyHint')}</p>
+      <Link to={settingsUrl} onClick={event => event.currentTarget.closest('details')?.removeAttribute('open')}>{t('executionProtection.openSettings')}</Link>
     </div>
   </details>
 }

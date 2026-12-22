@@ -5,6 +5,7 @@
  * execute：仅 crabot product 适用，按类别执行导入。
  */
 import { api, fetchAdmin } from './api'
+import i18n from '../i18n'
 
 export type ImportOverview =
   | { product: 'crabot'; staged_id: string; categories: string[] }
@@ -31,7 +32,7 @@ export async function uploadForImportOverview(file: File): Promise<ImportOvervie
   })
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as { error?: string }
-    throw new Error(body.error ?? '解析备份失败')
+    throw new Error(body.error ?? i18n.t('common:backup.parseFailed'))
   }
   return res.json()
 }

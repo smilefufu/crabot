@@ -1,4 +1,6 @@
 import React, { useState, useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { Button } from '../../components/Common/Button'
 import { Modal } from '../../components/Common/Modal'
 import { Tooltip } from '../../components/Common/Tooltip'
@@ -12,18 +14,11 @@ import type {
   ModelRole,
   ModelInfo,
 } from '../../types'
-import { isValidSubagentName, WHEN_TO_USE_EXAMPLE_TEMPLATE, ROLE_BOUNDARY_TEMPLATE } from './utils'
+import { isValidSubagentName, getWhenToUseExampleTemplate, getRoleBoundaryTemplate } from './utils'
 import { useToast } from '../../contexts/ToastContext'
 
 type TabKey = 'basic' | 'when_to_use' | 'workflow' | 'model' | 'capabilities' | 'whitelist'
-const TABS: ReadonlyArray<{ key: TabKey; label: string }> = [
-  { key: 'basic', label: '基本' },
-  { key: 'when_to_use', label: '触发条件' },
-  { key: 'workflow', label: '角色与工作流' },
-  { key: 'model', label: '模型' },
-  { key: 'capabilities', label: '内置能力' },
-  { key: 'whitelist', label: 'MCP + Skill 白名单' },
-]
+const TAB_KEYS: ReadonlyArray<TabKey> = ['basic', 'when_to_use', 'workflow', 'model', 'capabilities', 'whitelist']
 
 type FormState = {
   name: string
@@ -130,6 +125,7 @@ export interface SubagentEditorProps {
 }
 
 export const SubagentEditor: React.FC<SubagentEditorProps> = ({ mode, entry, onClose, onSaved }) => {
+  const { t } = useTranslation('agents')
   const toast = useToast()
   const [tab, setTab] = useState<TabKey>('basic')
   const [form, setForm] = useState<FormState>(() => entry ? entryToForm(entry) : DEFAULT_FORM)
@@ -140,7 +136,7 @@ export const SubagentEditor: React.FC<SubagentEditorProps> = ({ mode, entry, onC
 
   const handleSave = async () => {
     if (nameInvalid || form.name === '') {
-      toast.error('请填写有效的 name（snake_case）')
+      toast.error(t('subagents.editor.invalidNameToast'))
       return
     }
     setSaving(true)
@@ -148,14 +144,14 @@ export const SubagentEditor: React.FC<SubagentEditorProps> = ({ mode, entry, onC
       const payload = formToPayload(form)
       if (mode === 'create') {
         await subagentService.create(payload as never)
-        toast.success(`已创建 ${form.name}`)
+        toast.success(t('subagents.editor.created', { name: form.name }))
       } else if (entry) {
         await subagentService.update(entry.id, payload)
-        toast.success(`已更新 ${form.name}`)
+        toast.success(t('subagents.editor.updated', { name: form.name }))
       }
       onSaved()
     } catch (err) {
-      toast.error('保存失败：' + (err instanceof Error ? err.message : String(err)))
+      toast.error(t('subagents.editor.saveFailed', { error: err instanceof Error ? err.message : String(err) }))
     } finally {
       setSaving(false)
     }
@@ -166,34 +162,34 @@ export const SubagentEditor: React.FC<SubagentEditorProps> = ({ mode, entry, onC
       open
       onClose={saving ? () => {} : onClose}
       size="lg"
-      title={mode === 'create' ? '新建 subagent' : `编辑 subagent ${entry?.name ?? ''}`}
+      title={mode === 'create' ? t('subagents.editor.createTitle') : t('subagents.editor.editTitle', { name: entry?.name ?? '' })}
       dismissOnBackdrop={!saving}
       dismissOnEscape={!saving}
       contentClassName="subagent-editor"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={saving}>取消</Button>
+          <Button variant="secondary" onClick={onClose} disabled={saving}>{t('subagents.editor.cancel')}</Button>
           <Button
             variant="primary"
             onClick={() => void handleSave()}
             disabled={saving || nameInvalid || form.name === ''}
           >
-            {saving ? '保存中…' : '保存'}
+            {saving ? t('subagents.editor.saving') : t('subagents.editor.save')}
           </Button>
         </>
       }
     >
       <div className="subagent-editor__tabs" role="tablist">
-        {TABS.map((t) => (
+        {TAB_KEYS.map((key) => (
           <button
-            key={t.key}
+            key={key}
             type="button"
             role="tab"
-            aria-selected={tab === t.key}
-            className={`subagent-editor__tab${tab === t.key ? ' subagent-editor__tab--active' : ''}`}
-            onClick={() => setTab(t.key)}
+            aria-selected={tab === key}
+            className={`subagent-editor__tab${tab === key ? ' subagent-editor__tab--active' : ''}`}
+            onClick={() => setTab(key)}
           >
-            {t.label}
+            {t(`subagents.editor.tabs.${key}`)}
           </button>
         ))}
       </div>
@@ -224,12 +220,14 @@ const BasicTab: React.FC<{
   setForm: React.Dispatch<React.SetStateAction<FormState>>
   nameInvalid: boolean
   builtinRenameWarning: boolean
-}> = ({ form, setForm, nameInvalid, builtinRenameWarning }) => (
+}> = ({ form, setForm, nameInvalid, builtinRenameWarning }) => {
+  const { t } = useTranslation('agents')
+  return (
   <div>
     <label style={{ display: 'block', marginBottom: 12 }}>
-      <span>名称</span>
+      <span>{t('subagents.editor.basic.name')}</span>
       <input
-        aria-label="名称"
+        aria-label={t('subagents.editor.basic.name')}
         type="text"
         value={form.name}
         onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
@@ -237,12 +235,12 @@ const BasicTab: React.FC<{
       />
       {nameInvalid && (
         <div style={{ color: 'var(--error)', fontSize: 12 }}>
-          名称必须 snake_case（小写字母开头，可含数字下划线）
+          {t('subagents.editor.basic.nameInvalid')}
         </div>
       )}
       {builtinRenameWarning && (
         <div style={{ color: 'var(--warning-text)', fontSize: 12, marginTop: 4 }}>
-          ⚠ builtin 改名后将被自动 prune 重置；如需改名建议复制成自定义项
+          {t('subagents.editor.basic.builtinRenameWarning')}
         </div>
       )}
       {form.name && !nameInvalid && (
@@ -252,7 +250,7 @@ const BasicTab: React.FC<{
       )}
     </label>
     <label style={{ display: 'block', marginBottom: 12 }}>
-      <span>说明</span>
+      <span>{t('subagents.editor.basic.description')}</span>
       <input
         type="text"
         value={form.description}
@@ -266,29 +264,32 @@ const BasicTab: React.FC<{
         checked={form.enabled}
         onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))}
       />
-      <span>启用（出现在 main 的 delegate_task 可选列表中）</span>
+      <span>{t('subagents.editor.basic.enabled')}</span>
     </label>
   </div>
-)
+  )
+}
 
 const WhenToUseTab: React.FC<{
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
-}> = ({ form, setForm }) => (
+}> = ({ form, setForm }) => {
+  const { t } = useTranslation('agents')
+  return (
   <div>
     <div
       style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}
     >
-      <span>when_to_use（让 main 判断何时委派此 subagent）</span>
+      <span>{t('subagents.editor.whenToUse.label')}</span>
       <Button
         onClick={() =>
           setForm((f) => ({
             ...f,
-            when_to_use: f.when_to_use + (f.when_to_use ? '\n\n' : '') + WHEN_TO_USE_EXAMPLE_TEMPLATE,
+            when_to_use: f.when_to_use + (f.when_to_use ? '\n\n' : '') + getWhenToUseExampleTemplate(),
           }))
         }
       >
-        插入 example 模板
+        {t('subagents.editor.whenToUse.insertTemplate')}
       </Button>
     </div>
     <textarea
@@ -298,26 +299,29 @@ const WhenToUseTab: React.FC<{
       style={{ width: '100%', height: 200, fontFamily: 'var(--font-mono)', padding: 8 }}
     />
   </div>
-)
+  )
+}
 
 const WorkflowTab: React.FC<{
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
-}> = ({ form, setForm }) => (
+}> = ({ form, setForm }) => {
+  const { t } = useTranslation('agents')
+  return (
   <div>
     <div
       style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}
     >
-      <span>role（角色与边界）</span>
+      <span>{t('subagents.editor.workflow.roleLabel')}</span>
       <Button
         onClick={() =>
           setForm((f) => ({
             ...f,
-            role: f.role + (f.role ? '\n' : '') + ROLE_BOUNDARY_TEMPLATE,
+            role: f.role + (f.role ? '\n' : '') + getRoleBoundaryTemplate(),
           }))
         }
       >
-        插入边界默认条款
+        {t('subagents.editor.workflow.insertBoundary')}
       </Button>
     </div>
     <textarea
@@ -326,21 +330,21 @@ const WorkflowTab: React.FC<{
       onChange={(e) => setForm((f) => ({ ...f, role: e.target.value }))}
       style={{ width: '100%', height: 100, fontFamily: 'var(--font-mono)', padding: 8, marginBottom: 12 }}
     />
-    <div>workflow（工作流步骤）</div>
+    <div>{t('subagents.editor.workflow.workflowLabel')}</div>
     <textarea
       aria-label="workflow"
       value={form.workflow}
       onChange={(e) => setForm((f) => ({ ...f, workflow: e.target.value }))}
       style={{ width: '100%', height: 150, fontFamily: 'var(--font-mono)', padding: 8, marginBottom: 12 }}
     />
-    <div>deliverables（交付物格式）</div>
+    <div>{t('subagents.editor.workflow.deliverablesLabel')}</div>
     <textarea
       aria-label="deliverables"
       value={form.deliverables}
       onChange={(e) => setForm((f) => ({ ...f, deliverables: e.target.value }))}
       style={{ width: '100%', height: 100, fontFamily: 'var(--font-mono)', padding: 8, marginBottom: 12 }}
     />
-    <div>verification（完成前自检，可选但推荐）</div>
+    <div>{t('subagents.editor.workflow.verificationLabel')}</div>
     <textarea
       aria-label="verification"
       value={form.verification}
@@ -348,12 +352,14 @@ const WorkflowTab: React.FC<{
       style={{ width: '100%', height: 100, fontFamily: 'var(--font-mono)', padding: 8 }}
     />
   </div>
-)
+  )
+}
 
 const ModelTab: React.FC<{
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
 }> = ({ form, setForm }) => {
+  const { t } = useTranslation('agents')
   const [providers, setProviders] = useState<Array<{ id: string; name: string; models: ModelInfo[] }>>([])
 
   useEffect(() => {
@@ -372,13 +378,13 @@ const ModelTab: React.FC<{
           <input
             type="radio"
             name="model_mode"
-            aria-label="使用 role 默认"
+            aria-label={t('subagents.editor.model.useRoleDefaultAria')}
             checked={form.model_mode === 'role'}
             onChange={() =>
               setForm((f) => ({ ...f, model_mode: 'role', provider_id: '', model_id: '' }))
             }
           />
-          <span style={{ marginLeft: 6 }}>使用 role 默认（按全局配置解析）</span>
+          <span style={{ marginLeft: 6 }}>{t('subagents.editor.model.useRoleDefaultLabel')}</span>
         </label>
         {form.model_mode === 'role' && (
           <div style={{ marginLeft: 24 }}>
@@ -388,11 +394,11 @@ const ModelTab: React.FC<{
               onChange={(e) => setForm((f) => ({ ...f, model_role: e.target.value as ModelRole }))}
               style={{ padding: '4px 8px' }}
             >
-              <option value="powerful">powerful（强力）</option>
-              <option value="cost_effective">cost_effective（性价比）</option>
+              <option value="powerful">{t('subagents.editor.model.rolePowerful')}</option>
+              <option value="cost_effective">{t('subagents.editor.model.roleCostEffective')}</option>
             </select>
             <span style={{ color: 'var(--text-muted)', marginLeft: 12, fontSize: 12 }}>
-              实际指向取决于该 agent 实例的 model_config[role]
+              {t('subagents.editor.model.roleHint')}
             </span>
           </div>
         )}
@@ -403,13 +409,13 @@ const ModelTab: React.FC<{
           <input
             type="radio"
             name="model_mode"
-            aria-label="指定 Provider+Model"
+            aria-label={t('subagents.editor.model.specifyProviderAria')}
             checked={form.model_mode === 'specific'}
             onChange={() =>
               setForm((f) => ({ ...f, model_mode: 'specific', model_role: 'cost_effective' }))
             }
           />
-          <span style={{ marginLeft: 6 }}>指定 Provider + Model</span>
+          <span style={{ marginLeft: 6 }}>{t('subagents.editor.model.specifyProviderLabel')}</span>
         </label>
         {form.model_mode === 'specific' && (
           <div style={{ marginLeft: 24 }}>
@@ -419,7 +425,7 @@ const ModelTab: React.FC<{
               onChange={(e) => setForm((f) => ({ ...f, provider_id: e.target.value, model_id: '' }))}
               style={{ padding: '4px 8px', marginRight: 8 }}
             >
-              <option value="">— 选 Provider —</option>
+              <option value="">{t('subagents.editor.model.selectProvider')}</option>
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -433,7 +439,7 @@ const ModelTab: React.FC<{
               style={{ padding: '4px 8px' }}
               disabled={!form.provider_id}
             >
-              <option value="">— 选 Model —</option>
+              <option value="">{t('subagents.editor.model.selectModel')}</option>
               {modelsForSelected.map((m) => (
                 <option key={m.model_id} value={m.model_id}>
                   {m.model_id}
@@ -447,12 +453,14 @@ const ModelTab: React.FC<{
   )
 }
 
-const CAPABILITY_TOOLS: Record<keyof BuiltinCapabilities, string> = {
-  file_system: 'Read, Write, Edit, Glob, Grep',
-  shell: 'Bash + Output, Kill, ListEntities',
-  task_intel: 'search_traces, get_task_details, search_short_term',
-  crab_memory: 'v3.6.13 协议固定为 off：长期记忆由 Manager 持有，所有 Worker/direct child 均不装配 Memory。此开关只读。',
-  crab_messaging: 'crab-messaging MCP 全部工具。v3 协议固定为 off：Worker/subagent 不允许人类出口（见 protocol-admin §3.19 / protocol-agent-v3 §11），此开关只读。',
+function capabilityTooltip(key: keyof BuiltinCapabilities): string {
+  switch (key) {
+    case 'file_system': return 'Read, Write, Edit, Glob, Grep'
+    case 'shell': return 'Bash + Output, Kill, ListEntities'
+    case 'task_intel': return 'search_traces, get_task_details, search_short_term'
+    case 'crab_memory': return i18n.t('agents:subagents.editor.capabilities.tools.crab_memory')
+    case 'crab_messaging': return i18n.t('agents:subagents.editor.capabilities.tools.crab_messaging')
+  }
 }
 
 const DIRECT_CHILD_EXCLUDED_CRABOT_SKILL_NAMES = new Set([
@@ -466,6 +474,7 @@ const CapabilitiesTab: React.FC<{
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
 }> = ({ form, setForm }) => {
+  const { t } = useTranslation('agents')
   const toggle = (key: keyof BuiltinCapabilities) => {
     setForm((f) => ({
       ...f,
@@ -476,7 +485,7 @@ const CapabilitiesTab: React.FC<{
   return (
     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 20 }}>
       <div>
-        <div style={{ color: 'var(--text-muted)', marginBottom: 8, fontSize: 12 }}>常用（默认 on）</div>
+        <div style={{ color: 'var(--text-muted)', marginBottom: 8, fontSize: 12 }}>{t('subagents.editor.capabilities.commonGroup')}</div>
         {(['file_system', 'shell', 'task_intel'] as const).map((key) => (
           <label
             key={key}
@@ -488,14 +497,14 @@ const CapabilitiesTab: React.FC<{
               checked={form.builtin_capabilities[key]}
               onChange={() => toggle(key)}
             />
-            <Tooltip content={CAPABILITY_TOOLS[key]}>
+            <Tooltip content={capabilityTooltip(key)}>
               <span style={{ fontFamily: 'var(--font-mono)' }}>{key}</span>
             </Tooltip>
           </label>
         ))}
       </div>
       <div>
-        <div style={{ color: 'var(--text-muted)', marginBottom: 8, fontSize: 12 }}>协议固定 off</div>
+        <div style={{ color: 'var(--text-muted)', marginBottom: 8, fontSize: 12 }}>{t('subagents.editor.capabilities.fixedOffGroup')}</div>
         {/* 两项都由协议强制 false，下发时 Admin 也硬置 false。允许勾选只会制造无效配置。 */}
         {(['crab_memory', 'crab_messaging'] as const).map((key) => (
           <label
@@ -509,8 +518,8 @@ const CapabilitiesTab: React.FC<{
               disabled
               onChange={() => {}}
             />
-            <Tooltip content={CAPABILITY_TOOLS[key]}>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>{key}（协议固定 off）</span>
+            <Tooltip content={capabilityTooltip(key)}>
+              <span style={{ fontFamily: 'var(--font-mono)' }}>{t('subagents.editor.capabilities.fixedOffSuffix', { key })}</span>
             </Tooltip>
           </label>
         ))}
@@ -523,6 +532,7 @@ const WhitelistTab: React.FC<{
   form: FormState
   setForm: React.Dispatch<React.SetStateAction<FormState>>
 }> = ({ form, setForm }) => {
+  const { t } = useTranslation('agents')
   const [mcpOptions, setMcpOptions] = useState<Array<{ id: string; name: string }>>([])
   const [skillOptions, setSkillOptions] = useState<Array<{ id: string; name: string }>>([])
 
@@ -558,9 +568,9 @@ const WhitelistTab: React.FC<{
   return (
     <div>
       <div style={{ marginBottom: 16 }}>
-        <div style={{ marginBottom: 4 }}>MCP 服务白名单</div>
+        <div style={{ marginBottom: 4 }}>{t('subagents.editor.whitelist.mcpTitle')}</div>
         {mcpOptions.length === 0 && (
-          <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>暂无 enabled 的 MCP server</div>
+          <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>{t('subagents.editor.whitelist.mcpEmpty')}</div>
         )}
         {mcpOptions.map((m) => (
           <label
@@ -577,9 +587,9 @@ const WhitelistTab: React.FC<{
         ))}
       </div>
       <div style={{ marginBottom: 16 }}>
-        <div style={{ marginBottom: 4 }}>Skill 白名单</div>
+        <div style={{ marginBottom: 4 }}>{t('subagents.editor.whitelist.skillTitle')}</div>
         {skillOptions.length === 0 && (
-          <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>未勾选 skill，Skill 加载工具不可用</div>
+          <div style={{ color: 'var(--text-muted)', fontSize: 12 }}>{t('subagents.editor.whitelist.skillEmpty')}</div>
         )}
         {skillOptions.map((s) => (
           <label
@@ -596,7 +606,7 @@ const WhitelistTab: React.FC<{
         ))}
         {form.allowed_skill_ids.length === 0 && skillOptions.length > 0 && (
           <div style={{ color: 'var(--warning-text)', fontSize: 12, marginTop: 4 }}>
-            未勾选 skill，Skill 加载工具不可用
+            {t('subagents.editor.whitelist.skillEmpty')}
           </div>
         )}
       </div>

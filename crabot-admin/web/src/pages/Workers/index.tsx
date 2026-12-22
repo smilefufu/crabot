@@ -6,6 +6,8 @@
  * verify 是真实 CLI 最小 turn（可能产生费用），按钮有确认。
  */
 import React, { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { Button } from '../../components/Common/Button'
 import { Modal } from '../../components/Common/Modal'
 import { Input } from '../../components/Common/Input'
@@ -29,19 +31,13 @@ type ImplId = 'builtin' | CLIWorkerImplId
 
 const IMPLEMENTATIONS = ['builtin', 'claude-code', 'codex'] as const
 
-const IMPL_LABEL: Record<ImplId, string> = {
-  builtin: '内置执行器',
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
+function implLabel(impl: ImplId): string {
+  if (impl === 'builtin') return i18n.t('agents:workers.impl.builtin')
+  if (impl === 'claude-code') return 'Claude Code'
+  return 'Codex'
 }
 
-const VERIFICATION_LABEL: Record<string, string> = {
-  never: '未验证',
-  running: '验证中',
-  passed: '已通过',
-  failed: '失败',
-  grandfathered: '迁移继承',
-}
+const VERIFICATION_KEYS = new Set(['never', 'running', 'passed', 'failed', 'grandfathered'])
 
 type ReadinessTone = 'ready' | 'attention' | 'blocked' | 'inactive' | 'unknown'
 
@@ -57,25 +53,25 @@ function readinessView(
   agentStatus: 'available' | 'unavailable',
   restriction: string | undefined,
 ): ReadinessView {
-  if (restriction) return { label: '当前不可用', tone: 'blocked', detail: restriction }
-  if (agentStatus === 'unavailable') return { label: '状态未知', tone: 'unknown' }
-  if (!policy?.enabled) return { label: '已停用', tone: 'inactive' }
-  if (!status) return { label: '待检测', tone: 'unknown' }
-  if (status.degraded) return { label: '已阻断', tone: 'blocked', detail: status.degraded }
-  if (status.ready) return { label: '可派用', tone: 'ready' }
-  if (status.global_install_detected) return { label: '需用户级安装', tone: 'attention' }
-  if (!status.installed) return { label: '未安装', tone: 'attention' }
-  if (!status.configured) return { label: '待配置连接', tone: 'attention' }
-  return { label: '未就绪', tone: 'attention', detail: status.detail }
+  if (restriction) return { label: i18n.t('agents:workers.readiness.unavailable'), tone: 'blocked', detail: restriction }
+  if (agentStatus === 'unavailable') return { label: i18n.t('agents:workers.readiness.unknown'), tone: 'unknown' }
+  if (!policy?.enabled) return { label: i18n.t('agents:workers.readiness.disabled'), tone: 'inactive' }
+  if (!status) return { label: i18n.t('agents:workers.readiness.pendingCheck'), tone: 'unknown' }
+  if (status.degraded) return { label: i18n.t('agents:workers.readiness.blocked'), tone: 'blocked', detail: status.degraded }
+  if (status.ready) return { label: i18n.t('agents:workers.readiness.ready'), tone: 'ready' }
+  if (status.global_install_detected) return { label: i18n.t('agents:workers.readiness.needsUserInstall'), tone: 'attention' }
+  if (!status.installed) return { label: i18n.t('agents:workers.readiness.notInstalled'), tone: 'attention' }
+  if (!status.configured) return { label: i18n.t('agents:workers.readiness.needsConnection'), tone: 'attention' }
+  return { label: i18n.t('agents:workers.readiness.notReady'), tone: 'attention', detail: status.detail }
 }
 
 function installationLabel(impl: ImplId, status: WorkerImplementationStatus | undefined, restriction: string | undefined): string {
-  if (impl === 'builtin') return '内置'
-  if (restriction) return '未检测（当前模式不可用）'
-  if (!status) return '待检测'
-  if (status.installed) return status.version ? `用户级 · ${status.version}` : '用户级安装'
-  if (status.global_install_detected) return '仅检测到全局安装'
-  return '未检测到用户级安装'
+  if (impl === 'builtin') return i18n.t('agents:workers.installation.builtin')
+  if (restriction) return i18n.t('agents:workers.installation.uncheckedRestricted')
+  if (!status) return i18n.t('agents:workers.installation.pendingCheck')
+  if (status.installed) return status.version ? i18n.t('agents:workers.installation.userWithVersion', { version: status.version }) : i18n.t('agents:workers.installation.userInstalled')
+  if (status.global_install_detected) return i18n.t('agents:workers.installation.globalOnly')
+  return i18n.t('agents:workers.installation.none')
 }
 
 function connectionLabel(
@@ -83,20 +79,20 @@ function connectionLabel(
   policy: WorkerImplementationPolicy | undefined,
   status: WorkerImplementationStatus | undefined,
 ): string {
-  if (impl === 'builtin') return 'Agent 模型配置'
+  if (impl === 'builtin') return i18n.t('agents:workers.connection.builtin')
   const mode = status?.connection_mode ?? policy?.connection?.mode
-  if (mode === 'existing_host') return '宿主机已有配置'
-  if (mode === 'admin_provider') return '管理端连接'
-  if (mode === 'native_account') return '原生账号'
-  return '未配置'
+  if (mode === 'existing_host') return i18n.t('agents:workers.connection.existing_host')
+  if (mode === 'admin_provider') return i18n.t('agents:workers.connection.admin_provider')
+  if (mode === 'native_account') return i18n.t('agents:workers.connection.native_account')
+  return i18n.t('agents:workers.connection.unconfigured')
 }
 
 function verificationLabel(status: WorkerImplementationStatus | undefined): { label: string; title?: string } {
-  if (!status) return { label: '待检测' }
+  if (!status) return { label: i18n.t('agents:workers.verification.pendingCheck') }
   if (status.verification_stale) {
-    return { label: '待复验', title: '配置或版本已变更，建议重新验证；不影响当前派用状态。' }
+    return { label: i18n.t('agents:workers.verification.stale'), title: i18n.t('agents:workers.verification.staleTitle') }
   }
-  return { label: VERIFICATION_LABEL[status.verification] ?? '—' }
+  return { label: VERIFICATION_KEYS.has(status.verification) ? i18n.t(`agents:workers.verification.${status.verification}`) : '—' }
 }
 
 interface DialogState {
@@ -121,6 +117,7 @@ function preferenceDraftsFor(config: WorkerImplementationConfig): Record<CLIWork
 }
 
 export const WorkersPage: React.FC = () => {
+  const { t } = useTranslation('agents')
   const systemMode = useExecutionProtectionSource().current?.status?.deployment_mode === 'system'
   const [config, setConfig] = useState<WorkerImplementationConfig | null>(null)
   const [statuses, setStatuses] = useState<WorkerImplementationStatus[]>([])
@@ -146,7 +143,7 @@ export const WorkersPage: React.FC = () => {
       setStatuses(result.statuses)
       setAgentStatus(result.agent_status)
       if (result.agent_status === 'unavailable') {
-        setError(`Agent 不可用：${result.unavailable_reason ?? '未返回原因'}（显示的是已保存的期望配置，状态未知）`)
+        setError(t('workers.agentUnavailable', { reason: result.unavailable_reason ?? t('workers.noReason') }))
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -167,7 +164,7 @@ export const WorkersPage: React.FC = () => {
 
   const statusOf = (impl: ImplId) => statuses.find((s) => s.impl === impl)
   const restrictionOf = (impl: ImplId) => statusOf(impl)?.execution_restriction
-    ?? (systemMode && impl !== 'builtin' ? '本版本的系统模式只支持内置执行器。' : undefined)
+    ?? (systemMode && impl !== 'builtin' ? t('workers.systemModeRestriction') : undefined)
 
   const applyConfig = async (impl: WorkerImplId, policy: WorkerImplementationPolicy, defaultImpl?: WorkerImplId) => {
     if (!config) return
@@ -189,15 +186,15 @@ export const WorkersPage: React.FC = () => {
         implementations: next,
       })
       setConfig(updated)
-      setNotice('已保存')
+      setNotice(t('workers.saved'))
       await refresh()
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       if (msg.includes('409') || msg.includes('revision')) {
-        setError('配置已被并发修改，已为你刷新，请重试')
+        setError(t('workers.conflictError'))
         await refresh()
       } else {
-        setError(`保存失败: ${msg}`)
+        setError(t('workers.saveFailed', { error: msg }))
       }
       throw err // saveConnection 依赖失败不关对话框/清孤儿 provider
     } finally {
@@ -238,7 +235,7 @@ export const WorkersPage: React.FC = () => {
       setDialog(null)
     } catch (err) {
       // 失败不关对话框（用户修正后可直接重试）。
-      setError(`保存失败: ${err instanceof Error ? err.message : String(err)}`)
+      setError(t('workers.saveFailed', { error: err instanceof Error ? err.message : String(err) }))
     } finally {
       setBusy(false)
     }
@@ -250,11 +247,11 @@ export const WorkersPage: React.FC = () => {
     setError(null)
     try {
       const result = await workerManagementService.startVerify(impl, config.revision)
-      if (result.passed) setNotice('验证通过（真实最小 turn）')
-      else setError(`验证失败: ${result.detail ?? '未返回原因'}`)
+      if (result.passed) setNotice(t('workers.verifyPassed'))
+      else setError(t('workers.verifyFailed', { error: result.detail ?? t('workers.noReason') }))
       await refresh()
     } catch (err) {
-      setError(`验证失败: ${err instanceof Error ? err.message : String(err)}`)
+      setError(t('workers.verifyFailed', { error: err instanceof Error ? err.message : String(err) }))
     } finally {
       setBusy(false)
     }
@@ -266,11 +263,11 @@ export const WorkersPage: React.FC = () => {
     setError(null)
     try {
       const result = await workerManagementService.startInstall(impl, config.revision, profile)
-      if (result.state === 'completed') setNotice(`已安装 ${IMPL_LABEL[impl]}${result.version ? ` · ${result.version}` : ''}`)
-      else setError(`安装未完成: ${result.detail ?? '未返回原因'}`)
+      if (result.state === 'completed') setNotice(t('workers.installCompleted', { label: implLabel(impl), versionSuffix: result.version ? ` · ${result.version}` : '' }))
+      else setError(t('workers.installIncomplete', { error: result.detail ?? t('workers.noReason') }))
       await refresh()
     } catch (err) {
-      setError(`安装失败: ${err instanceof Error ? err.message : String(err)}`)
+      setError(t('workers.installFailed', { error: err instanceof Error ? err.message : String(err) }))
     } finally {
       setBusy(false)
       setInstallRequest(null)
@@ -305,20 +302,20 @@ export const WorkersPage: React.FC = () => {
         className={`worker-implementation${config?.default_impl === impl ? ' is-default' : ''}`}
       >
         <div className="worker-implementation__identity">
-          <h2>{IMPL_LABEL[impl]}</h2>
+          <h2>{implLabel(impl)}</h2>
           <span className={`worker-state worker-state--${readiness.tone}`} title={readiness.detail}>{readiness.label}</span>
         </div>
         <dl className="worker-implementation__facts">
           <div>
-            <dt>安装</dt>
+            <dt>{t('workers.columns.install')}</dt>
             <dd>{installationLabel(impl, status, restriction)}</dd>
           </div>
           <div>
-            <dt>连接</dt>
+            <dt>{t('workers.columns.connection')}</dt>
             <dd>{connectionLabel(impl, policy, status)}</dd>
           </div>
           <div>
-            <dt>验证</dt>
+            <dt>{t('workers.columns.verify')}</dt>
             <dd title={verification.title}>{verification.label}</dd>
           </div>
         </dl>
@@ -332,7 +329,7 @@ export const WorkersPage: React.FC = () => {
                 disabled={busy || !policy.enabled}
                 onChange={() => void applyConfig(impl, { ...policy, enabled: true }, impl)}
               />
-              <span>默认派用</span>
+              <span>{t('workers.actions.defaultDispatch')}</span>
             </label>
             {!isBuiltin && (
               <>
@@ -343,32 +340,32 @@ export const WorkersPage: React.FC = () => {
                     disabled={busy}
                     onChange={() => void applyConfig(impl, { ...policy, enabled: !policy.enabled })}
                   />
-                  <span>启用</span>
+                  <span>{t('workers.actions.enable')}</span>
                 </label>
                 <Button size="sm" variant="secondary" disabled={busy} onClick={() => setDialog({
                   impl: impl as CLIWorkerImplId, method: 'existing_host', token: '', endpoint: '', apiKey: '',
                   modelId: impl === 'claude-code' ? 'claude-sonnet-4-6' : '',
                 })}>
-                  配置连接
+                  {t('workers.actions.configureConnection')}
                 </Button>
                 {installable && (
                   status.installed ? (
                     <>
                       <Button size="sm" disabled={busy} onClick={() => setInstallRequest({ impl: impl as CLIWorkerImplId, profile: 'latest' })}>
-                        {busy && installRequest?.impl === impl ? '安装中...' : '重装最新版本'}
+                        {busy && installRequest?.impl === impl ? t('workers.actions.installing') : t('workers.actions.reinstallLatest')}
                       </Button>
                       <Button size="sm" variant="secondary" disabled={busy} onClick={() => setInstallRequest({ impl: impl as CLIWorkerImplId, profile: 'fallback' })}>
-                        {busy && installRequest?.impl === impl ? '安装中...' : '切换到已验证回退版本'}
+                        {busy && installRequest?.impl === impl ? t('workers.actions.installing') : t('workers.actions.switchFallback')}
                       </Button>
                     </>
                   ) : (
                     <Button size="sm" disabled={busy} onClick={() => setInstallRequest({ impl: impl as CLIWorkerImplId, profile: 'latest' })}>
-                      {busy && installRequest?.impl === impl ? '安装中...' : '安装最新版本'}
+                      {busy && installRequest?.impl === impl ? t('workers.actions.installing') : t('workers.actions.installLatest')}
                     </Button>
                   )
                 )}
                 {policy.enabled && (
-                  <Button size="sm" disabled={busy} onClick={() => setVerifyImpl(impl as CLIWorkerImplId)}>验证</Button>
+                  <Button size="sm" disabled={busy} onClick={() => setVerifyImpl(impl as CLIWorkerImplId)}>{t('workers.actions.verify')}</Button>
                 )}
               </>
             )}
@@ -383,9 +380,9 @@ export const WorkersPage: React.FC = () => {
           <div className="worker-implementation__preference">
             <div className="worker-implementation__preference-field">
               <Input
-                label="派用偏好"
+                label={t('workers.preference.label')}
                 value={preferenceDrafts[impl]}
-                placeholder="例如：优先用于代码审查"
+                placeholder={t('workers.preference.placeholder')}
                 disabled={busy}
                 onChange={(e) => setPreferenceDrafts((drafts) => ({ ...drafts, [impl]: e.target.value }))}
               />
@@ -393,7 +390,7 @@ export const WorkersPage: React.FC = () => {
                 size="sm"
                 disabled={busy || preferenceDrafts[impl] === (policy.preference ?? '')}
                 onClick={() => void savePreference(impl, policy).catch(() => {})}
-              >保存偏好</Button>
+              >{t('workers.preference.save')}</Button>
             </div>
           </div>
         )}
@@ -409,26 +406,26 @@ export const WorkersPage: React.FC = () => {
     <MainLayout>
       <div className="worker-config">
         <header className="worker-config__heading">
-          <h1>Worker 配置</h1>
+          <h1>{t('workers.title')}</h1>
           {config && (
-            <dl className="worker-config__summary" aria-label="Worker 配置概览">
+            <dl className="worker-config__summary" aria-label={t('workers.summaryAria')}>
               <div>
-                <dt>可派用类型</dt>
-                <dd>{readyTypeCount === null ? '待核实' : `${readyTypeCount} 种`}</dd>
+                <dt>{t('workers.readyTypeCountLabel')}</dt>
+                <dd>{readyTypeCount === null ? t('workers.pendingVerify') : t('workers.readyTypeCountValue', { count: readyTypeCount })}</dd>
               </div>
-              <div><dt>默认派用</dt><dd>{IMPL_LABEL[config.default_impl]}{restrictionOf(config.default_impl) ? '（已保存，当前不可用）' : ''}</dd></div>
+              <div><dt>{t('workers.defaultDispatchLabel')}</dt><dd>{implLabel(config.default_impl)}{restrictionOf(config.default_impl) ? t('workers.defaultSavedUnavailable') : ''}</dd></div>
             </dl>
           )}
         </header>
         {error && <div className="worker-config__message is-error" role="alert">{error}</div>}
         {notice && <div className="worker-config__message is-success" role="status">{notice}</div>}
-        <section className="worker-config__list" aria-label="Worker 实现">
+        <section className="worker-config__list" aria-label={t('workers.listAria')}>
           <div className="worker-config__columns" aria-hidden="true">
-            <span>实现</span>
-            <span>安装</span>
-            <span>连接</span>
-            <span>验证</span>
-            <span>操作</span>
+            <span>{t('workers.columns.impl')}</span>
+            <span>{t('workers.columns.install')}</span>
+            <span>{t('workers.columns.connection')}</span>
+            <span>{t('workers.columns.verify')}</span>
+            <span>{t('workers.columns.actions')}</span>
           </div>
           {IMPLEMENTATIONS.map(renderCard)}
         </section>
@@ -436,43 +433,47 @@ export const WorkersPage: React.FC = () => {
         <Modal
           open={!systemMode && installRequest !== null}
           onClose={() => { if (!busy) setInstallRequest(null) }}
-          title={installRequest ? `${installRequest.profile === 'latest' ? '安装最新版本' : '切换到已验证回退版本'}：${IMPL_LABEL[installRequest.impl]}` : ''}
+          title={installRequest
+            ? (installRequest.profile === 'latest'
+              ? t('workers.installModal.titleLatest', { label: implLabel(installRequest.impl) })
+              : t('workers.installModal.titleFallback', { label: implLabel(installRequest.impl) }))
+            : ''}
           footer={(
             <>
-              <Button variant="secondary" disabled={busy} onClick={() => setInstallRequest(null)}>取消</Button>
+              <Button variant="secondary" disabled={busy} onClick={() => setInstallRequest(null)}>{t('workers.actions.cancel')}</Button>
               <Button
                 disabled={busy || installRequest === null}
                 onClick={() => { if (installRequest) void runInstallation(installRequest.impl, installRequest.profile) }}
-              >{busy ? '安装中...' : '开始安装'}</Button>
+              >{busy ? t('workers.actions.installing') : t('workers.actions.startInstall')}</Button>
             </>
           )}
         >
           <p>{installRequest?.profile === 'fallback'
-            ? `将把当前用户的 ${installRequest ? IMPL_LABEL[installRequest.impl] : 'CLI'} 切换到已验证回退版本，不会修改宿主登录或配置。`
-            : `将为当前用户安装官方最新 ${installRequest ? IMPL_LABEL[installRequest.impl] : 'CLI'}。`}
+            ? t('workers.installModal.bodyFallback', { label: installRequest ? implLabel(installRequest.impl) : 'CLI' })
+            : t('workers.installModal.bodyLatest', { label: installRequest ? implLabel(installRequest.impl) : 'CLI' })}
           </p>
         </Modal>
         <Modal
           open={!systemMode && dialog !== null}
           onClose={() => setDialog(null)}
-          title={dialog ? `配置连接：${IMPL_LABEL[dialog.impl]}` : ''}
+          title={dialog ? t('workers.connectionModal.title', { label: implLabel(dialog.impl) }) : ''}
           footer={(
             <>
-              <Button variant="secondary" onClick={() => setDialog(null)}>取消</Button>
+              <Button variant="secondary" onClick={() => setDialog(null)}>{t('workers.actions.cancel')}</Button>
               <Button
                 disabled={busy || (dialog !== null && (
                   (dialog.method === 'setup_token' && (!dialog.token.trim() || !dialog.modelId.trim())) ||
                   (dialog.method === 'custom' && (!dialog.endpoint.trim() || !dialog.apiKey.trim() || !dialog.modelId.trim()))
                 ))}
                 onClick={() => void saveConnection()}
-              >保存</Button>
+              >{t('workers.actions.save')}</Button>
             </>
           )}
         >
           {dialog && (
             <div className="worker-config__dialog-fields">
               <Select
-                label="连接方式"
+                label={t('workers.connectionModal.methodLabel')}
                 value={dialog.method}
                 onChange={(e) => setDialog({
                   ...dialog,
@@ -480,22 +481,22 @@ export const WorkersPage: React.FC = () => {
                   ...(e.target.value === 'setup_token' && !dialog.modelId ? { modelId: 'claude-sonnet-4-6' } : {}),
                 })}
                 options={[
-                  { value: 'existing_host', label: '使用宿主机已有配置' },
-                  ...(dialog.impl === 'claude-code' ? [{ value: 'setup_token', label: '粘贴 Setup Token' }] : []),
-                  { value: 'custom', label: '自定义服务地址与密钥' },
+                  { value: 'existing_host', label: t('workers.connectionModal.methodExistingHost') },
+                  ...(dialog.impl === 'claude-code' ? [{ value: 'setup_token', label: t('workers.connectionModal.methodSetupToken') }] : []),
+                  { value: 'custom', label: t('workers.connectionModal.methodCustom') },
                 ]}
               />
               {dialog.method === 'setup_token' && (
                 <>
                   <Input
-                    label="Setup Token"
+                    label={t('workers.connectionModal.setupTokenLabel')}
                     type="password"
                     value={dialog.token}
                     onChange={(e) => setDialog({ ...dialog, token: e.target.value })}
-                    placeholder="由 Claude CLI 签发的长期令牌"
+                    placeholder={t('workers.connectionModal.setupTokenPlaceholder')}
                   />
                   <Input
-                    label="模型 ID"
+                    label={t('workers.connectionModal.modelIdLabel')}
                     value={dialog.modelId}
                     onChange={(e) => setDialog({ ...dialog, modelId: e.target.value })}
                   />
@@ -504,19 +505,19 @@ export const WorkersPage: React.FC = () => {
               {dialog.method === 'custom' && (
                 <>
                   <Input
-                    label="服务地址"
+                    label={t('workers.connectionModal.endpointLabel')}
                     value={dialog.endpoint}
                     onChange={(e) => setDialog({ ...dialog, endpoint: e.target.value })}
-                    placeholder={dialog.impl === 'codex' ? 'https://your-mirror.example' : 'https://api.anthropic.com 或镜像'}
+                    placeholder={dialog.impl === 'codex' ? 'https://your-mirror.example' : t('workers.connectionModal.endpointPlaceholderAnthropic')}
                   />
                   <Input
-                    label="访问密钥"
+                    label={t('workers.connectionModal.apiKeyLabel')}
                     type="password"
                     value={dialog.apiKey}
                     onChange={(e) => setDialog({ ...dialog, apiKey: e.target.value })}
                   />
                   <Input
-                    label="模型 ID"
+                    label={t('workers.connectionModal.modelIdLabel')}
                     value={dialog.modelId}
                     onChange={(e) => setDialog({ ...dialog, modelId: e.target.value })}
                     placeholder={dialog.impl === 'codex' ? 'gpt-5.6' : 'claude-sonnet-4-6'}
@@ -524,7 +525,7 @@ export const WorkersPage: React.FC = () => {
                 </>
               )}
               {dialog.method === 'existing_host' && (
-                <p className="worker-config__host-note">使用宿主机已有的 CLI 配置；CRABOT 不保存登录凭证。</p>
+                <p className="worker-config__host-note">{t('workers.connectionModal.existingHostNote')}</p>
               )}
             </div>
           )}
@@ -532,10 +533,10 @@ export const WorkersPage: React.FC = () => {
         <Modal
           open={!systemMode && verifyImpl !== null}
           onClose={() => setVerifyImpl(null)}
-          title={verifyImpl ? `验证 ${IMPL_LABEL[verifyImpl]}` : ''}
+          title={verifyImpl ? t('workers.verifyModal.title', { label: implLabel(verifyImpl) }) : ''}
           footer={(
             <>
-              <Button variant="secondary" disabled={busy} onClick={() => setVerifyImpl(null)}>取消</Button>
+              <Button variant="secondary" disabled={busy} onClick={() => setVerifyImpl(null)}>{t('workers.actions.cancel')}</Button>
               <Button
                 disabled={busy || verifyImpl === null}
                 onClick={() => {
@@ -544,12 +545,12 @@ export const WorkersPage: React.FC = () => {
                   setVerifyImpl(null)
                   void runVerification(impl)
                 }}
-              >开始验证</Button>
+              >{t('workers.actions.startVerify')}</Button>
             </>
           )}
         >
           <p className="worker-config__verify-note">
-            将在隔离临时目录中执行一次最小真实调用，可能消耗额度或产生费用。验证完成后会更新此实现的体检状态。
+            {t('workers.verifyModal.body')}
           </p>
         </Modal>
       </div>

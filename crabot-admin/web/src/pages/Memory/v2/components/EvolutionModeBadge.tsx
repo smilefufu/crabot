@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import type { EvolutionMode } from '../../../../services/memoryV2'
 
 export interface EvolutionModeBadgeProps {
@@ -13,19 +14,16 @@ const MODE_CLASS: Record<EvolutionMode, string> = {
   'repair-only': 'mem-evo-badge--repair',
 }
 
-const LABEL: Record<EvolutionMode, string> = {
-  balanced: '平衡',
-  innovate: '偏创新',
-  harden: '偏稳固',
-  'repair-only': '仅修复',
-}
+export const EvolutionModeBadge: React.FC<EvolutionModeBadgeProps> = ({ mode, onClick }) => {
+  const { t } = useTranslation('memory')
 
-export const EvolutionModeBadge: React.FC<EvolutionModeBadgeProps> = ({ mode, onClick }) => (
-  <button
-    type="button"
-    onClick={onClick}
-    className={`mem-evo-badge ${MODE_CLASS[mode]}`}
-  >
-    演化模式：{LABEL[mode]}
-  </button>
-)
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`mem-evo-badge ${MODE_CLASS[mode]}`}
+    >
+      {t('evolution.badge', { mode: t(`evolution.modes.${mode}.label`) })}
+    </button>
+  )
+}

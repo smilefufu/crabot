@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { ToastProvider } from './contexts/ToastContext'
@@ -45,10 +46,11 @@ import { DesktopPermissions } from './pages/DesktopPermissions'
 import { Workspaces } from './pages/Workspaces'
 
 const PrivateRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { t } = useTranslation('common')
   const { isAuthenticated, isTemp } = useAuth()
   const location = useLocation()
   if (!isAuthenticated) return <Navigate to="/login" replace />
-  if (isTemp === null) return <div style={{ padding: 24 }}>加载中...</div>
+  if (isTemp === null) return <div style={{ padding: 24 }}>{t('loading')}</div>
   if (isTemp === true && location.pathname !== '/setup-password') {
     return <Navigate to="/setup-password" replace />
   }

@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import type { MemoryType } from '../../../../services/memoryV2'
 
 export interface TypeChipsProps {
@@ -6,29 +7,28 @@ export interface TypeChipsProps {
   onChange: (v: MemoryType | null) => void
 }
 
-const OPTIONS: Array<{ value: MemoryType | null; label: string }> = [
-  { value: 'fact', label: '事实' },
-  { value: 'lesson', label: '经验' },
-  { value: 'concept', label: '概念' },
-  { value: null, label: '全部' },
-]
+const TYPE_VALUES: Array<MemoryType | null> = ['fact', 'lesson', 'concept', null]
 
-export const TypeChips: React.FC<TypeChipsProps> = ({ value, onChange }) => (
-  <div className="mem-filter-row">
-    <span className="mem-filter-row__label">类型</span>
-    {OPTIONS.map(opt => {
-      const active = opt.value === value
-      return (
-        <button
-          key={opt.label}
-          type="button"
-          aria-pressed={active}
-          onClick={() => onChange(opt.value)}
-          className={'mem-chip' + (active ? ' mem-chip--active' : '')}
-        >
-          {opt.label}
-        </button>
-      )
-    })}
-  </div>
-)
+export const TypeChips: React.FC<TypeChipsProps> = ({ value, onChange }) => {
+  const { t } = useTranslation('memory')
+
+  return (
+    <div className="mem-filter-row">
+      <span className="mem-filter-row__label">{t('form.type')}</span>
+      {TYPE_VALUES.map(typeValue => {
+        const active = typeValue === value
+        return (
+          <button
+            key={typeValue ?? 'all'}
+            type="button"
+            aria-pressed={active}
+            onClick={() => onChange(typeValue)}
+            className={'mem-chip' + (active ? ' mem-chip--active' : '')}
+          >
+            {typeValue ? t(`types.${typeValue}`) : t('common.all')}
+          </button>
+        )
+      })}
+    </div>
+  )
+}

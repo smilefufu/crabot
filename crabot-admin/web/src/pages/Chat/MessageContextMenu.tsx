@@ -6,6 +6,7 @@
  * - 点击任意菜单项后自动关闭（各自回调 + onClose）
  */
 import React, { useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 
 interface MessageContextMenuProps {
   x: number
@@ -24,6 +25,7 @@ export const MessageContextMenu: React.FC<MessageContextMenuProps> = ({
   onDelete,
   onClose,
 }) => {
+  const { t } = useTranslation('chat')
   const menuRef = useRef<HTMLDivElement>(null)
 
   // 钳制：防止菜单飞出视口右/下边缘（宽度约 110px，高度约 108px）
@@ -87,7 +89,7 @@ export const MessageContextMenu: React.FC<MessageContextMenuProps> = ({
           onClose()
         }}
       >
-        引用
+        {t('contextMenu.quote')}
       </div>
       <div
         style={menuItemStyle}
@@ -99,7 +101,7 @@ export const MessageContextMenu: React.FC<MessageContextMenuProps> = ({
           onClose()
         }}
       >
-        复制
+        {t('contextMenu.copy')}
       </div>
       <div
         style={{
@@ -114,7 +116,7 @@ export const MessageContextMenu: React.FC<MessageContextMenuProps> = ({
           onClose()
         }}
       >
-        删除
+        {t('contextMenu.delete')}
       </div>
     </div>
   )

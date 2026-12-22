@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Button } from '../../../../components/Common/Button'
 import { Modal } from '../../../../components/Common/Modal'
 import {
@@ -13,19 +14,20 @@ interface HistoricalInboxCleanupDialogProps {
   onMigrated: (result: HistoricalInboxMigrationResult) => void | Promise<void>
 }
 
-const TYPE_LABELS = { fact: '事实', lesson: '经验', concept: '概念' } as const
-const AGE_LABELS = {
-  within_30_days: '30 天内',
-  days_31_to_90: '31-90 天',
-  days_91_to_365: '91-365 天',
-  over_365_days: '超过 365 天',
-} as const
+const TYPE_KEYS = ['fact', 'lesson', 'concept'] as const
+const AGE_KEYS = [
+  'within_30_days',
+  'days_31_to_90',
+  'days_91_to_365',
+  'over_365_days',
+] as const
 
 export const HistoricalInboxCleanupDialog: React.FC<HistoricalInboxCleanupDialogProps> = ({
   open,
   onClose,
   onMigrated,
 }) => {
+  const { t } = useTranslation('memory')
   const [preview, setPreview] = useState<HistoricalInboxPreview | null>(null)
   const [confirmed, setConfirmed] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -40,9 +42,9 @@ export const HistoricalInboxCleanupDialog: React.FC<HistoricalInboxCleanupDialog
     setLoading(true)
     memoryV2Service.previewHistoricalInbox()
       .then(setPreview)
-      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : '预览加载失败'))
+      .catch((reason: unknown) => setError(reason instanceof Error ? reason.message : t('historyCleanup.previewFailed')))
       .finally(() => setLoading(false))
-  }, [open])
+  }, [open, t])
 
   async function migrateNextBatch() {
     if (!confirmed || !preview || preview.estimated_move_count === 0) return
@@ -55,7 +57,7 @@ export const HistoricalInboxCleanupDialog: React.FC<HistoricalInboxCleanupDialog
       setConfirmed(false)
       await onMigrated(result)
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : '迁移失败')
+      setError(reason instanceof Error ? reason.message : t('historyCleanup.migrateFailed'))
     } finally {
       setLoading(false)
     }
@@ -65,44 +67,44 @@ export const HistoricalInboxCleanupDialog: React.FC<HistoricalInboxCleanupDialog
     <Modal
       open={open}
       onClose={loading ? () => {} : onClose}
-      title="清理历史 inbox"
-      description="仅处理新生命周期启用前的历史候选，不读取或改写正文。"
+      title={t('historyCleanup.title')}
+      description={t('historyCleanup.description')}
       size="md"
       dismissOnBackdrop={!loading}
       dismissOnEscape={!loading}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={loading}>关闭</Button>
+          <Button variant="secondary" onClick={onClose} disabled={loading}>{t('common.close')}</Button>
           <Button
             variant="danger"
             onClick={() => { void migrateNextBatch() }}
             disabled={loading || !confirmed || !preview || preview.estimated_move_count === 0}
           >
-            {loading ? '处理中…' : '迁移下一批（最多 200 条）'}
+            {loading ? t('historyCleanup.processing') : t('historyCleanup.migrateNextBatch')}
           </Button>
         </>
       }
     >
-      {loading && !preview ? <div className="mem-history__loading">正在生成预览…</div> : null}
+      {loading && !preview ? <div className="mem-history__loading">{t('historyCleanup.generatingPreview')}</div> : null}
       {error ? <div className="mem-history__error" role="alert">{error}</div> : null}
       {preview ? (
         <div className="mem-history">
           <div className="mem-history__summary">
-            <span>预计迁移</span>
+            <span>{t('historyCleanup.estimatedPrefix')}</span>
             <strong>{preview.estimated_move_count}</strong>
-            <span>条历史候选</span>
+            <span>{t('historyCleanup.estimatedSuffix')}</span>
           </div>
-          <div className="mem-history__grid" aria-label="历史 inbox 预览">
+          <div className="mem-history__grid" aria-label={t('historyCleanup.previewAria')}>
             <div>
-              <h4>按类型</h4>
-              {Object.entries(TYPE_LABELS).map(([key, label]) => (
-                <p key={key}><span>{label}</span><strong>{preview.by_type[key as keyof typeof TYPE_LABELS]}</strong></p>
+              <h4>{t('historyCleanup.byType')}</h4>
+              {TYPE_KEYS.map((key) => (
+                <p key={key}><span>{t(`types.${key}`)}</span><strong>{preview.by_type[key]}</strong></p>
               ))}
             </div>
             <div>
-              <h4>按年龄</h4>
-              {Object.entries(AGE_LABELS).map(([key, label]) => (
-                <p key={key}><span>{label}</span><strong>{preview.by_age[key as keyof typeof AGE_LABELS]}</strong></p>
+              <h4>{t('historyCleanup.byAge')}</h4>
+              {AGE_KEYS.map((key) => (
+                <p key={key}><span>{t(`historyCleanup.ages.${key}`)}</span><strong>{preview.by_age[key]}</strong></p>
               ))}
             </div>
           </div>
@@ -114,13 +116,13 @@ export const HistoricalInboxCleanupDialog: React.FC<HistoricalInboxCleanupDialog
                 disabled={loading}
                 onChange={(event) => setConfirmed(event.target.checked)}
               />
-              <span>我确认将下一批候选移入回收站，并从本次迁移起保留 30 天恢复窗口。</span>
+              <span>{t('historyCleanup.confirmCheckbox')}</span>
             </label>
-          ) : <p className="mem-history__empty">没有可迁移的历史 inbox。</p>}
+          ) : <p className="mem-history__empty">{t('historyCleanup.empty')}</p>}
           {lastResult ? (
             <div className="mem-history__result">
-              本批已迁移 {lastResult.moved} 条，剩余 {lastResult.remaining} 条。
-              {lastResult.failed.length > 0 ? ` ${lastResult.failed.length} 条未迁移。` : ''}
+              {t('historyCleanup.resultSummary', { moved: lastResult.moved, remaining: lastResult.remaining })}
+              {lastResult.failed.length > 0 ? t('historyCleanup.resultFailed', { count: lastResult.failed.length }) : ''}
             </div>
           ) : null}
         </div>

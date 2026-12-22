@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react'
 import { Link } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { computerUseService, desktopStatusText, type ComputerUseSetupStatus } from '../../services/computerUse'
 import { mcpService } from '../../services/mcp'
 import { MainLayout } from '../../components/Layout/MainLayout'
@@ -31,15 +32,8 @@ const EMPTY_FORM: FormData = {
 
 type CreateTab = 'manual' | 'json'
 
-const INSTALL_METHODS = [
-  { value: '', label: '未指定' },
-  { value: 'npm', label: 'npm' },
-  { value: 'pip', label: 'pip' },
-  { value: 'binary', label: 'binary' },
-  { value: 'local', label: 'local' },
-]
-
 export const MCPServerList: React.FC = () => {
+  const { t } = useTranslation('agents')
   const toast = useToast()
   const [servers, setServers] = useState<MCPServerRegistryEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -66,7 +60,7 @@ export const MCPServerList: React.FC = () => {
       setPausedServers(callStatus?.paused_server_ids ?? null)
       if (next.some(server => server.name === 'computer-use')) setDesktop(await computerUseService.status().catch(() => null))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载失败')
+      toast.error(err instanceof Error ? err.message : t('mcp.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -97,7 +91,7 @@ export const MCPServerList: React.FC = () => {
 
   const handleSave = async () => {
     if (!form.name.trim() || !form.command.trim()) {
-      toast.error('名称和命令不能为空')
+      toast.error(t('mcp.nameAndCommandRequired'))
       return
     }
     setSaving(true)
@@ -113,15 +107,15 @@ export const MCPServerList: React.FC = () => {
       }
       if (editingId) {
         await mcpService.update(editingId, payload)
-        toast.success('已更新')
+        toast.success(t('mcp.updated'))
       } else {
         await mcpService.create(payload)
-        toast.success('已创建')
+        toast.success(t('mcp.created'))
       }
       setShowForm(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('mcp.saveFailed'))
     } finally {
       setSaving(false)
     }
@@ -139,18 +133,18 @@ export const MCPServerList: React.FC = () => {
         const parts = parsed.command.split(/[\s/\\]/)
         preview.push({ name: parts[parts.length - 1] || 'mcp-server', command: parsed.command })
       } else {
-        toast.error('无法识别的 JSON 格式')
+        toast.error(t('mcp.unrecognizedJson'))
         return
       }
       setJsonParsed(preview)
     } catch {
-      toast.error('JSON 解析失败，请检查格式')
+      toast.error(t('mcp.invalidJson'))
     }
   }
 
   const handleImportJson = async () => {
     if (!jsonInput.trim()) {
-      toast.error('请粘贴 JSON 内容')
+      toast.error(t('mcp.pasteJsonPrompt'))
       return
     }
     if (!jsonParsed) {
@@ -158,17 +152,17 @@ export const MCPServerList: React.FC = () => {
       return
     }
     const commandList = jsonParsed.map(p => `• ${p.name}: ${p.command}`).join('\n')
-    if (!confirm(`即将注册以下 MCP Server（启用后会作为子进程执行）：\n\n${commandList}\n\n请确认命令来源可信。`)) return
+    if (!confirm(t('mcp.confirmImportJson', { list: commandList }))) return
     setSaving(true)
     try {
       const result = await mcpService.importFromJson(jsonInput)
-      toast.success(`成功导入 ${result.count} 个 MCP Server`)
+      toast.success(t('mcp.importedCount', { count: result.count }))
       setShowForm(false)
       setJsonInput('')
       setJsonParsed(null)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导入失败')
+      toast.error(err instanceof Error ? err.message : t('mcp.importFailed'))
     } finally {
       setSaving(false)
     }
@@ -176,45 +170,45 @@ export const MCPServerList: React.FC = () => {
 
   const handleToggle = async (s: MCPServerRegistryEntry) => {
     if (!s.can_disable && s.enabled) {
-      toast.error('此 MCP Server 不允许禁用')
+      toast.error(t('mcp.cannotDisable'))
       return
     }
     try {
       await mcpService.update(s.id, { enabled: !s.enabled })
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败')
+      toast.error(err instanceof Error ? err.message : t('mcp.actionFailed'))
     }
   }
 
   const handleDelete = async (s: MCPServerRegistryEntry) => {
     if (s.is_builtin) {
-      toast.error('内置 MCP Server 不可删除')
+      toast.error(t('mcp.cannotDeleteBuiltin'))
       return
     }
-    if (!confirm(`确定删除 "${s.name}"？`)) return
+    if (!confirm(t('mcp.confirmDelete', { name: s.name }))) return
     try {
       await mcpService.delete(s.id)
-      toast.success('已删除')
+      toast.success(t('mcp.deleted'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('mcp.deleteFailed'))
     }
   }
 
   const reconnect = async (server: MCPServerRegistryEntry) => {
-    if (reconnectingId || !window.confirm(`重新连接 ${server.name} 会中断此服务正在处理的调用，原任务结果可能需要手动核对。继续吗？`)) return
+    if (reconnectingId || !window.confirm(t('mcp.confirmReconnect', { name: server.name }))) return
     setReconnectingId(server.id)
     try {
       const result = await mcpService.restart(server.id)
       if (result.restarted && result.status === 'connected') {
-        toast.success('已重新连接，可以发起新的工具调用')
+        toast.success(t('mcp.reconnected'))
         await load()
       } else {
-        toast.error(result.error ?? '重新连接失败，请检查此服务后重试')
+        toast.error(result.error ?? t('mcp.reconnectFailed'))
       }
     } catch {
-      toast.error('暂未能确认重新连接成功，请刷新状态后再试')
+      toast.error(t('mcp.reconnectUnconfirmed'))
     } finally {
       setReconnectingId(null)
     }
@@ -222,25 +216,33 @@ export const MCPServerList: React.FC = () => {
 
   if (loading) return <MainLayout><Loading /></MainLayout>
 
+  const installMethods = [
+    { value: '', label: t('mcp.installMethodUnspecified') },
+    { value: 'npm', label: 'npm' },
+    { value: 'pip', label: 'pip' },
+    { value: 'binary', label: 'binary' },
+    { value: 'local', label: 'local' },
+  ]
+
   return (
     <MainLayout>
       <header className="page-header">
-        <h1 className="page-header__title">工具与应用</h1>
+        <h1 className="page-header__title">{t('mcp.title')}</h1>
         <div className="page-header__actions">
-          <Button variant="secondary" disabled={reconnectingId !== null} onClick={() => void load()}>刷新状态</Button>
-          <Button variant="primary" onClick={openCreate}>添加 MCP Server</Button>
+          <Button variant="secondary" disabled={reconnectingId !== null} onClick={() => void load()}>{t('mcp.refreshStatus')}</Button>
+          <Button variant="primary" onClick={openCreate}>{t('mcp.addServer')}</Button>
         </div>
       </header>
 
       {pausedServers === null && servers.length > 0 && (
-        <p className="mcp-row__desc" role="status">暂未取得工具调用状态，可刷新核验。</p>
+        <p className="mcp-row__desc" role="status">{t('mcp.callStatusUnavailable')}</p>
       )}
 
       {showForm && (
         <div className="mcp-form-wrapper">
           <Card>
             <h3 className="mcp-form__title">
-              {editingId ? '编辑 MCP Server' : '添加 MCP Server'}
+              {editingId ? t('mcp.editServer') : t('mcp.addServer')}
             </h3>
 
             {!editingId && (
@@ -251,64 +253,64 @@ export const MCPServerList: React.FC = () => {
                   aria-selected={createTab === 'manual'}
                   className={`tabs-strip__tab${createTab === 'manual' ? ' tabs-strip__tab--active' : ''}`}
                   onClick={() => setCreateTab('manual')}
-                >手动填写</button>
+                >{t('mcp.form.tabManual')}</button>
                 <button
                   type="button"
                   role="tab"
                   aria-selected={createTab === 'json'}
                   className={`tabs-strip__tab${createTab === 'json' ? ' tabs-strip__tab--active' : ''}`}
                   onClick={() => setCreateTab('json')}
-                >粘贴 JSON</button>
+                >{t('mcp.form.tabJson')}</button>
               </div>
             )}
 
             {createTab === 'manual' && (
               <div className="mcp-form__grid">
                 <Input
-                  label="名称 *"
+                  label={t('mcp.form.name')}
                   value={form.name}
                   onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))}
                   placeholder="e.g. filesystem"
                 />
                 <Input
-                  label="命令 *"
+                  label={t('mcp.form.command')}
                   value={form.command}
                   onChange={(e) => setForm((f) => ({ ...f, command: e.target.value }))}
                   placeholder="e.g. npx @modelcontextprotocol/server-filesystem"
                 />
                 <Input
-                  label="参数（空格分隔）"
+                  label={t('mcp.form.args')}
                   value={form.args}
                   onChange={(e) => setForm((f) => ({ ...f, args: e.target.value }))}
                   placeholder="e.g. /path/to/dir"
                 />
                 <Input
-                  label="描述"
+                  label={t('mcp.form.description')}
                   value={form.description}
                   onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))}
                 />
                 <Select
-                  label="运行环境"
+                  label={t('mcp.form.runtime')}
                   value={form.managed_runtime}
                   onChange={(e) => setForm((f) => ({ ...f, managed_runtime: e.target.value as FormData['managed_runtime'] }))}
                   options={[
-                    ...(!editingId ? [{ value: 'auto', label: '自动选择（内置发行的 npx/uvx 默认由 CRABOT 管理）' }] : []),
-                    { value: 'node', label: 'CRABOT 管理 · Node' },
-                    { value: 'python', label: 'CRABOT 管理 · Python' },
-                    { value: 'custom', label: '自定义环境（保留原命令和包来源）' },
+                    ...(!editingId ? [{ value: 'auto', label: t('mcp.form.runtimeAuto') }] : []),
+                    { value: 'node', label: t('mcp.form.runtimeNode') },
+                    { value: 'python', label: t('mcp.form.runtimePython') },
+                    { value: 'custom', label: t('mcp.form.runtimeCustom') },
                   ]}
                 />
                 <Select
-                  label="安装方式"
+                  label={t('mcp.form.installMethod')}
                   value={form.install_method ?? ''}
                   onChange={(e) => setForm((f) => ({ ...f, install_method: e.target.value as FormData['install_method'] }))}
-                  options={INSTALL_METHODS}
+                  options={installMethods}
                 />
                 <div className="mcp-form__actions">
                   <Button variant="primary" onClick={handleSave} disabled={saving}>
-                    {saving ? '保存中…' : '保存'}
+                    {saving ? t('mcp.form.saving') : t('mcp.form.save')}
                   </Button>
-                  <Button variant="secondary" onClick={() => setShowForm(false)}>取消</Button>
+                  <Button variant="secondary" onClick={() => setShowForm(false)}>{t('mcp.form.cancel')}</Button>
                 </div>
               </div>
             )}
@@ -317,7 +319,7 @@ export const MCPServerList: React.FC = () => {
               <div className="mcp-form__grid">
                 <div className="form-group">
                   <label className="form-label" htmlFor="mcp-json-input">
-                    粘贴 Claude Desktop 格式 JSON（mcpServers 格式或单 server 格式）
+                    {t('mcp.form.jsonLabel')}
                   </label>
                   <textarea
                     id="mcp-json-input"
@@ -331,21 +333,21 @@ export const MCPServerList: React.FC = () => {
                 {jsonParsed && (
                   <div className="mcp-form__preview" role="status">
                     <div className="mcp-form__preview-title">
-                      解析结果（{jsonParsed.length} 个 Server）：
+                      {t('mcp.form.jsonPreviewTitle', { count: jsonParsed.length })}
                     </div>
                     {jsonParsed.map((p, i) => (
                       <div key={i} className="mcp-form__preview-row">
-                        • {p.name}：<code>{p.command}</code>
+                        • {p.name}: <code>{p.command}</code>
                       </div>
                     ))}
                   </div>
                 )}
                 <div className="mcp-form__actions">
-                  <Button variant="secondary" onClick={handleParseJson}>解析预览</Button>
+                  <Button variant="secondary" onClick={handleParseJson}>{t('mcp.form.parsePreview')}</Button>
                   <Button variant="primary" onClick={handleImportJson} disabled={saving}>
-                    {saving ? '导入中…' : '确认导入'}
+                    {saving ? t('mcp.form.importing') : t('mcp.form.confirmImport')}
                   </Button>
-                  <Button variant="secondary" onClick={() => setShowForm(false)}>取消</Button>
+                  <Button variant="secondary" onClick={() => setShowForm(false)}>{t('mcp.form.cancel')}</Button>
                 </div>
               </div>
             )}
@@ -355,7 +357,7 @@ export const MCPServerList: React.FC = () => {
 
       {servers.length === 0 ? (
         <Card>
-          <p className="empty-state__text">暂无 MCP Server，点击「添加」创建一个</p>
+          <p className="empty-state__text">{t('mcp.empty')}</p>
         </Card>
       ) : (
         <div className="mcp-list">
@@ -364,42 +366,42 @@ export const MCPServerList: React.FC = () => {
               <div className="mcp-row">
                 <div className="mcp-row__info">
                   <div className="mcp-row__header">
-                    <span className="mcp-row__name">{s.name === 'computer-use' && desktop?.standard ? '桌面控制' : s.name}</span>
-                    {s.is_builtin && <span className="tag tag--info">内置</span>}
-                    {s.is_essential && <span className="tag tag--primary">必要</span>}
+                    <span className="mcp-row__name">{s.name === 'computer-use' && desktop?.standard ? t('mcp.computerUseName') : s.name}</span>
+                    {s.is_builtin && <span className="tag tag--info">{t('mcp.badgeBuiltin')}</span>}
+                    {s.is_essential && <span className="tag tag--primary">{t('mcp.badgeEssential')}</span>}
                     <span className={`tag ${s.enabled ? 'tag--success' : ''}`}>
-                      {s.enabled ? '已启用' : '已禁用'}
+                      {s.enabled ? t('mcp.statusEnabled') : t('mcp.statusDisabled')}
                     </span>
                   </div>
                   <div className="mcp-row__cmd">
-                    {s.managed_runtime ? `CRABOT 管理 ${s.managed_runtime} · ` : s.is_builtin ? '内置工具 · ' : '自定义环境 · '}{s.name === 'computer-use' && desktop?.standard ? 'computer-use · ' : ''}{s.command}{s.args?.length ? ' ' + s.args.join(' ') : ''}
+                    {s.managed_runtime ? t('mcp.cmdPrefixManaged', { runtime: s.managed_runtime }) : s.is_builtin ? t('mcp.cmdPrefixBuiltin') : t('mcp.cmdPrefixCustom')}{s.name === 'computer-use' && desktop?.standard ? 'computer-use · ' : ''}{s.command}{s.args?.length ? ' ' + s.args.join(' ') : ''}
                   </div>
                   {s.name === 'computer-use' && desktop && (
-                    <p className="mcp-row__desc">桌面控制：{desktopStatusText(desktop)} · <Link to="/settings#computer-use">设置桌面控制</Link></p>
+                    <p className="mcp-row__desc">{t('mcp.computerUseStatus', { status: desktopStatusText(desktop) })}<Link to="/settings#computer-use">{t('mcp.setupComputerUseLink')}</Link></p>
                   )}
                   {s.description && (
                     <div className="mcp-row__desc">{s.description}</div>
                   )}
                   {s.enabled && pausedServers?.includes(s.id) && (
-                    <p className="mcp-row__desc" role="status">原调用是否结束尚未确认，已暂停此服务的新调用。</p>
+                    <p className="mcp-row__desc" role="status">{t('mcp.pausedNotice')}</p>
                   )}
                 </div>
                 <div className="mcp-row__actions">
                   {s.enabled && pausedServers?.includes(s.id) && (
                     <Button variant="secondary" size="sm" aria-busy={reconnectingId === s.id}
                       disabled={reconnectingId !== null} onClick={() => void reconnect(s)}>
-                      {reconnectingId === s.id ? '正在重新连接…' : '重新连接'}
+                      {reconnectingId === s.id ? t('mcp.reconnecting') : t('mcp.reconnect')}
                     </Button>
                   )}
                   {s.can_disable && (
                     <Button variant="secondary" size="sm" onClick={() => handleToggle(s)}>
-                      {s.enabled ? '禁用' : '启用'}
+                      {s.enabled ? t('mcp.disable') : t('mcp.enable')}
                     </Button>
                   )}
                   {!s.is_builtin && (
                     <>
-                      <Button variant="secondary" size="sm" onClick={() => openEdit(s)}>编辑</Button>
-                      <Button variant="danger" size="sm" onClick={() => handleDelete(s)}>删除</Button>
+                      <Button variant="secondary" size="sm" onClick={() => openEdit(s)}>{t('mcp.edit')}</Button>
+                      <Button variant="danger" size="sm" onClick={() => handleDelete(s)}>{t('mcp.delete')}</Button>
                     </>
                   )}
                 </div>

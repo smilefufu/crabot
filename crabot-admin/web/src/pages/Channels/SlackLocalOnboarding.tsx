@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Button } from '../../components/Common/Button'
@@ -8,6 +9,7 @@ const IMPLEMENTATION = 'channel-slack', METHOD = 'local-cli'
 type Phase = 'idle' | 'starting' | 'waiting' | 'submitting' | 'configuring' | 'creating' | 'finish_error' | 'created' | 'error'
 type Identity = { platform_user_id: string; platform_display_name?: string }
 export function SlackLocalOnboarding() {
+  const { t } = useTranslation('channels')
   const navigate = useNavigate()
   const [name, setName] = useState('')
   const [phase, setPhase] = useState<Phase>('idle')
@@ -42,7 +44,7 @@ export function SlackLocalOnboarding() {
       if (Date.now() >= begin.expires_at!) {
         connection.current?.close()
         if (session.current) void channelService.onboardCancel(IMPLEMENTATION, METHOD, session.current).catch(() => {})
-        setError('授权命令已过期，请重新开始')
+        setError(t('slackLocal.commandExpired'))
         setPhase('error')
       }
     }
@@ -78,7 +80,7 @@ export function SlackLocalOnboarding() {
       setPhase('created')
     } catch (value) {
       if (!active.current || generation.current !== current) return
-      setError(value instanceof Error ? value.message : '实例创建失败')
+      setError(value instanceof Error ? value.message : t('slackLocal.createFailed'))
       setPhase('finish_error')
     } finally { finishing.current = false }
   }
@@ -92,13 +94,13 @@ export function SlackLocalOnboarding() {
       generation.current++
       connection.current?.close()
       setCode('')
-      setError(value.message ?? (value.code === 'expired_token' ? '授权已过期，请重新开始' : '本轮授权未完成，请重新开始'))
+      setError(value.message ?? (value.code === 'expired_token' ? t('slackLocal.authExpired') : t('slackLocal.authIncomplete')))
       setPhase('error')
     }
   }
   async function start() {
     const instanceName = name.normalize('NFC')
-    if (!/^[\p{Script=Han}A-Za-z0-9-]{2,50}$/u.test(instanceName)) { setError('名称可用中文、大小写英文字母、数字和连字符，2–50 字符'); return }
+    if (!/^[\p{Script=Han}A-Za-z0-9-]{2,50}$/u.test(instanceName)) { setError(t('slackLocal.nameInvalid')); return }
     const current = ++generation.current
     setName(instanceName); setError(''); setCopied(false); setCode(''); setPhase('starting')
     try {
@@ -112,7 +114,7 @@ export function SlackLocalOnboarding() {
       connection.current = channelService.onboardPoll(IMPLEMENTATION, METHOD, result.session_id, value => event(result.session_id, instanceName, current, value))
     } catch (value) {
       if (!active.current || current !== generation.current) return
-      setError(value instanceof Error ? value.message : '准备授权失败'); setPhase('error')
+      setError(value instanceof Error ? value.message : t('slackLocal.prepareFailed')); setPhase('error')
     }
   }
   async function copyCommand() {
@@ -125,7 +127,7 @@ export function SlackLocalOnboarding() {
       if (!active.current || current !== generation.current) return
       commandField.current?.focus()
       commandField.current?.select()
-      setError('自动复制未完成，已选中纯文本命令；请按 ⌘C / Ctrl+C 后粘贴到 Slack。')
+      setError(t('slackLocal.copyFallback'))
     }
   }
   async function submit() {
@@ -137,7 +139,7 @@ export function SlackLocalOnboarding() {
       if (active.current && current === generation.current) { setCode(''); setPhase(value => value === 'submitting' ? 'configuring' : value) }
     } catch (value) {
       if (!active.current || current !== generation.current) return
-      setError(value instanceof Error ? value.message : '提交未确认，请等待当前授权结果或取消后重新开始')
+      setError(value instanceof Error ? value.message : t('slackLocal.submitUnconfirmed'))
       const failure = value as { status?: number; body?: { code?: string } }
       setPhase(previous => {
         if (previous !== 'submitting') return previous
@@ -159,45 +161,45 @@ export function SlackLocalOnboarding() {
   }
   const busy = ['starting', 'submitting', 'configuring', 'creating'].includes(phase)
   return <MainLayout><div style={{ maxWidth: 720, margin: '0 auto', padding: '1.5rem 2rem' }}>
-    <h1>Slack · 本地授权</h1>
+    <h1>{t('slackLocal.title')}</h1>
     {error && <p role="alert" className="error-message">{error}</p>}
     {phase === 'idle' && <>
-      <p>CRABOT 会在你的 workspace 创建和配置一个自己的 Slack App，保持本地直连。授权包含 App 管理能力，CLI 只在接入时运行。</p>
-      <label htmlFor="slack-instance-name">协作入口名称</label>
-      <input id="slack-instance-name" className="input" value={name} onChange={e => setName(e.target.value)} placeholder="如：slack-bot" />
-      <p>App 和 Bot 使用此协作入口名称，Slack CLI 会添加 (local) 后缀；协作入口名称最多 27 个字符。</p>
-      <p>你只需在 Slack 确认一次授权，并填回验证码；完成后将自动认主，无需手工配置 Bot 或填写 Token。</p>
-      <Button onClick={start} disabled={!name.trim()}>开始授权</Button>
+      <p>{t('slackLocal.intro')}</p>
+      <label htmlFor="slack-instance-name">{t('slackLocal.nameLabel')}</label>
+      <input id="slack-instance-name" className="input" value={name} onChange={e => setName(e.target.value)} placeholder={t('slackLocal.namePlaceholder')} />
+      <p>{t('slackLocal.nameHint')}</p>
+      <p>{t('slackLocal.autoClaimHint')}</p>
+      <Button onClick={start} disabled={!name.trim()}>{t('slackLocal.start')}</Button>
     </>}
     {phase === 'waiting' && <>
-      <ol><li>复制以下一次性命令，建议在目标 Slack 工作区与自己的私聊中发送；任意私聊或群聊也可以。</li><li>在 Slack 弹窗中确认权限。</li><li>将 Slack 给出的验证码填回下方。</li></ol>
-      <p>这一步只授权 Slack CLI 管理应用，不会将新 Bot 加入发送命令的群。配置完成后，请在要使用的群中添加此 Bot。</p>
-      <label htmlFor="slack-authorization-command">一次性授权命令</label>
+      <ol><li>{t('slackLocal.step1')}</li><li>{t('slackLocal.step2')}</li><li>{t('slackLocal.step3')}</li></ol>
+      <p>{t('slackLocal.stepNote')}</p>
+      <label htmlFor="slack-authorization-command">{t('slackLocal.commandLabel')}</label>
       <textarea id="slack-authorization-command" ref={commandField} className="input" rows={3} readOnly spellCheck={false}
         value={begin?.authorization_command ?? ''} onFocus={event => event.currentTarget.select()}
         onCopy={event => { event.clipboardData.setData('text/plain', event.currentTarget.value); event.preventDefault() }} />
-      <Button variant="secondary" onClick={() => { void copyCommand() }}>复制授权命令</Button>
-      {copied && <p role="status">已复制纯文本命令</p>}
-      {remaining !== undefined && <p>本轮等待时间：{remaining} 秒；平台票据也可能提前失效。</p>}
-      <label htmlFor="slack-challenge">一次性验证码</label>
+      <Button variant="secondary" onClick={() => { void copyCommand() }}>{t('slackLocal.copyButton')}</Button>
+      {copied && <p role="status">{t('slackLocal.copied')}</p>}
+      {remaining !== undefined && <p>{t('slackLocal.remaining', { seconds: remaining })}</p>}
+      <label htmlFor="slack-challenge">{t('slackLocal.codeLabel')}</label>
       <input id="slack-challenge" className="input" autoComplete="off" spellCheck={false} value={code} onChange={e => setCode(e.target.value)} />
-      <Button onClick={submit} disabled={!code.trim()}>确认并配置 App</Button>
+      <Button onClick={submit} disabled={!code.trim()}>{t('slackLocal.confirmAndConfigure')}</Button>
     </>}
-    {busy && <p role="status">{phase === 'starting' ? '正在准备本地授权工具…' : phase === 'creating' ? 'App 已配置，正在保存并创建协作入口…' : '正在确认授权并配置 App，请稍候…'}</p>}
-    {phase === 'finish_error' && <><p>App 已配置。重试完成会继续使用本次结果，请勿重复授权。</p><Button onClick={() => { if (session.current) void finish(session.current, name, generation.current) }}>重试完成创建</Button></>}
-    {phase === 'error' && <><p>若 Slack App 已创建，请先在 <a href="https://api.slack.com/apps" target="_blank" rel="noreferrer">Slack App 后台</a> 核对。取消不会自动删除 App。</p><Button onClick={cancel}>重新开始授权</Button></>}
-    {phase !== 'idle' && phase !== 'created' && phase !== 'error' && <Button variant="secondary" disabled={phase === 'creating'} onClick={cancel}>取消本轮授权</Button>}
+    {busy && <p role="status">{phase === 'starting' ? t('slackLocal.busyStarting') : phase === 'creating' ? t('slackLocal.busyCreating') : t('slackLocal.busyConfiguring')}</p>}
+    {phase === 'finish_error' && <><p>{t('slackLocal.finishErrorHint')}</p><Button onClick={() => { if (session.current) void finish(session.current, name, generation.current) }}>{t('slackLocal.retryFinish')}</Button></>}
+    {phase === 'error' && <><p>{t('slackLocal.errorHintPrefix')}<a href="https://api.slack.com/apps" target="_blank" rel="noreferrer">{t('slackLocal.errorHintLink')}</a>{t('slackLocal.errorHintSuffix')}</p><Button onClick={cancel}>{t('slackLocal.restart')}</Button></>}
+    {phase !== 'idle' && phase !== 'created' && phase !== 'error' && <Button variant="secondary" disabled={phase === 'creating'} onClick={cancel}>{t('slackLocal.cancel')}</Button>}
     {phase === 'created' && <>
-      <p>App 已配置，协作入口 <strong>{instanceId}</strong> 已创建。</p>
-      <p role="status">{connected ? 'Slack 协作入口已连接' : '协作入口尚未确认连接，可到协作入口设置查看状态'}；真实消息收发尚未验证。</p>
-      {master ? <p>已自动认主：{master.displayName || identity?.platform_display_name || identity?.platform_user_id || '主人'}。可以直接开始聊天，无需再次关联。</p> : <>
-        <p role="alert">协作入口已创建，但自动认主未完成。可重试认主；若已有身份绑定冲突，请在「对话对象」中核对，原关联不会被覆盖。</p>
-        <Button onClick={() => { if (session.current) void finish(session.current, name, generation.current) }}>重试认主</Button>
-        <p><a href="/friends">管理对话对象</a></p>
+      <p>{t('slackLocal.createdTitlePrefix')}<strong>{instanceId}</strong>{t('slackLocal.createdTitleSuffix')}</p>
+      <p role="status">{connected ? t('slackLocal.statusConnected') : t('slackLocal.statusUnconfirmed')}{t('slackLocal.statusMessageUnverified')}</p>
+      {master ? <p>{t('slackLocal.masterClaimed', { name: master.displayName || identity?.platform_display_name || identity?.platform_user_id || t('slackLocal.masterFallbackName') })}</p> : <>
+        <p role="alert">{t('slackLocal.masterIncomplete')}</p>
+        <Button onClick={() => { if (session.current) void finish(session.current, name, generation.current) }}>{t('slackLocal.retryClaim')}</Button>
+        <p><a href="/friends">{t('slackLocal.manageDialogObjects')}</a></p>
       </>}
-      <p>可选消息测试：在 Slack 中打开此 Bot 私聊，发送一条消息。群聊请先邀请 Bot 加入，再 @Bot 发起；群聊默认仅响应 @，可在协作入口设置修改。</p>
-      <Button onClick={() => navigate(`/channels/config?selected=${encodeURIComponent(instanceId)}`)}>完成并查看协作入口</Button>
+      <p>{t('slackLocal.testHint')}</p>
+      <Button onClick={() => navigate(`/channels/config?selected=${encodeURIComponent(instanceId)}`)}>{t('slackLocal.done')}</Button>
     </>}
-    {phase === 'idle' && <p><a href="/channels/config?implementation_id=channel-slack">已有 Token？使用手动配置</a></p>}
+    {phase === 'idle' && <p><a href="/channels/config?implementation_id=channel-slack">{t('slackLocal.manualLink')}</a></p>}
   </div></MainLayout>
 }

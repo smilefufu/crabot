@@ -6,6 +6,7 @@
  * 停因、worker 自报结论、时间,而不是一个干巴巴的状态词。
  */
 
+import i18n from '../../i18n'
 import type { WorkerTaskStatus } from '../../services/agent-observability'
 
 export interface WorkerTaskEvidenceShape {
@@ -46,19 +47,26 @@ function haltReasonPhrase(reason: string | undefined, halt: NonNullable<WorkerTa
   switch (reason) {
     case 'worker_finalized': {
       const report = halt.worker_self_report
-      if (report) return `自报${report.outcome === 'failed' ? '失败' : '完成'}：${report.summary}`
-      return '自报收尾'
+      if (report) {
+        return i18n.t('tasks:workerState.halt.selfReport', {
+          outcome: i18n.t(report.outcome === 'failed' ? 'tasks:workerState.halt.selfReportFailed' : 'tasks:workerState.halt.selfReportCompleted'),
+          summary: report.summary,
+        })
+      }
+      return i18n.t('tasks:workerState.halt.selfReportFinalized')
     }
     case 'crashed':
-      return halt.detail ? `崩溃（${halt.detail}）` : '崩溃'
+      return halt.detail
+        ? i18n.t('tasks:workerState.halt.crashedDetail', { detail: halt.detail })
+        : i18n.t('tasks:workerState.halt.crashed')
     case 'pre_migration':
-      return 'v2 迁移归档'
+      return i18n.t('tasks:workerState.halt.preMigration')
     case 'unknown':
-      return halt.stop_unverified ? '停止未核验' : '原因未知'
+      return i18n.t(halt.stop_unverified ? 'tasks:workerState.halt.stopUnverified' : 'tasks:workerState.halt.unknown')
     case 'turn_end':
-      return '回合结束'
+      return i18n.t('tasks:workerState.halt.turnEnd')
     default:
-      return '原因未知'
+      return i18n.t('tasks:workerState.halt.unknown')
   }
 }
 
@@ -66,18 +74,27 @@ function haltReasonPhrase(reason: string | undefined, halt: NonNullable<WorkerTa
 export function describeWorkerTask(task: WorkerTaskEvidenceShape): WorkerStatePhrase {
   switch (task.status) {
     case 'running':
-      return { phrase: '在跑', tone: 'info' }
+      return { phrase: i18n.t('tasks:workerState.running'), tone: 'info' }
     case 'queued':
-      return { phrase: '排队中', tone: 'muted' }
+      return { phrase: i18n.t('tasks:workerState.queued'), tone: 'muted' }
     case 'closed': {
       const at = hhmm(task.closed?.at)
-      return { phrase: at ? `已关闭（${at}）` : '已关闭', tone: 'muted-strong' }
+      return {
+        phrase: at ? i18n.t('tasks:workerState.closedAt', { time: at }) : i18n.t('tasks:workerState.closed'),
+        tone: 'muted-strong',
+      }
     }
     case 'halted': {
       const halt = task.halt ?? {}
       const at = hhmm(halt.halted_at)
-      const time = at ? `，${at}` : ''
-      return { phrase: `已停止：${haltReasonPhrase(halt.halt_reason, halt)}${time}`, tone: 'warn' }
+      const time = at ? i18n.t('tasks:workerState.timeSuffix', { time: at }) : ''
+      return {
+        phrase: i18n.t('tasks:workerState.halted', {
+          reason: haltReasonPhrase(halt.halt_reason, halt),
+          time,
+        }),
+        tone: 'warn',
+      }
     }
     default:
       return { phrase: String(task.status ?? ''), tone: 'muted' }

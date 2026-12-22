@@ -5,20 +5,16 @@
  * 视觉对齐 Admin 设计系统（仿 OpenClawImportWizard 风格）。
  */
 import React, { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { useToast } from '../../contexts/ToastContext'
 import { fetchBackupOptions, downloadBackup } from '../../services/backup'
 import './BackupExportPage.css'
 
-const CATEGORY_LABELS: Record<string, string> = {
-  config: '配置（模型/Agent/模板/MCP）',
-  channels: '聊天方式与朋友（含权限）',
-  skills: '技能',
-  memory: '长期记忆',
-  tasks: '任务与日程',
-}
+const CATEGORY_KEYS = new Set(['config', 'channels', 'skills', 'memory', 'tasks'])
 
 export const BackupExportPage: React.FC = () => {
+  const { t } = useTranslation('settings')
   const toast = useToast()
   const [all, setAll] = useState<string[]>([])
   const [selected, setSelected] = useState<Set<string>>(new Set())
@@ -33,11 +29,11 @@ export const BackupExportPage: React.FC = () => {
         setSelected(new Set(o.defaults))
       })
       .catch(() => {
-        toast.error('获取备份选项失败')
+        toast.error(t('backup.loadFailed'))
         setAll([])
       })
       .finally(() => setLoading(false))
-  }, [toast])
+  }, [toast, t])
 
   function toggle(cat: string) {
     setSelected((prev) => {
@@ -56,9 +52,9 @@ export const BackupExportPage: React.FC = () => {
     setBusy(true)
     try {
       await downloadBackup([...selected], includeSecrets)
-      toast.success('备份已开始下载')
+      toast.success(t('backup.exportStarted'))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导出失败')
+      toast.error(err instanceof Error ? err.message : t('backup.exportFailed'))
     } finally {
       setBusy(false)
     }
@@ -70,20 +66,20 @@ export const BackupExportPage: React.FC = () => {
         <header className="bx-head">
           <div className="bx-head-mark">📦</div>
           <div>
-            <h1 className="bx-title">导出备份</h1>
-            <p className="bx-subtitle">选择要导出的类别，打包为可在另一台 CRABOT 上导入的归档文件（.tar.gz）。</p>
+            <h1 className="bx-title">{t('backup.title')}</h1>
+            <p className="bx-subtitle">{t('backup.subtitle')}</p>
           </div>
         </header>
 
         <section className="bx-card">
           <div className="bx-card-head">
-            <h3 className="bx-card-title">导出类别</h3>
+            <h3 className="bx-card-title">{t('backup.categoriesTitle')}</h3>
           </div>
 
-          {loading && <p className="bx-hint">加载中…</p>}
+          {loading && <p className="bx-hint">{t('backup.loading')}</p>}
 
           {!loading && all.length === 0 && (
-            <p className="bx-empty">暂无可导出的类别。</p>
+            <p className="bx-empty">{t('backup.empty')}</p>
           )}
 
           {all.map((cat, i) => (
@@ -99,7 +95,7 @@ export const BackupExportPage: React.FC = () => {
                 onChange={() => toggle(cat)}
               />
               <span className="bx-row-main">
-                <span className="bx-row-name">{CATEGORY_LABELS[cat] ?? cat}</span>
+                <span className="bx-row-name">{CATEGORY_KEYS.has(cat) ? t(`backup.categories.${cat}`) : cat}</span>
               </span>
             </label>
           ))}
@@ -107,7 +103,7 @@ export const BackupExportPage: React.FC = () => {
 
         <section className="bx-card">
           <div className="bx-card-head">
-            <h3 className="bx-card-title">密钥选项</h3>
+            <h3 className="bx-card-title">{t('backup.secretsTitle')}</h3>
           </div>
           <label className="bx-row">
             <input
@@ -117,13 +113,13 @@ export const BackupExportPage: React.FC = () => {
               onChange={(e) => setIncludeSecrets(e.target.checked)}
             />
             <span className="bx-row-main">
-              <span className="bx-row-name">导出密钥（API Key / OAuth 凭证 / 登录口令）</span>
-              <span className="bx-row-meta">默认不含密钥，导入后需重新填写</span>
+              <span className="bx-row-name">{t('backup.includeSecretsLabel')}</span>
+              <span className="bx-row-meta">{t('backup.includeSecretsHint')}</span>
             </span>
           </label>
           {includeSecrets && (
             <div className="bx-warning">
-              ⚠️ 归档将含明文密钥。任何拿到此文件的人都能直接使用你的账号与模型额度，请务必妥善保管、不要随意分享或上传。
+              {t('backup.includeSecretsWarning')}
             </div>
           )}
         </section>
@@ -134,7 +130,7 @@ export const BackupExportPage: React.FC = () => {
             disabled={selected.size === 0 || busy}
             onClick={handleExport}
           >
-            {busy ? '导出中…' : '导出并下载'}
+            {busy ? t('backup.exporting') : t('backup.exportButton')}
           </button>
         </div>
       </div>

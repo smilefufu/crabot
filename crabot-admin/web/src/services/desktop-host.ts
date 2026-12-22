@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react'
 import { ClientError, DesktopHostStateSchema, type DesktopBridge, type DesktopHostState } from 'crabot-client'
 import { setServerScope } from './server-state'
+import i18n from '../i18n'
 
 declare global { interface Window { crabotDesktop?: DesktopBridge } }
 export const desktopBridge = window.crabotDesktop
@@ -33,7 +34,7 @@ export function useDesktopState() {
   return useSyncExternalStore(callback => { listeners.add(callback); return () => { listeners.delete(callback) } }, getDesktopState)
 }
 export function desktopConnection() {
-  if (state?.phase !== 'ready') throw new ClientError('unreachable', '本机服务尚未连接')
+  if (state?.phase !== 'ready') throw new ClientError('unreachable', i18n.t('desktop:host.serviceUnavailable'))
   return { origin: state.admin_url, signal: lifetime.signal }
 }
 export function adminUrl(relative: string): string {

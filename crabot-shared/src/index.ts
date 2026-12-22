@@ -215,3 +215,14 @@ export { RuntimeRpcPeer, RuntimeRpcError, getProcessRpcPeer, type RuntimeRpcCall
 export { mountChannel, type ChannelService, type ChannelPluginContext } from './channel-plugin.js'
 
 export const CODEX_ADMIN_PROVIDER_KEY_ENV = 'CRABOT_WORKER_ADMIN_PROVIDER_KEY'
+
+export {
+  SUPPORTED_LOCALES,
+  LOCALE_PREFERENCES,
+  isSupportedLocale,
+  isLocalePreference,
+  resolveLocale,
+  detectSystemLocale,
+  type SupportedLocale,
+  type LocalePreference,
+} from './locale.js'

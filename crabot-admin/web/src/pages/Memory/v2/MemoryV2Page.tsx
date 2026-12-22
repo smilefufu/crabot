@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../../components/Layout/MainLayout'
 import { useToast } from '../../../contexts/ToastContext'
 import {
@@ -42,6 +43,7 @@ function readQuery(search: string) {
 }
 
 export const MemoryV2Page: React.FC = () => {
+  const { t } = useTranslation('memory')
   const loc = useLocation()
   const nav = useNavigate()
   const toast = useToast()
@@ -96,11 +98,11 @@ export const MemoryV2Page: React.FC = () => {
       const sorted = sortEntries(r.items, sort)
       setEntries(sorted)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '加载失败')
+      toast.error(e instanceof Error ? e.message : t('longTerm.loadFailed'))
     } finally {
       setLoading(false)
     }
-  }, [tab, type, status, query, searchMode, sort, toast])
+  }, [tab, type, status, query, searchMode, sort, t, toast])
 
   const refreshMode = useCallback(async () => {
     try { const r = await memoryV2Service.getEvolutionMode(); setMode(r.mode) } catch { /* ignore */ }
@@ -116,11 +118,11 @@ export const MemoryV2Page: React.FC = () => {
       const r = await memoryV2Service.getMemoryGraph()
       setGraphData(r)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '加载图谱失败')
+      toast.error(e instanceof Error ? e.message : t('longTerm.loadGraphFailed'))
     } finally {
       setGraphLoading(false)
     }
-  }, [toast])
+  }, [t, toast])
 
   useEffect(() => { refreshEntries() }, [refreshEntries])
   useEffect(() => { refreshMode(); refreshObservation() }, [refreshMode, refreshObservation])
@@ -141,12 +143,12 @@ export const MemoryV2Page: React.FC = () => {
       const full = await memoryV2Service.getEntry(id, { include: 'full' })
       setDrawer({ kind: 'view', entry: full })
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '加载详情失败')
+      toast.error(e instanceof Error ? e.message : t('longTerm.loadDetailFailed'))
     }
   }
 
   async function handleDelete(e: MemoryEntryV2) {
-    if (!confirm(`确认删除「${e.brief}」？将进入回收站，30 天内可恢复。`)) return
+    if (!confirm(t('longTerm.confirmDelete', { brief: e.brief }))) return
     await memoryV2Service.deleteEntry(e.id)
     setDrawer({ kind: 'closed' })
     await refreshEntries()
@@ -161,31 +163,35 @@ export const MemoryV2Page: React.FC = () => {
   async function handleBatchDelete() {
     const ids = Array.from(selectedIds)
     if (ids.length === 0) return
-    if (!confirm(`确认批量删除 ${ids.length} 条？`)) return
+    if (!confirm(t('longTerm.confirmBatchDelete', { count: ids.length }))) return
     for (const id of ids) await memoryV2Service.deleteEntry(id)
     setSelectedIds(new Set())
     await refreshEntries()
-    toast.success?.(`已删除 ${ids.length} 条`)
+    toast.success?.(t('longTerm.batchDeleted', { count: ids.length }))
   }
 
   async function handleMaintenance(scope: MaintenanceScope) {
     try {
       const { ran } = await memoryV2Service.runMaintenance(scope)
-      toast.success?.(`维护执行完成：${ran.length > 0 ? ran.join('、') : '无任务执行'}`)
+      toast.success?.(
+        t('longTerm.maintenanceDone', {
+          ran: ran.length > 0 ? ran.join(t('common.listSeparator')) : t('longTerm.maintenanceNone'),
+        }),
+      )
       await Promise.all([refreshEntries(), refreshObservation()])
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '维护执行失败')
+      toast.error(e instanceof Error ? e.message : t('longTerm.maintenanceFailed'))
     }
   }
 
   async function handleRebuildGraph() {
-    if (!confirm('确认重建记忆图谱？将后台遍历全部已确认记忆并重建关联链接，耗时取决于条目数。')) return
+    if (!confirm(t('longTerm.confirmRebuildGraph'))) return
     setRebuildingGraph(true)
     try {
       await memoryV2Service.rebuildMemoryGraph()
-      toast.success?.('已触发记忆图谱重建，后台执行中')
+      toast.success?.(t('longTerm.rebuildGraphTriggered'))
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : '创建重建任务失败')
+      toast.error(e instanceof Error ? e.message : t('longTerm.rebuildGraphFailed'))
     } finally {
       setRebuildingGraph(false)
     }
@@ -193,14 +199,14 @@ export const MemoryV2Page: React.FC = () => {
 
   async function handleHistoricalInboxMigrated(result: { moved: number; remaining: number; failed: Array<unknown> }) {
     await refreshEntries()
-    toast.success?.(`已迁移 ${result.moved} 条历史候选，剩余 ${result.remaining} 条`)
-    if (result.failed.length > 0) toast.error?.(`${result.failed.length} 条未迁移，请稍后重试`)
+    toast.success?.(t('longTerm.historicalMigrated', { moved: result.moved, remaining: result.remaining }))
+    if (result.failed.length > 0) toast.error?.(t('longTerm.historicalFailed', { count: result.failed.length }))
   }
 
   async function handleCreate(payload: CreateEntryParams) {
     await memoryV2Service.createEntry(payload)
     await refreshEntries()
-    toast.success?.('已创建新记忆')
+    toast.success?.(t('longTerm.created'))
   }
 
   async function handleEdit(id: string, patch: { brief?: string; body?: string; tags?: string[] }) {
@@ -208,7 +214,7 @@ export const MemoryV2Page: React.FC = () => {
     await refreshEntries()
     const full = await memoryV2Service.getEntry(id, { include: 'full' })
     setDrawer({ kind: 'view', entry: full })
-    toast.success?.('已保存修改')
+    toast.success?.(t('longTerm.editSaved'))
   }
 
   async function handleModeChange(m: EvolutionMode, reason: string) {
@@ -220,7 +226,7 @@ export const MemoryV2Page: React.FC = () => {
     if (drawer.kind !== 'view') return
     const m = prevVersionRef.match(/^(.+)#v(\d+)$/)
     if (!m) {
-      toast.error?.(`无效的版本引用：${prevVersionRef}`)
+      toast.error?.(t('longTerm.invalidVersionRef', { ref: prevVersionRef }))
       return
     }
     const id = m[1]
@@ -228,20 +234,20 @@ export const MemoryV2Page: React.FC = () => {
     try {
       const old = await memoryV2Service.getEntryVersion(id, version)
       if ('error' in old) {
-        toast.error?.(`旧版本取回失败：${old.error}`)
+        toast.error?.(t('longTerm.fetchOldVersionFailed', { error: old.error }))
         return
       }
       setCompareOld({ version, body: old.body ?? '' })
     } catch (e) {
-      toast.error?.(e instanceof Error ? e.message : '取回旧版本失败')
+      toast.error?.(e instanceof Error ? e.message : t('longTerm.fetchOldVersionFallback'))
     }
   }
 
   const drawerMeta = (() => {
     switch (drawer.kind) {
-      case 'view':   return { title: drawer.entry.brief, eyebrow: '记忆详情' }
-      case 'edit':   return { title: drawer.entry.brief || '编辑记忆', eyebrow: '编辑中' }
-      case 'create': return { title: '新建记忆', eyebrow: '创建' }
+      case 'view':   return { title: drawer.entry.brief, eyebrow: t('longTerm.drawerViewEyebrow') }
+      case 'edit':   return { title: drawer.entry.brief || t('longTerm.drawerEditFallbackTitle'), eyebrow: t('longTerm.drawerEditEyebrow') }
+      case 'create': return { title: t('longTerm.drawerCreateTitle'), eyebrow: t('longTerm.drawerCreateEyebrow') }
       default:       return { title: '', eyebrow: '' }
     }
   })()
@@ -252,11 +258,11 @@ export const MemoryV2Page: React.FC = () => {
         <header className="mem-page__header">
           <div>
             <div className="mem-page__eyebrow">
-              <span>Long-term memory</span>
+              <span>{t('longTerm.eyebrow')}</span>
               <span>·</span>
-              <span>{entries.length} entries</span>
+              <span>{t('longTerm.entriesCount', { count: entries.length })}</span>
             </div>
-            <h1 className="mem-page__title">长期记忆</h1>
+            <h1 className="mem-page__title">{t('longTerm.title')}</h1>
           </div>
           <div className="mem-page__actions">
             <EvolutionModeBadge mode={mode} onClick={() => setModeModalOpen(true)} />
@@ -266,7 +272,7 @@ export const MemoryV2Page: React.FC = () => {
               className="mem-maint__trigger"
               onClick={() => setHistoricalCleanupOpen(true)}
             >
-              清理历史 inbox
+              {t('longTerm.cleanupHistoricalInbox')}
             </button>
             <button
               type="button"
@@ -274,25 +280,25 @@ export const MemoryV2Page: React.FC = () => {
               onClick={handleRebuildGraph}
               disabled={rebuildingGraph}
             >
-              {rebuildingGraph ? '重建中…' : '重建记忆图谱'}
+              {rebuildingGraph ? t('longTerm.rebuildingGraph') : t('longTerm.rebuildGraph')}
             </button>
             <button
               type="button"
               className="mem-page__btn-primary"
               onClick={() => setDrawer({ kind: 'create' })}
             >
-              + 新建记忆
+              {t('longTerm.newMemory')}
             </button>
           </div>
         </header>
 
-        <nav className="mem-tabs" aria-label="memory tabs">
+        <nav className="mem-tabs" aria-label={t('longTerm.tabsAria')}>
           <button
             type="button"
             className={'mem-tab ' + (tab === 'all' ? 'mem-tab--active' : '')}
             onClick={() => setTab('all')}
           >
-            <span>全部记忆</span>
+            <span>{t('longTerm.tabAll')}</span>
             <span className="mem-tab__count">({entries.length})</span>
           </button>
           <button
@@ -300,7 +306,7 @@ export const MemoryV2Page: React.FC = () => {
             className={'mem-tab ' + (tab === 'observation' ? 'mem-tab--active' : '')}
             onClick={() => setTab('observation')}
           >
-            <span>观察期</span>
+            <span>{t('longTerm.tabObservation')}</span>
             <span className={'mem-tab__count' + (observationCount > 0 ? ' mem-tab__count--warn' : '')}>({observationCount})</span>
           </button>
           <button
@@ -308,7 +314,7 @@ export const MemoryV2Page: React.FC = () => {
             className={'mem-tab ' + (tab === 'graph' ? 'mem-tab--active' : '')}
             onClick={() => setTab('graph')}
           >
-            <span>图谱</span>
+            <span>{t('longTerm.tabGraph')}</span>
           </button>
         </nav>
 
@@ -322,14 +328,14 @@ export const MemoryV2Page: React.FC = () => {
             <BatchActionBar
               count={selectedIds.size}
               onBatchDelete={handleBatchDelete}
-              onBatchEditTags={() => toast.error?.('暂未实现：批量编辑标签')}
+              onBatchEditTags={() => toast.error?.(t('longTerm.batchEditTagsNotImplemented'))}
               onClear={() => setSelectedIds(new Set())}
             />
             <div className="mem-list-panel">
               {loading
-                ? <div className="mem-list-panel__loading">· · · loading · · ·</div>
+                ? <div className="mem-list-panel__loading">{t('longTerm.loadingEntries')}</div>
                 : entries.length === 0
-                  ? <div className="mem-list-panel__empty">暂无记忆，点右上角「新建记忆」开始录入</div>
+                  ? <div className="mem-list-panel__empty">{t('longTerm.emptyEntries')}</div>
                   : <EntryListTable
                       entries={entries}
                       selectedIds={selectedIds}
@@ -350,9 +356,9 @@ export const MemoryV2Page: React.FC = () => {
         ) : (
           <div className="mem-list-panel">
             {graphLoading && !graphData
-              ? <div className="mem-list-panel__loading">· · · 加载图谱中 · · ·</div>
+              ? <div className="mem-list-panel__loading">{t('longTerm.loadingGraph')}</div>
               : !graphData || graphData.nodes.length === 0
-                ? <div className="mem-list-panel__empty">暂无图谱，可点右上角「重建记忆图谱」生成关联</div>
+                ? <div className="mem-list-panel__empty">{t('longTerm.emptyGraph')}</div>
                 : <MemoryGraphPanel data={graphData} />}
           </div>
         )}
@@ -405,9 +411,9 @@ export const MemoryV2Page: React.FC = () => {
           return (
             <DiffReviewModal
               open
-              title={`版本对比：v${compareOld.version} → v${currentVersion ?? '?'}`}
+              title={t('longTerm.diffTitle', { oldVersion: compareOld.version, currentVersion: currentVersion ?? '?' })}
               oldLabel={`v${compareOld.version}`}
-              newLabel={`v${currentVersion ?? '?'}（当前）`}
+              newLabel={t('longTerm.diffNewLabel', { version: currentVersion ?? '?' })}
               oldText={compareOld.body}
               newText={drawer.entry.body ?? ''}
               onClose={() => setCompareOld(null)}

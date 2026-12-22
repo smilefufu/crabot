@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { CliAccessConfig, CliDomain, CliPerm } from '../../../types'
 import { CLI_DOMAIN_LABELS } from '../../../types'
 
@@ -15,6 +16,7 @@ interface CliAccessEditorProps {
 const PERMS: readonly CliPerm[] = ['none', 'read', 'write'] as const
 
 export const CliAccessEditor: React.FC<CliAccessEditorProps> = ({ value, onChange }) => {
+  const { t } = useTranslation('social')
   const [advancedOpen, setAdvancedOpen] = useState(false)
 
   const handleChange = (domain: CliDomain, perm: CliPerm) => {
@@ -37,7 +39,7 @@ export const CliAccessEditor: React.FC<CliAccessEditorProps> = ({ value, onChang
               checked={value[domain] === perm}
               onChange={() => handleChange(domain, perm)}
             />
-            <span>{perm === 'none' ? '禁用' : perm === 'read' ? '只读' : '读写'}</span>
+            <span>{perm === 'none' ? t('cliAccess.permNone') : perm === 'read' ? t('cliAccess.permRead') : t('cliAccess.permWrite')}</span>
           </label>
         ))}
       </div>
@@ -55,7 +57,7 @@ export const CliAccessEditor: React.FC<CliAccessEditorProps> = ({ value, onChang
         onClick={() => setAdvancedOpen((v) => !v)}
         aria-expanded={advancedOpen}
       >
-        {advancedOpen ? '▼' : '▶'} 高级权限（系统级 CLI）
+        {advancedOpen ? '▼' : '▶'} {t('cliAccess.advancedToggle')}
       </button>
       {advancedOpen && (
         <div className="cli-access-list">

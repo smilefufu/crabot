@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { skillService, type GitSkillItem, isDuplicateSkillError, type DuplicateSkillErrorBody } from '../../services/skill'
+import { formatDateTime } from '../../utils/format'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -53,14 +56,14 @@ type CreateTab = 'git' | 'local' | 'upload'
 function confirmOverwrite(body: DuplicateSkillErrorBody): boolean {
   const { existing, incoming } = body
   if (existing.is_builtin) {
-    alert(`"${existing.name}" 是内置 Skill，不可通过导入覆盖。`)
+    alert(i18n.t('agents:skills.overwriteBuiltinAlert', { name: existing.name }))
     return false
   }
-  return confirm(
-    `已存在同名 Skill "${existing.name}" (当前 v${existing.version})。\n\n` +
-    `是否用上传的 v${incoming.version} 覆盖？\n` +
-    `点击"确定"覆盖更新，点击"取消"放弃本次上传。`
-  )
+  return confirm(i18n.t('agents:skills.overwriteConfirm', {
+    name: existing.name,
+    existingVersion: existing.version,
+    incomingVersion: incoming.version,
+  }))
 }
 
 async function importWithOverwritePrompt<T>(
@@ -76,6 +79,7 @@ async function importWithOverwritePrompt<T>(
 }
 
 export const SkillList: React.FC = () => {
+  const { t } = useTranslation('agents')
   const toast = useToast()
   const [skills, setSkills] = useState<SkillRegistryEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -102,7 +106,7 @@ export const SkillList: React.FC = () => {
       setLoading(true)
       setSkills(await skillService.list())
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '加载失败')
+      toast.error(err instanceof Error ? err.message : t('skills.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -147,7 +151,7 @@ export const SkillList: React.FC = () => {
 
   const handleSave = async () => {
     if (!editingId) return
-    if (!form.name.trim()) { toast.error('名称不能为空'); return }
+    if (!form.name.trim()) { toast.error(t('skills.nameRequired')); return }
     setSaving(true)
     try {
       const triggerPhrases = form.trigger_phrases
@@ -161,19 +165,19 @@ export const SkillList: React.FC = () => {
         content: form.content,
         trigger_phrases: triggerPhrases,
       })
-      toast.success('保存成功')
+      toast.success(t('skills.saveSuccess'))
       setShowForm(false)
       setEditingId(null)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败')
+      toast.error(err instanceof Error ? err.message : t('skills.saveFailed'))
     } finally {
       setSaving(false)
     }
   }
 
   const handleScanGit = async () => {
-    if (!gitUrl.trim()) { toast.error('请输入 GitHub URL'); return }
+    if (!gitUrl.trim()) { toast.error(t('skills.gitUrlRequired')); return }
     setGitScanning(true)
     setGitSkills(null)
     setGitSelected(new Set())
@@ -184,14 +188,14 @@ export const SkillList: React.FC = () => {
         setGitSelected(new Set([result.skills[0].skill_md_url]))
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '扫描失败')
+      toast.error(err instanceof Error ? err.message : t('skills.scanFailed'))
     } finally {
       setGitScanning(false)
     }
   }
 
   const handleInstallGit = async () => {
-    if (gitSelected.size === 0) { toast.error('请选择要安装的 Skill'); return }
+    if (gitSelected.size === 0) { toast.error(t('skills.selectSkillToInstall')); return }
     setGitInstalling(true)
     const installedIds: string[] = []
     let skippedCount = 0
@@ -203,35 +207,35 @@ export const SkillList: React.FC = () => {
         if (result) installedIds.push(result.id)
         else skippedCount++
       } catch (err) {
-        toast.error(`安装失败: ${err instanceof Error ? err.message : url}`)
+        toast.error(t('skills.installFailed', { error: err instanceof Error ? err.message : url }))
       }
     }
     setGitInstalling(false)
     if (installedIds.length > 0) {
-      toast.success(`成功安装 ${installedIds.length} 个 Skill`)
+      toast.success(t('skills.installSuccessCount', { count: installedIds.length }))
       setShowForm(false)
       await load()
     } else if (skippedCount > 0) {
-      toast.success(`已取消 ${skippedCount} 个同名 Skill 的覆盖`)
+      toast.success(t('skills.overwriteCancelledCount', { count: skippedCount }))
     }
   }
 
   const handleImportLocal = async () => {
-    if (!localPath.trim()) { toast.error('请输入本地目录路径'); return }
+    if (!localPath.trim()) { toast.error(t('skills.localPathRequired')); return }
     setSaving(true)
     try {
       const imported = await importWithOverwritePrompt(overwrite =>
         skillService.importFromLocal(localPath.trim(), overwrite)
       )
       if (!imported) {
-        toast.success('已取消，未做任何变更')
+        toast.success(t('skills.cancelledNoChange'))
         return
       }
-      toast.success('导入成功')
+      toast.success(t('skills.importSuccess'))
       setShowForm(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导入失败')
+      toast.error(err instanceof Error ? err.message : t('skills.importFailed'))
     } finally {
       setSaving(false)
     }
@@ -248,21 +252,21 @@ export const SkillList: React.FC = () => {
           const result = reader.result as string
           resolve(result.split(',')[1] ?? '')
         }
-        reader.onerror = () => reject(new Error('文件读取失败'))
+        reader.onerror = () => reject(new Error(t('skills.fileReadFailed')))
         reader.readAsDataURL(file)
       })
       const imported = await importWithOverwritePrompt(overwrite =>
         skillService.importFromUpload(base64, file.name, overwrite)
       )
       if (!imported) {
-        toast.success('已取消，未做任何变更')
+        toast.success(t('skills.cancelledNoChange'))
         return
       }
-      toast.success('上传导入成功')
+      toast.success(t('skills.uploadSuccess'))
       setShowForm(false)
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '上传失败')
+      toast.error(err instanceof Error ? err.message : t('skills.uploadFailed'))
     } finally {
       setSaving(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
@@ -271,45 +275,46 @@ export const SkillList: React.FC = () => {
 
   const handleToggle = async (s: SkillRegistryEntry) => {
     if (!s.can_disable && s.enabled) {
-      toast.error('此 Skill 不允许禁用')
+      toast.error(t('skills.cannotDisable'))
       return
     }
     try {
       await skillService.update(s.id, { enabled: !s.enabled })
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '操作失败')
+      toast.error(err instanceof Error ? err.message : t('skills.actionFailed'))
     }
   }
 
   const handleDelete = async (s: SkillRegistryEntry) => {
-    if (s.is_builtin) { toast.error('内置 Skill 不可删除'); return }
+    if (s.is_builtin) { toast.error(t('skills.cannotDeleteBuiltin')); return }
     const hint = s.source_type === 'scanned'
-      ? `\n\n注意：源文件不会被删除。重新扫描后该 skill 将重新出现。`
+      ? t('skills.confirmDeleteScannedHint')
       : ''
-    if (!confirm(`确定删除 "${s.name}"？${hint}`)) return
+    if (!confirm(t('skills.confirmDelete', { name: s.name, hint }))) return
     try {
       await skillService.delete(s.id)
-      toast.success('已删除')
+      toast.success(t('skills.deleted'))
       await load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('skills.deleteFailed'))
     }
   }
 
   const handleRestore = async (s: SkillRegistryEntry) => {
     if (!s.previous_snapshot) return
-    if (!confirm(
-      `将「${s.name}」与上一版交换（当前 v${s.version} ↔ 上一版 v${s.previous_snapshot.version}）。\n` +
-      `当前版本会被保存为新的上一版，可再次点击撤销。继续？`
-    )) return
+    if (!confirm(t('skills.confirmRestore', {
+      name: s.name,
+      current: s.version,
+      prev: s.previous_snapshot.version,
+    }))) return
     setRestoringId(s.id)
     try {
       await skillService.restore(s.id)
-      toast.success(`已恢复 ${s.name} 到上一版`)
+      toast.success(t('skills.restoreSuccess', { name: s.name }))
       await load()
     } catch (err) {
-      toast.error(`恢复失败: ${err instanceof Error ? err.message : '未知错误'}`)
+      toast.error(t('skills.restoreFailed', { error: err instanceof Error ? err.message : t('skills.unknownError') }))
     } finally {
       setRestoringId(null)
     }
@@ -319,13 +324,13 @@ export const SkillList: React.FC = () => {
     try {
       const result = await skillService.scanWorkspace()
       if (result.added > 0) {
-        toast.success(`扫描完成，新增 ${result.added} 个 skill`)
+        toast.success(t('skills.rescanAdded', { count: result.added }))
         await load()
       } else {
-        toast.success('扫描完成，未发现新 skill')
+        toast.success(t('skills.rescanNone'))
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '扫描失败')
+      toast.error(err instanceof Error ? err.message : t('skills.scanFailed'))
     }
   }
 
@@ -334,10 +339,10 @@ export const SkillList: React.FC = () => {
   return (
     <MainLayout>
       <header className="page-header">
-        <h1 className="page-header__title">技能</h1>
+        <h1 className="page-header__title">{t('skills.title')}</h1>
         <div className="page-header__actions">
-          <Button variant="secondary" onClick={handleRescan}>重新扫描</Button>
-          <Button variant="primary" onClick={openCreate}>添加 Skill</Button>
+          <Button variant="secondary" onClick={handleRescan}>{t('skills.rescan')}</Button>
+          <Button variant="primary" onClick={openCreate}>{t('skills.addSkill')}</Button>
         </div>
       </header>
 
@@ -345,36 +350,36 @@ export const SkillList: React.FC = () => {
         <div className="skill-form-wrapper">
           <Card>
             <h3 className="skill-form__title">
-              {editingId ? '编辑 Skill' : '添加 Skill'}
+              {editingId ? t('skills.editSkill') : t('skills.addSkill')}
             </h3>
 
             {editingId ? (
               <div className="skill-form__grid">
                 <Input
-                  label="名称"
+                  label={t('skills.form.name')}
                   value={form.name}
                   onChange={(e) => setForm(prev => ({ ...prev, name: e.target.value }))}
                 />
                 <div className="skill-form__two-col">
                   <Input
-                    label="版本"
+                    label={t('skills.form.version')}
                     value={form.version}
                     onChange={(e) => setForm(prev => ({ ...prev, version: e.target.value }))}
                   />
                   <Input
-                    label="触发词（逗号分隔）"
+                    label={t('skills.form.triggerPhrases')}
                     value={form.trigger_phrases}
                     onChange={(e) => setForm(prev => ({ ...prev, trigger_phrases: e.target.value }))}
-                    placeholder="例：代码审查, review"
+                    placeholder={t('skills.form.triggerPhrasesPlaceholder')}
                   />
                 </div>
                 <Input
-                  label="描述"
+                  label={t('skills.form.description')}
                   value={form.description}
                   onChange={(e) => setForm(prev => ({ ...prev, description: e.target.value }))}
                 />
                 <div className="form-group">
-                  <label className="form-label" htmlFor="skill-content">内容（Markdown）</label>
+                  <label className="form-label" htmlFor="skill-content">{t('skills.form.content')}</label>
                   <textarea
                     id="skill-content"
                     className="input skill-form__content"
@@ -385,9 +390,9 @@ export const SkillList: React.FC = () => {
                 </div>
                 <div className="skill-form__actions">
                   <Button variant="primary" onClick={handleSave} disabled={saving}>
-                    {saving ? '保存中…' : '保存'}
+                    {saving ? t('skills.form.saving') : t('skills.form.save')}
                   </Button>
-                  <Button variant="secondary" onClick={() => { setShowForm(false); setEditingId(null) }}>取消</Button>
+                  <Button variant="secondary" onClick={() => { setShowForm(false); setEditingId(null) }}>{t('skills.form.cancel')}</Button>
                 </div>
               </div>
             ) : (
@@ -399,48 +404,48 @@ export const SkillList: React.FC = () => {
                     aria-selected={createTab === 'git'}
                     className={`tabs-strip__tab${createTab === 'git' ? ' tabs-strip__tab--active' : ''}`}
                     onClick={() => setCreateTab('git')}
-                  >从 Git 仓库</button>
+                  >{t('skills.form.tabGit')}</button>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={createTab === 'local'}
                     className={`tabs-strip__tab${createTab === 'local' ? ' tabs-strip__tab--active' : ''}`}
                     onClick={() => setCreateTab('local')}
-                  >本地路径</button>
+                  >{t('skills.form.tabLocal')}</button>
                   <button
                     type="button"
                     role="tab"
                     aria-selected={createTab === 'upload'}
                     className={`tabs-strip__tab${createTab === 'upload' ? ' tabs-strip__tab--active' : ''}`}
                     onClick={() => setCreateTab('upload')}
-                  >上传文件</button>
+                  >{t('skills.form.tabUpload')}</button>
                 </div>
 
                 {createTab === 'git' && (
                   <div className="skill-form__grid">
                     <div className="form-group">
-                      <label className="form-label" htmlFor="skill-git-url">GitHub 仓库 URL</label>
+                      <label className="form-label" htmlFor="skill-git-url">{t('skills.form.gitUrlLabel')}</label>
                       <div className="skill-form__inline">
                         <input
                           id="skill-git-url"
                           className="input"
                           value={gitUrl}
                           onChange={(e) => { setGitUrl(e.target.value); setGitSkills(null) }}
-                          placeholder="https://github.com/user/repo 或 https://github.com/user/repo/tree/main/skills"
+                          placeholder={t('skills.form.gitUrlPlaceholder')}
                         />
                         <Button variant="secondary" onClick={handleScanGit} disabled={gitScanning}>
-                          {gitScanning ? '扫描中…' : '扫描'}
+                          {gitScanning ? t('skills.form.scanning') : t('skills.form.scan')}
                         </Button>
                       </div>
                     </div>
                     {gitSkills !== null && (
                       <div>
                         {gitSkills.length === 0 ? (
-                          <div className="skill-form__hint">未找到 Skill（仓库中没有 SKILL.md 文件）</div>
+                          <div className="skill-form__hint">{t('skills.form.gitNoneFound')}</div>
                         ) : (
                           <>
                             <div className="skill-form__hint">
-                              找到 {gitSkills.length} 个 Skill，选择要安装的：
+                              {t('skills.form.gitFoundCount', { count: gitSkills.length })}
                             </div>
                             <div className="skill-pick-list">
                               {gitSkills.map(skill => (
@@ -469,12 +474,12 @@ export const SkillList: React.FC = () => {
                                 type="button"
                                 className="link-button link-button--primary"
                                 onClick={() => setGitSelected(new Set(gitSkills.map(s => s.skill_md_url)))}
-                              >全选</button>
+                              >{t('skills.form.selectAll')}</button>
                               <button
                                 type="button"
                                 className="link-button"
                                 onClick={() => setGitSelected(new Set())}
-                              >取消全选</button>
+                              >{t('skills.form.deselectAll')}</button>
                             </div>
                           </>
                         )}
@@ -486,9 +491,9 @@ export const SkillList: React.FC = () => {
                         onClick={handleInstallGit}
                         disabled={gitInstalling || gitSelected.size === 0}
                       >
-                        {gitInstalling ? '安装中…' : `安装选中 (${gitSelected.size})`}
+                        {gitInstalling ? t('skills.form.installing') : t('skills.form.installSelected', { count: gitSelected.size })}
                       </Button>
-                      <Button variant="secondary" onClick={() => setShowForm(false)}>取消</Button>
+                      <Button variant="secondary" onClick={() => setShowForm(false)}>{t('skills.form.cancel')}</Button>
                     </div>
                   </div>
                 )}
@@ -496,16 +501,16 @@ export const SkillList: React.FC = () => {
                 {createTab === 'local' && (
                   <div className="skill-form__grid">
                     <Input
-                      label="本地目录路径（包含 SKILL.md 的目录）"
+                      label={t('skills.form.localPathLabel')}
                       value={localPath}
                       onChange={(e) => setLocalPath(e.target.value)}
                       placeholder="/path/to/my-skill"
                     />
                     <div className="skill-form__actions">
                       <Button variant="primary" onClick={handleImportLocal} disabled={saving}>
-                        {saving ? '导入中…' : '导入'}
+                        {saving ? t('skills.form.importing') : t('skills.form.import')}
                       </Button>
-                      <Button variant="secondary" onClick={() => setShowForm(false)}>取消</Button>
+                      <Button variant="secondary" onClick={() => setShowForm(false)}>{t('skills.form.cancel')}</Button>
                     </div>
                   </div>
                 )}
@@ -513,7 +518,7 @@ export const SkillList: React.FC = () => {
                 {createTab === 'upload' && (
                   <div className="skill-form__grid">
                     <div className="form-group">
-                      <label className="form-label" htmlFor="skill-file">上传 .zip 或 .skill 文件</label>
+                      <label className="form-label" htmlFor="skill-file">{t('skills.form.uploadLabel')}</label>
                       <input
                         id="skill-file"
                         ref={fileInputRef}
@@ -523,10 +528,10 @@ export const SkillList: React.FC = () => {
                         disabled={saving}
                         className="skill-form__file"
                       />
-                      {saving && <div className="skill-form__hint">上传中…</div>}
+                      {saving && <div className="skill-form__hint">{t('skills.form.uploading')}</div>}
                     </div>
                     <div className="skill-form__actions">
-                      <Button variant="secondary" onClick={() => setShowForm(false)}>取消</Button>
+                      <Button variant="secondary" onClick={() => setShowForm(false)}>{t('skills.form.cancel')}</Button>
                     </div>
                   </div>
                 )}
@@ -538,7 +543,7 @@ export const SkillList: React.FC = () => {
 
       {skills.length === 0 ? (
         <Card>
-          <p className="empty-state__text">暂无 Skill，点击「添加」创建一个</p>
+          <p className="empty-state__text">{t('skills.empty')}</p>
         </Card>
       ) : (
         <div className="skill-list">
@@ -550,13 +555,13 @@ export const SkillList: React.FC = () => {
                     <span className="skill-row__name">{s.name}</span>
                     <span className="skill-row__version">v{s.version}</span>
                     {s.previous_snapshot && (
-                      <span className="skill-row__prev">(上一版 v{s.previous_snapshot.version})</span>
+                      <span className="skill-row__prev">{t('skills.prevVersionBadge', { version: s.previous_snapshot.version })}</span>
                     )}
-                    {s.is_builtin && <span className="tag tag--info">内置</span>}
-                    {s.source_type === 'scanned' && <span className="tag tag--warning">扫描发现</span>}
-                    {s.is_essential && <span className="tag tag--primary">必要</span>}
+                    {s.is_builtin && <span className="tag tag--info">{t('skills.badgeBuiltin')}</span>}
+                    {s.source_type === 'scanned' && <span className="tag tag--warning">{t('skills.badgeScanned')}</span>}
+                    {s.is_essential && <span className="tag tag--primary">{t('skills.badgeEssential')}</span>}
                     <StatusBadge status={s.enabled ? 'active' : 'inactive'}>
-                      {s.enabled ? '已启用' : '已禁用'}
+                      {s.enabled ? t('skills.statusEnabled') : t('skills.statusDisabled')}
                     </StatusBadge>
                   </div>
                   {s.description && (
@@ -564,7 +569,7 @@ export const SkillList: React.FC = () => {
                   )}
                   {s.trigger_phrases?.length ? (
                     <div className="skill-row__triggers">
-                      触发词：{s.trigger_phrases.join(', ')}
+                      {t('skills.triggersPrefix', { triggers: s.trigger_phrases.join(', ') })}
                     </div>
                   ) : null}
                   {previewId === s.id && (
@@ -572,14 +577,14 @@ export const SkillList: React.FC = () => {
                   )}
                   {!s.is_builtin && s.previous_snapshot && (
                     <div className="skill-snapshot">
-                      <span className="skill-snapshot__label">上一版</span>
+                      <span className="skill-snapshot__label">{t('skills.snapshotLabel')}</span>
                       <span className="skill-snapshot__meta">
                         v{s.previous_snapshot.version}
-                        （快照于 {new Date(s.previous_snapshot.snapshotted_at).toLocaleString()}）
+                        {t('skills.snapshotMeta', { time: formatDateTime(s.previous_snapshot.snapshotted_at) })}
                       </span>
                       <div className="skill-snapshot__actions">
                         <Button variant="secondary" size="sm" onClick={() => setDiffSkill(s)}>
-                          查看对比
+                          {t('skills.viewDiff')}
                         </Button>
                         <Button
                           variant="secondary"
@@ -587,7 +592,7 @@ export const SkillList: React.FC = () => {
                           onClick={() => handleRestore(s)}
                           disabled={restoringId === s.id}
                         >
-                          {restoringId === s.id ? '应用中…' : '应用上一版'}
+                          {restoringId === s.id ? t('skills.applying') : t('skills.applyPrev')}
                         </Button>
                       </div>
                     </div>
@@ -599,17 +604,17 @@ export const SkillList: React.FC = () => {
                     size="sm"
                     onClick={() => setPreviewId(previewId === s.id ? null : s.id)}
                   >
-                    {previewId === s.id ? '收起' : '预览'}
+                    {previewId === s.id ? t('skills.collapse') : t('skills.preview')}
                   </Button>
                   {s.can_disable && (
                     <Button variant="secondary" size="sm" onClick={() => handleToggle(s)}>
-                      {s.enabled ? '禁用' : '启用'}
+                      {s.enabled ? t('skills.disable') : t('skills.enable')}
                     </Button>
                   )}
                   {!s.is_builtin && (
                     <>
-                      <Button variant="secondary" size="sm" onClick={() => openEdit(s)}>编辑</Button>
-                      <Button variant="danger" size="sm" onClick={() => handleDelete(s)}>删除</Button>
+                      <Button variant="secondary" size="sm" onClick={() => openEdit(s)}>{t('skills.edit')}</Button>
+                      <Button variant="danger" size="sm" onClick={() => handleDelete(s)}>{t('skills.delete')}</Button>
                     </>
                   )}
                 </div>

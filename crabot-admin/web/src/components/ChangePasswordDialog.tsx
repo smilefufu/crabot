@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { useAuth } from '../contexts/AuthContext'
 import { authService } from '../services/auth'
 import { useToast } from '../contexts/ToastContext'
@@ -12,6 +13,7 @@ interface Props {
 }
 
 export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
+  const { t } = useTranslation('common')
   const { logout } = useAuth()
   const toast = useToast()
   const desktopState = useDesktopState()
@@ -26,33 +28,33 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
     if (!isDesktop) return
     let disposed = false
     void authService.getMe().then(me => { if (!disposed) setConfigured(me.password_configured !== false) },
-      () => { if (!disposed) setError('无法读取浏览器密码状态，请关闭后重试。') })
+      () => { if (!disposed) setError(t('changePassword.readError')) })
     return () => { disposed = true }
-  }, [])
+  }, [t])
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     setError('')
-    if (newPwd.length < 4) { setError('新密码至少 4 位'); return }
-    if (newPwd !== confirmPwd) { setError('两次输入的密码不一致'); return }
+    if (newPwd.length < 4) { setError(t('changePassword.minLength')); return }
+    if (newPwd !== confirmPwd) { setError(t('changePassword.mismatch')); return }
 
     setLoading(true)
     try {
       await authService.changePassword({ ...(configured ? { old_password: oldPwd } : {}), new_password: newPwd })
       if (isDesktop) {
-        toast.success('浏览器访问密码已保存')
+        toast.success(t('changePassword.browserSaved'))
         void desktopBridge!.reconnect()
         onClose()
       } else {
-        toast.success('密码已修改，请用新密码重新登录')
+        toast.success(t('changePassword.changedRelogin'))
         logout()
       }
     } catch (err) {
       const e = err as Error & { body?: { error?: string } }
       if (e.body?.error === 'ADMIN_INVALID_OLD_PASSWORD') {
-        setError('旧密码错误')
+        setError(t('changePassword.invalidOld'))
       } else {
-        setError(e.message || '修改失败')
+        setError(e.message || t('changePassword.failed'))
       }
       setLoading(false)
     }
@@ -62,8 +64,8 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
     <Modal
       open
       onClose={loading ? () => {} : onClose}
-      title={isDesktop ? '浏览器访问密码' : '修改密码'}
-      description={isDesktop ? '桌面无需密码。需要通过浏览器访问时，可在此设置密码；已有密码仍需验证旧密码。' : '为保护账号安全，修改成功后将自动登出，请用新密码重新登录。'}
+      title={isDesktop ? t('changePassword.browserTitle') : t('changePassword.title')}
+      description={isDesktop ? t('changePassword.browserDescription') : t('changePassword.description')}
       dismissOnBackdrop={!loading}
       dismissOnEscape={!loading}
       hideCloseButton={loading}
@@ -71,7 +73,7 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
       <form onSubmit={handleSubmit} className="change-pwd-form">
         {browserUrl && (
           <div className="change-pwd-browser-url">
-            <span className="change-pwd-browser-url__label">本机浏览器访问地址</span>
+            <span className="change-pwd-browser-url__label">{t('changePassword.browserUrlLabel')}</span>
             <div className="change-pwd-browser-url__row">
               <code className="change-pwd-browser-url__code">{browserUrl}</code>
               <Button
@@ -80,16 +82,16 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
                 size="sm"
                 onClick={() => {
                   if (!navigator.clipboard?.writeText) {
-                    toast.info?.('请手动复制地址')
+                    toast.info?.(t('changePassword.copyManual'))
                     return
                   }
                   void navigator.clipboard.writeText(browserUrl).then(
-                    () => toast.success('已复制访问地址'),
-                    () => toast.info?.('请手动复制地址'),
+                    () => toast.success(t('changePassword.copySuccess')),
+                    () => toast.info?.(t('changePassword.copyManual')),
                   )
                 }}
               >
-                复制
+                {t('actions.copy')}
               </Button>
               {desktopBridge && (
                 <Button
@@ -98,7 +100,7 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
                   size="sm"
                   onClick={() => { void desktopBridge?.openExternal(browserUrl)?.catch(() => {}) }}
                 >
-                  打开
+                  {t('actions.open')}
                 </Button>
               )}
             </div>
@@ -106,7 +108,7 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
         )}
         {configured && <Input
           type="password"
-          label="旧密码"
+          label={t('changePassword.oldPassword')}
           autoComplete="current-password"
           value={oldPwd}
           onChange={(e) => setOldPwd(e.target.value)}
@@ -115,9 +117,9 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
         />}
         <Input
           type="password"
-          label="新密码"
+          label={t('changePassword.newPassword')}
           autoComplete="new-password"
-          placeholder="至少 4 位"
+          placeholder={t('changePassword.newPasswordPlaceholder')}
           value={newPwd}
           onChange={(e) => setNewPwd(e.target.value)}
           disabled={loading}
@@ -125,7 +127,7 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
         />
         <Input
           type="password"
-          label="确认新密码"
+          label={t('changePassword.confirmPassword')}
           autoComplete="new-password"
           value={confirmPwd}
           onChange={(e) => setConfirmPwd(e.target.value)}
@@ -144,14 +146,14 @@ export const ChangePasswordDialog: React.FC<Props> = ({ onClose }) => {
             onClick={onClose}
             disabled={loading}
           >
-            取消
+            {t('actions.cancel')}
           </Button>
           <Button
             type="submit"
             variant="primary"
             disabled={loading || configured === null || configured && !oldPwd || !newPwd || !confirmPwd}
           >
-            {loading ? '提交中…' : '确定'}
+            {loading ? t('actions.submitting') : t('actions.ok')}
           </Button>
         </div>
       </form>

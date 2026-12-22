@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 
 export type ToastType = 'success' | 'error' | 'info' | 'warning'
 
@@ -54,6 +55,7 @@ let seq = 0
 const newId = () => `t-${seq++}`
 
 export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { t } = useTranslation('common')
   const [toasts, setToasts] = useState<ToastEntry[]>([])
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
@@ -111,32 +113,32 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div className="toast-container" role="region" aria-label="通知">
-        {toasts.map((t) => (
+      <div className="toast-container" role="region" aria-label={t('toast.regionLabel')}>
+        {toasts.map((toast) => (
           <div
-            key={t.id}
-            className={`toast toast--${t.type}${t.leaving ? ' toast--leaving' : ''}`}
-            role={t.type === 'error' || t.type === 'warning' ? 'alert' : 'status'}
-            aria-live={t.type === 'error' || t.type === 'warning' ? 'assertive' : 'polite'}
+            key={toast.id}
+            className={`toast toast--${toast.type}${toast.leaving ? ' toast--leaving' : ''}`}
+            role={toast.type === 'error' || toast.type === 'warning' ? 'alert' : 'status'}
+            aria-live={toast.type === 'error' || toast.type === 'warning' ? 'assertive' : 'polite'}
           >
-            <span className={`toast__icon toast__icon--${t.type}`} aria-hidden="true">
-              {ICON[t.type]}
+            <span className={`toast__icon toast__icon--${toast.type}`} aria-hidden="true">
+              {ICON[toast.type]}
             </span>
-            <span className="toast__message">{t.message}</span>
-            {t.action && (
+            <span className="toast__message">{toast.message}</span>
+            {toast.action && (
               <button
                 type="button"
                 className="toast__action"
-                onClick={() => { t.action!.onClick(); remove(t.id) }}
+                onClick={() => { toast.action!.onClick(); remove(toast.id) }}
               >
-                {t.action.label}
+                {toast.action.label}
               </button>
             )}
             <button
               type="button"
               className="toast__close"
-              aria-label="关闭通知"
-              onClick={() => dismiss(t.id)}
+              aria-label={t('toast.closeLabel')}
+              onClick={() => dismiss(toast.id)}
             >
               ✕
             </button>

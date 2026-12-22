@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -10,6 +11,7 @@ import { useToast } from '../../contexts/ToastContext'
 import { SubagentEditor } from './SubagentEditor'
 
 export const SubagentList: React.FC = () => {
+  const { t } = useTranslation('agents')
   const toast = useToast()
   const [entries, setEntries] = useState<SubAgentRegistryEntry[] | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null) // 'new' | <id> | null
@@ -20,10 +22,10 @@ export const SubagentList: React.FC = () => {
       const data = await subagentService.list()
       setEntries(data)
     } catch (err) {
-      toast.error('加载 subagent 列表失败：' + (err instanceof Error ? err.message : String(err)))
+      toast.error(t('subagents.loadFailed', { error: err instanceof Error ? err.message : String(err) }))
       setEntries([])
     }
-  }, [toast])
+  }, [toast, t])
 
   useEffect(() => {
     void reload()
@@ -37,23 +39,23 @@ export const SubagentList: React.FC = () => {
       await subagentService.update(entry.id, { enabled: next })
       await reload()
     } catch (err) {
-      toast.error('切换状态失败：' + (err instanceof Error ? err.message : String(err)))
+      toast.error(t('subagents.toggleFailed', { error: err instanceof Error ? err.message : String(err) }))
     } finally {
       setBusy(false)
     }
-  }, [busy, reload, toast])
+  }, [busy, reload, toast, t])
 
   const handleDelete = useCallback(async (entry: SubAgentRegistryEntry) => {
     if (entry.is_builtin) return
-    if (!confirm(`确认删除 subagent "${entry.name}"?`)) return
+    if (!confirm(t('subagents.confirmDelete', { name: entry.name }))) return
     try {
       await subagentService.remove(entry.id)
-      toast.success(`已删除 ${entry.name}`)
+      toast.success(t('subagents.deleted', { name: entry.name }))
       await reload()
     } catch (err) {
-      toast.error('删除失败：' + (err instanceof Error ? err.message : String(err)))
+      toast.error(t('subagents.deleteFailed', { error: err instanceof Error ? err.message : String(err) }))
     }
-  }, [reload, toast])
+  }, [reload, toast, t])
 
   if (entries === null) {
     return <MainLayout><Loading /></MainLayout>
@@ -64,22 +66,22 @@ export const SubagentList: React.FC = () => {
       <Card>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 }}>
           <div>
-            <h2 style={{ margin: 0 }}>专长助手</h2>
+            <h2 style={{ margin: 0 }}>{t('subagents.title')}</h2>
             <div style={{ color: 'var(--text-muted)', fontSize: 13, marginTop: 4 }}>
-              管理可被 main agent 委派的 subagent；内置项可编辑可禁用但不可删除
+              {t('subagents.subtitle')}
             </div>
           </div>
-          <Button onClick={() => setEditingId('new')}>+ 新建</Button>
+          <Button onClick={() => setEditingId('new')}>{t('subagents.createButton')}</Button>
         </div>
 
         <table style={{ width: '100%', borderCollapse: 'collapse' }}>
           <thead>
             <tr style={{ borderBottom: '1px solid #eee', textAlign: 'left' }}>
-              <th style={{ padding: '8px 6px' }}>名称</th>
-              <th style={{ padding: '8px 6px' }}>说明</th>
-              <th style={{ padding: '8px 6px' }}>类型</th>
-              <th style={{ padding: '8px 6px' }}>启用</th>
-              <th style={{ padding: '8px 6px' }}>操作</th>
+              <th style={{ padding: '8px 6px' }}>{t('subagents.colName')}</th>
+              <th style={{ padding: '8px 6px' }}>{t('subagents.colDescription')}</th>
+              <th style={{ padding: '8px 6px' }}>{t('subagents.colType')}</th>
+              <th style={{ padding: '8px 6px' }}>{t('subagents.colEnabled')}</th>
+              <th style={{ padding: '8px 6px' }}>{t('subagents.colActions')}</th>
             </tr>
           </thead>
           <tbody>
@@ -104,7 +106,7 @@ export const SubagentList: React.FC = () => {
                     background: entry.is_builtin ? '#eee' : '#d4edda',
                     color: entry.is_builtin ? '#555' : '#155724',
                   }}>
-                    {entry.is_builtin ? '内置' : '自定义'}
+                    {entry.is_builtin ? t('subagents.typeBuiltin') : t('subagents.typeCustom')}
                   </span>
                 </td>
                 <td style={{ padding: '8px 6px' }}>
@@ -121,9 +123,9 @@ export const SubagentList: React.FC = () => {
                     onClick={() => setEditingId(entry.id)}
                     style={{ fontSize: '0.8rem', padding: '0.3rem 0.75rem' }}
                   >
-                    编辑
+                    {t('subagents.edit')}
                   </Button>
-                  <Tooltip content={entry.is_builtin ? '内置 subagent 不可删除，可禁用' : '删除此 subagent'}>
+                  <Tooltip content={entry.is_builtin ? t('subagents.cannotDeleteBuiltinTooltip') : t('subagents.deleteTooltip')}>
                     <Button
                       variant="danger"
                       size="sm"
@@ -131,7 +133,7 @@ export const SubagentList: React.FC = () => {
                       disabled={entry.is_builtin}
                       style={{ marginLeft: 6 }}
                     >
-                      删除
+                      {t('subagents.delete')}
                     </Button>
                   </Tooltip>
                 </td>
@@ -142,7 +144,7 @@ export const SubagentList: React.FC = () => {
 
         {entries.length === 0 && (
           <div style={{ textAlign: 'center', color: 'var(--text-muted)', padding: '40px 0' }}>
-            还没有 subagent。点击右上角「+ 新建」创建第一个。
+            {t('subagents.empty')}
           </div>
         )}
       </Card>

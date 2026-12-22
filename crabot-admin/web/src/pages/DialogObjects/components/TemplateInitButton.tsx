@@ -1,4 +1,5 @@
 import React, { useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { PermissionTemplate } from '../../../types'
 import { Button } from '../../../components/Common/Button'
 
@@ -8,6 +9,7 @@ interface TemplateInitButtonProps {
 }
 
 export const TemplateInitButton: React.FC<TemplateInitButtonProps> = ({ templates, onInitialize }) => {
+  const { t } = useTranslation('social')
   const [open, setOpen] = useState(false)
 
   const handlePick = (tpl: PermissionTemplate) => {
@@ -18,7 +20,7 @@ export const TemplateInitButton: React.FC<TemplateInitButtonProps> = ({ template
   return (
     <div className="template-init-button">
       <Button variant="secondary" onClick={() => setOpen((v) => !v)}>
-        用模板初始化 ▾
+        {t('templateInit.button')}
       </Button>
       {open && (
         <div className="template-init-dropdown" role="menu">
@@ -31,7 +33,7 @@ export const TemplateInitButton: React.FC<TemplateInitButtonProps> = ({ template
               onClick={() => handlePick(tpl)}
             >
               <strong>{tpl.name}</strong>
-              {tpl.is_system && <span className="template-init-tag">系统</span>}
+              {tpl.is_system && <span className="template-init-tag">{t('templateInit.systemBadge')}</span>}
             </button>
           ))}
         </div>

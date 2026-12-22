@@ -7,7 +7,7 @@
 
 import fs from 'fs/promises'
 import path from 'path'
-import { generateId, generateTimestamp } from 'crabot-shared'
+import { generateId, generateTimestamp, isLocalePreference } from 'crabot-shared'
 import { fetchGeminiModels, probeGeminiChat, probeGeminiEndpoint, GEMINI_OPERATION_TIMEOUT_MS } from './gemini-provider.js'
 import { durableAtomicWriteFile } from './durable-file.js'
 import type {
@@ -1147,13 +1147,22 @@ export class ModelProviderManager {
     return this.serial(async () => {
       const retention = config.observability_retention_days
       if (retention != null && (!Number.isFinite(retention) || retention < 1)) throw new Error('observability_retention_days must be >= 1')
+      const hasLocale = Object.prototype.hasOwnProperty.call(config, 'locale')
+      if (hasLocale && config.locale != null && !isLocalePreference(config.locale)) {
+        throw new Error(`Invalid locale preference: ${String(config.locale)}`)
+      }
       const updated = { ...this.globalConfig, ...config }
       delete updated.trace_retention_days
       delete (updated as Record<string, unknown>).task_retention_count
       delete (updated as Record<string, unknown>).trace_retention_count
       if (Object.prototype.hasOwnProperty.call(config, 'observability_retention_days')) updated.observability_retention_days = retention ?? 7
+      if (hasLocale) {
+        if (config.locale == null) delete updated.locale
+        else updated.locale = config.locale
+      }
       const retentionChanged = Object.prototype.hasOwnProperty.call(config, 'observability_retention_days') &&
         updated.observability_retention_days !== this.globalConfig.observability_retention_days
+      const localeChanged = hasLocale && updated.locale !== this.globalConfig.locale
       const publicBaseUrlChanged = Object.prototype.hasOwnProperty.call(config, 'public_base_url') &&
       config.public_base_url !== this.globalConfig.public_base_url
     const llmChanged = (
@@ -1171,7 +1180,7 @@ export class ModelProviderManager {
     const domains: ConfigDomain[] = [
       ...(llmChanged ? ['models' as const] : []),
       ...(imageChanged ? ['image' as const] : []),
-      ...((publicBaseUrlChanged || retentionChanged) ? ['behavior' as const] : []),
+      ...((publicBaseUrlChanged || retentionChanged || localeChanged) ? ['behavior' as const] : []),
     ]
     if (domains.length === 0) {
       this.globalConfig = updated
@@ -1256,6 +1265,7 @@ export class ModelProviderManager {
         proxy: raw.proxy,
         public_base_url: raw.public_base_url,
         observability_retention_days: typeof retention === 'number' && Number.isFinite(retention) && retention >= 1 ? retention : 7,
+        ...(isLocalePreference(raw.locale) ? { locale: raw.locale } : {}),
       }
       if (raw.observability_retention_days !== this.globalConfig.observability_retention_days || ['trace_retention_days', 'task_retention_count', 'trace_retention_count'].some(key => Object.prototype.hasOwnProperty.call(raw, key))) await this.saveGlobalConfig()
       console.log('[ModelProviderManager] Loaded global config')

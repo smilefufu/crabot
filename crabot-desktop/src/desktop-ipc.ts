@@ -1,12 +1,13 @@
 import type { IpcMain, WebContents } from 'electron'
 import { externalUrl, isTrustedFrame } from './window-security.js'
 import type { DesktopController } from './controller.js'
-import { DesktopDirectorySelectionSchema, WorkspaceIdSchema, z, type DesktopDiagnostics } from 'crabot-client'
+import { DesktopDirectorySelectionSchema, LocalePreferenceSchema, WorkspaceIdSchema, z, type DesktopDiagnostics, type LocalePreference } from 'crabot-client'
 
 export function registerDesktopIpc(options: { ipc: IpcMain; contents: () => WebContents | undefined; controller: DesktopController;
   quit: () => Promise<boolean>; openUpdateDialog: () => Promise<boolean>; openExternal: (url: string) => Promise<void>; revealData: () => Promise<boolean>;
   revealWorkspace: (workspaceId: string) => Promise<boolean>; selectWorkspace: () => Promise<string | null>;
-  diagnostics: () => Promise<DesktopDiagnostics>; exportDiagnostics: (id: string) => Promise<boolean> }) {
+  diagnostics: () => Promise<DesktopDiagnostics>; exportDiagnostics: (id: string) => Promise<boolean>;
+  getLocale?: () => LocalePreference; setLocale?: (locale: LocalePreference) => LocalePreference }) {
   const channels: string[] = []
   function handle(channel: string, action: (argument: unknown, verify: () => void) => unknown, argumentAllowed = false) {
     channels.push(channel)
@@ -33,5 +34,10 @@ export function registerDesktopIpc(options: { ipc: IpcMain; contents: () => WebC
   })
   handle('desktop:diagnostics', options.diagnostics)
   handle('desktop:export-diagnostics', value => options.exportDiagnostics(z.uuid().parse(value)), true)
+  handle('desktop:get-locale', () => LocalePreferenceSchema.parse(options.getLocale?.() ?? 'auto'))
+  handle('desktop:set-locale', value => {
+    const parsed = LocalePreferenceSchema.parse(value)
+    return LocalePreferenceSchema.parse(options.setLocale ? options.setLocale(parsed) : parsed)
+  }, true)
   return () => { channels.forEach(channel => options.ipc.removeHandler(channel)) }
 }

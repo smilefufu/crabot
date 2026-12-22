@@ -111,6 +111,8 @@ export interface SubAgentConfig {
 export interface AgentLayerConfig {
   /** 统一观测历史保留天数，默认30，不清理 workspace。 */
   observability_retention_days?: number
+  /** 已解析的实例语言（Admin 将 'auto' 解析为明确值后下发） */
+  locale?: import('crabot-shared').SupportedLocale
   /** 实例 ID */
   instance_id: string
   /**

@@ -4,21 +4,25 @@
  * Agent 不可达显示 unknown（不缓存旧数据冒充实时事实）。
  */
 import React, { useEffect, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 import { Loading } from '../../components/Common/Loading'
 import { agentObservabilityService, type ManagerAdminSummary } from '../../services/agent-observability'
+import { formatDate, formatDateTime } from '../../utils/format'
+import i18n from '../../i18n'
 
 function relativeTime(iso: string): string {
   const elapsed = Math.max(0, Date.now() - Date.parse(iso))
   const minute = 60_000
-  if (elapsed < minute) return '刚刚'
-  if (elapsed < 60 * minute) return `${Math.floor(elapsed / minute)} 分钟前`
-  if (elapsed < 24 * 60 * minute) return `${Math.floor(elapsed / (60 * minute))} 小时前`
-  if (elapsed < 7 * 24 * 60 * minute) return `${Math.floor(elapsed / (24 * 60 * minute))} 天前`
-  return new Date(iso).toLocaleDateString()
+  if (elapsed < minute) return i18n.t('tasks:common.justNow')
+  if (elapsed < 60 * minute) return i18n.t('tasks:common.minutesAgo', { count: Math.floor(elapsed / minute) })
+  if (elapsed < 24 * 60 * minute) return i18n.t('tasks:common.hoursAgo', { count: Math.floor(elapsed / (60 * minute)) })
+  if (elapsed < 7 * 24 * 60 * minute) return i18n.t('tasks:common.daysAgo', { count: Math.floor(elapsed / (24 * 60 * minute)) })
+  return formatDate(iso)
 }
 
 export const ManagersView: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const [items, setItems] = useState<ManagerAdminSummary[]>([])
   const [page, setPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
@@ -74,23 +78,23 @@ export const ManagersView: React.FC = () => {
 
   if (loading) return <Loading />
   if (error && items.length === 0) {
-    return <div className="trace-list__empty">会话列表暂不可用，请稍后重试。</div>
+    return <div className="trace-list__empty">{t('managers.unavailable')}</div>
   }
   if (items.length === 0) {
-    return <div className="trace-list__empty">暂无会话记录。</div>
+    return <div className="trace-list__empty">{t('managers.empty')}</div>
   }
 
   return (
-    <section className="trace-list" aria-label="会话列表">
-      {error && <div className="trace-list__summary" role="status">执行状态刷新失败</div>}
+    <section className="trace-list" aria-label={t('managers.listAria')}>
+      {error && <div className="trace-list__summary" role="status">{t('managers.refreshFailed')}</div>}
       <div className="trace-list__table-wrap">
         <table className="trace-table trace-table--managers">
           <thead>
             <tr>
-              <th>会话</th>
-              <th>执行状态</th>
-              <th>任务板</th>
-              <th>最近动态</th>
+              <th>{t('managers.colSession')}</th>
+              <th>{t('managers.colExecutionStatus')}</th>
+              <th>{t('managers.colWorkboard')}</th>
+              <th>{t('managers.colRecentActivity')}</th>
             </tr>
           </thead>
           <tbody>
@@ -106,25 +110,29 @@ export const ManagersView: React.FC = () => {
                 </td>
                 <td className="trace-table__count">
                   <span className={`trace-execution-status is-${item.execution_status ?? 'unknown'}`}>
-                    {item.execution_status === 'running' ? '执行中' : item.execution_status === 'idle' ? '当前无执行' : '暂不可用'}
+                    {item.execution_status === 'running'
+                      ? t('managers.statusRunning')
+                      : item.execution_status === 'idle'
+                        ? t('managers.statusIdle')
+                        : t('managers.statusUnknown')}
                   </span>
                 </td>
                 <td className="trace-table__count">
                   <Link className="trace-table__workboard-link" to={`/traces/managers/${encodeURIComponent(item.manager_key)}/workboard`}>
                     {item.workboard.status === 'unknown'
-                      ? '暂不可用'
+                      ? t('managers.statusUnknown')
                       : item.workboard.current_objective_count === 0
-                        ? '空'
+                        ? t('managers.workboardEmpty')
                         : <span className="trace-workboard-counts">
-                            <span>{item.workboard.current_objective_count} 个目标</span>
-                            <span>{item.workboard.current_work_item_count} 项</span>
-                            {item.workboard.blocked_work_item_count > 0 && <span>{item.workboard.blocked_work_item_count} 项阻塞</span>}
+                            <span>{t('managers.workboardObjectives', { count: item.workboard.current_objective_count })}</span>
+                            <span>{t('managers.workboardItems', { count: item.workboard.current_work_item_count })}</span>
+                            {item.workboard.blocked_work_item_count > 0 && <span>{t('managers.workboardBlocked', { count: item.workboard.blocked_work_item_count })}</span>}
                           </span>}
                   </Link>
                 </td>
                 <td className="trace-table__activity-cell">
-                  <div className={item.recent_activity_summary ? 'trace-table__activity' : 'trace-table__activity is-empty'}>{item.recent_activity_summary || '暂无活动摘要'}</div>
-                  <time title={item.last_activity_at ? new Date(item.last_activity_at).toLocaleString() : undefined} className="trace-table__time">
+                  <div className={item.recent_activity_summary ? 'trace-table__activity' : 'trace-table__activity is-empty'}>{item.recent_activity_summary || t('managers.noActivitySummary')}</div>
+                  <time title={item.last_activity_at ? formatDateTime(item.last_activity_at) : undefined} className="trace-table__time">
                     {item.last_activity_at ? relativeTime(item.last_activity_at) : '—'}
                   </time>
                 </td>
@@ -133,10 +141,10 @@ export const ManagersView: React.FC = () => {
           </tbody>
         </table>
       </div>
-      <div className="trace-pagination" aria-label="会话分页">
-        <button disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button>
-        <span>第 {page} / {totalPages} 页</span>
-        <button disabled={page >= totalPages} onClick={() => setPage(page + 1)}>下一页</button>
+      <div className="trace-pagination" aria-label={t('managers.paginationAria')}>
+        <button disabled={page <= 1} onClick={() => setPage(page - 1)}>{t('common.prevPage')}</button>
+        <span>{t('common.pageOf', { page, total: totalPages })}</span>
+        <button disabled={page >= totalPages} onClick={() => setPage(page + 1)}>{t('common.nextPage')}</button>
       </div>
     </section>
   )

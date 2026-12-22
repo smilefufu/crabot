@@ -1,3 +1,4 @@
+import i18n from '../../i18n'
 import type { ChannelPluginCatalogEntry } from '../../types'
 
 export function isExperimentalChannel(
@@ -12,12 +13,12 @@ export function collaborationDescription(platform: string, description?: string)
   const custom = typeof description === 'string' ? description.trim() : ''
   if (custom) return custom
   switch (platform) {
-    case 'feishu': return '在飞书的私聊和群聊中，与 CRABOT 交流、处理任务。'
-    case 'slack': return '在工作区的私聊和频道中与 CRABOT 协作。'
-    case 'telegram': return '在 Telegram 的私聊和群聊中随时与 CRABOT 沟通。'
-    case 'dingtalk': return '在钉钉的日常沟通中与 CRABOT 交流、处理事务。'
-    case 'wechat': return '通过连接服务，在微信中与 CRABOT 协作。'
-    case 'voice': return '通过手机，用语音与 CRABOT 交流。'
-    default: return '连接此平台，与 CRABOT 交流、处理任务。'
+    case 'feishu': return i18n.t('channels:presentation.description.feishu')
+    case 'slack': return i18n.t('channels:presentation.description.slack')
+    case 'telegram': return i18n.t('channels:presentation.description.telegram')
+    case 'dingtalk': return i18n.t('channels:presentation.description.dingtalk')
+    case 'wechat': return i18n.t('channels:presentation.description.wechat')
+    case 'voice': return i18n.t('channels:presentation.description.voice')
+    default: return i18n.t('channels:presentation.description.default')
   }
 }

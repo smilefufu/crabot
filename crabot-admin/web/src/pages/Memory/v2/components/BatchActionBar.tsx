@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 
 export interface BatchActionBarProps {
   count: number
@@ -10,22 +11,25 @@ export interface BatchActionBarProps {
 export const BatchActionBar: React.FC<BatchActionBarProps> = ({
   count, onBatchDelete, onBatchEditTags, onClear,
 }) => {
+  const { t } = useTranslation('memory')
   if (count <= 0) return null
   return (
     <div className="mem-batch-bar">
-      <span className="mem-batch-bar__count">已选 <b>{count}</b> 条</span>
+      <span className="mem-batch-bar__count">
+        {t('batch.selectedPrefix')} <b>{count}</b>{t('batch.selectedSuffix') ? ` ${t('batch.selectedSuffix')}` : ''}
+      </span>
       <button
         type="button"
         className="mem-batch-bar__btn mem-batch-bar__btn--danger"
         onClick={() => void onBatchDelete()}
       >
-        批量删除
+        {t('batch.delete')}
       </button>
       <button type="button" className="mem-batch-bar__btn" onClick={onBatchEditTags}>
-        批量编辑标签
+        {t('batch.editTags')}
       </button>
       <span className="mem-batch-bar__spacer" />
-      <button type="button" className="mem-batch-bar__clear" onClick={onClear}>取消选择</button>
+      <button type="button" className="mem-batch-bar__clear" onClick={onClear}>{t('batch.clear')}</button>
     </div>
   )
 }

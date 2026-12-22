@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { providerService } from '../../services/provider'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Drawer } from '../../components/Common/Drawer'
@@ -25,13 +27,10 @@ type DrawerMode = 'closed' | 'detail' | 'edit' | 'create'
 /** 引导阶段：当前用户处于哪一步 */
 type OnboardingStage = 'no_provider' | 'no_global' | 'ready'
 
-const STEPS: ReadonlyArray<{ id: OnboardingStage; label: string; sub: string }> = [
-  { id: 'no_provider', label: '接入模型供应商', sub: '选择已有账号或服务' },
-  { id: 'no_global', label: '选择默认模型', sub: '能力和上下文自动填写' },
-  { id: 'ready', label: '开始聊天', sub: '收到真实回复后确认可用' },
-]
+const STEP_IDS: ReadonlyArray<OnboardingStage> = ['no_provider', 'no_global', 'ready']
 
 export const ProviderManagement: React.FC = () => {
+  const { t } = useTranslation('providers')
   const toast = useToast()
 
   const [providers, setProviders] = useState<ModelProvider[]>([])
@@ -73,7 +72,7 @@ export const ProviderManagement: React.FC = () => {
       setProviderReadError(false)
     } catch (err) {
       setProviderReadError(true)
-      toast.error(err instanceof Error ? err.message : '加载失败')
+      toast.error(err instanceof Error ? err.message : i18n.t('providers:management.loadFailed'))
     } finally {
       setLoading(false)
     }
@@ -99,7 +98,7 @@ export const ProviderManagement: React.FC = () => {
         ? 'no_global'
         : 'ready'
 
-  const stageIndex = STEPS.findIndex(s => s.id === stage)
+  const stageIndex = STEP_IDS.indexOf(stage)
 
   // 选择全局默认 LLM 时，下拉的 provider 仍然存在（避免悬空引用）
   const selectedGlobalProvider = providers.find(p => p.id === globalConfig.default_llm_provider_id)
@@ -122,7 +121,7 @@ export const ProviderManagement: React.FC = () => {
     } catch (err) {
       setProviderTestResults(prev => ({
         ...prev,
-        [id]: { status: 'error', error: err instanceof Error ? err.message : '测试失败' },
+        [id]: { status: 'error', error: err instanceof Error ? err.message : t('management.testFailed') },
       }))
     }
   }
@@ -133,9 +132,9 @@ export const ProviderManagement: React.FC = () => {
       const { references } = await providerService.getReferences(provider.id)
       if (references.length > 0) {
         setDeleteWarning({
-          title: '此供应商正在被使用',
+          title: t('management.inUseTitle'),
           items: references,
-          note: '删除后，上述配置将失效并需要重新设置。',
+          note: t('management.inUseNote'),
         })
       } else {
         setDeleteWarning(null)
@@ -152,7 +151,7 @@ export const ProviderManagement: React.FC = () => {
     try {
       setDeleting(true)
       await providerService.deleteProvider(deletedId)
-      toast.success('已删除')
+      toast.success(t('management.deleted'))
       if (selectedProviderId === deletedId) {
         setDrawerMode('closed')
         setSelectedProviderId(null)
@@ -166,7 +165,7 @@ export const ProviderManagement: React.FC = () => {
       // 全局默认指向自身已被删，引用悬空，需要重拉看 admin 是否清掉了
       if (wasGlobalDefault) await refreshGlobalConfig()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '删除失败')
+      toast.error(err instanceof Error ? err.message : t('management.deleteFailed'))
     } finally {
       setDeleting(false)
       setDeleteTarget(null)
@@ -206,7 +205,7 @@ export const ProviderManagement: React.FC = () => {
   }
 
   if (!configLoaded || (loading && providers.length === 0)) return <MainLayout><Loading /></MainLayout>
-  if (providerReadError || configReadError) return <MainLayout><h1>模型服务</h1><p role="alert">暂时无法读取模型配置，已有配置保持保留。</p><Button onClick={() => { void loadProviders(); void refreshGlobalConfig() }}>重新检查</Button></MainLayout>
+  if (providerReadError || configReadError) return <MainLayout><h1>{t('title')}</h1><p role="alert">{t('management.readError')}</p><Button onClick={() => { void loadProviders(); void refreshGlobalConfig() }}>{t('management.recheck')}</Button></MainLayout>
 
   return (
     <MainLayout>
@@ -214,10 +213,10 @@ export const ProviderManagement: React.FC = () => {
         <div className="provider-list-area">
           <header className="provider-page-header">
             <div className="provider-page-title-row">
-              <h1 className="provider-page-title">模型服务</h1>
+              <h1 className="provider-page-title">{t('title')}</h1>
             </div>
             <p className="provider-page-lede">
-              供应商提供模型服务，默认模型决定 CRABOT 平时用哪个模型。
+              {t('management.lede')}
             </p>
           </header>
 
@@ -234,8 +233,8 @@ export const ProviderManagement: React.FC = () => {
             <ProviderCallout
               variant="attention"
               mark="[02]"
-              title="下一步：选择默认模型"
-              sub="先选一个平时使用的模型，就可以开始聊天。"
+              title={t('management.nextStepTitle')}
+              sub={t('management.nextStepSub')}
               collapsedHint="+"
               expanded={globalExpanded}
               onToggle={() => setGlobalExpanded(v => !v)}
@@ -251,7 +250,7 @@ export const ProviderManagement: React.FC = () => {
               mark=""
               title={
                 <>
-                  默认模型
+                  {t('management.defaultModelTitle')}
                   <span className="provider-callout-value">
                     {selectedGlobalProvider
                       ? `${selectedGlobalProvider.name} · ${globalConfig.default_llm_model_id ?? ''}`
@@ -259,8 +258,8 @@ export const ProviderManagement: React.FC = () => {
                   </span>
                 </>
               }
-              sub="日常使用的默认模型。点击展开可以更换，单独配置的模型分工仍会保留。"
-              collapsedHint="更换模型"
+              sub={t('management.defaultModelSub')}
+              collapsedHint={t('management.changeModel')}
               expanded={globalExpanded}
               onToggle={() => setGlobalExpanded(v => !v)}
               providers={providers}
@@ -268,31 +267,31 @@ export const ProviderManagement: React.FC = () => {
             />
           )}
 
-          {stage === 'ready' && <><ModelCapabilities model={selectedGlobalProvider?.models.find(model => model.model_id === globalConfig.default_llm_model_id) ?? {}} /><Link to="/chat">去和 CRABOT 聊天 →</Link></>}
+          {stage === 'ready' && <><ModelCapabilities model={selectedGlobalProvider?.models.find(model => model.model_id === globalConfig.default_llm_model_id) ?? {}} /><Link to="/chat">{t('management.goChat')}</Link></>}
 
           {/* providers 列表 — 阶段 A 不显示（用户还没创建过任何 provider） */}
           {stage !== 'no_provider' && (
             <section className="provider-list-section">
               <div className="provider-list-section-header">
                 <div>
-                  <h2 className="provider-section-title">已接入的供应商</h2>
-                  <span className="provider-section-count">{providers.length} 个</span>
+                  <h2 className="provider-section-title">{t('management.connectedProviders')}</h2>
+                  <span className="provider-section-count">{t('management.providerCount', { count: providers.length })}</span>
                 </div>
-                <Button variant="primary" onClick={openCreateDrawer}>+ 添加供应商</Button>
+                <Button variant="primary" onClick={openCreateDrawer}>{t('management.addProvider')}</Button>
               </div>
 
               <div className="provider-search-bar">
                 <Input
-                  placeholder="按名称搜索..."
+                  placeholder={t('management.searchPlaceholder')}
                   value={searchQuery}
                   onChange={e => setSearchQuery(e.target.value)}
                 />
                 <Select
                   options={[
-                    { value: 'all', label: '全部状态' },
-                    { value: 'active', label: '正常' },
-                    { value: 'inactive', label: '未激活' },
-                    { value: 'error', label: '错误' },
+                    { value: 'all', label: t('management.filterAll') },
+                    { value: 'active', label: t('management.filterActive') },
+                    { value: 'inactive', label: t('management.filterInactive') },
+                    { value: 'error', label: t('management.filterError') },
                   ]}
                   value={statusFilter}
                   onChange={e => setStatusFilter(e.target.value as 'all' | ProviderStatus)}
@@ -301,7 +300,7 @@ export const ProviderManagement: React.FC = () => {
 
               <div className="provider-cards">
                 {filtered.length === 0 ? (
-                  <p className="provider-empty-search">没有匹配的供应商</p>
+                  <p className="provider-empty-search">{t('management.emptySearch')}</p>
                 ) : (
                   filtered.map(provider => {
                     const testResult = providerTestResults[provider.id]
@@ -318,26 +317,26 @@ export const ProviderManagement: React.FC = () => {
                             <span>{provider.name}</span>
                             <span className="provider-card-type">{provider.type}</span>
                             <StatusBadge status={provider.status}>
-                              {provider.status === 'active' ? '已保存配置' : provider.status === 'inactive' ? '未启用' : '错误'}
+                              {provider.status === 'active' ? t('management.statusActiveSaved') : provider.status === 'inactive' ? t('management.statusInactive') : t('management.statusError')}
                             </StatusBadge>
-                            {isDefault && <span className="provider-card-default-tag">默认模型</span>}
+                            {isDefault && <span className="provider-card-default-tag">{t('management.defaultTag')}</span>}
                           </div>
                           <div className="provider-card-actions">
                             <span className="provider-card-models">
-                              {provider.models.length} 个模型
+                              {t('management.modelCount', { count: provider.models.length })}
                             </span>
                             <ProviderTestBadge
                               result={testResult}
-                              successTooltip="base_url 测速：访问列表端点（GET /models 等），仅测连通性 + 鉴权"
+                              successTooltip={t('management.testSuccessTooltip')}
                               showErrorText
                               idleButton={
-                                <Tooltip content="访问 base_url 的列表端点，测端点连通性">
+                                <Tooltip content={t('management.testIdleTooltip')}>
                                   <Button
                                     variant="secondary"
                                     size="sm"
                                     onClick={e => handleTestProvider(e, provider.id)}
                                   >
-                                    base_url 测速
+                                    {t('management.testButton')}
                                   </Button>
                                 </Tooltip>
                               }
@@ -384,10 +383,10 @@ export const ProviderManagement: React.FC = () => {
         open={deleteTarget !== null}
         onConfirm={handleDeleteConfirm}
         onCancel={handleDeleteCancel}
-        title="删除供应商"
-        message={`确定要删除 "${deleteTarget?.name}" 吗？此操作不可撤销。`}
+        title={t('management.deleteTitle')}
+        message={t('management.deleteMessage', { name: deleteTarget?.name ?? '' })}
         warning={deleteWarning || undefined}
-        confirmText="确认删除"
+        confirmText={t('management.deleteConfirm')}
         confirmVariant="danger"
         loading={deleting}
       />
@@ -400,18 +399,19 @@ export const ProviderManagement: React.FC = () => {
 // ============================================================================
 
 const Stepper: React.FC<{ currentIndex: number }> = ({ currentIndex }) => {
+  const { t } = useTranslation('providers')
   return (
-    <ol className="provider-stepper" aria-label="配置进度">
-      {STEPS.map((step, idx) => {
+    <ol className="provider-stepper" aria-label={t('steps.ariaLabel')}>
+      {STEP_IDS.map((stepId, idx) => {
         const state = idx < currentIndex ? 'done' : idx === currentIndex ? 'active' : 'pending'
         return (
-          <li key={step.id} className={`provider-step provider-step-${state}`}>
+          <li key={stepId} className={`provider-step provider-step-${state}`}>
             <span className="provider-step-num">{`[${String(idx + 1).padStart(2, '0')}]`}</span>
             <div className="provider-step-text">
-              <span className="provider-step-label">{step.label}</span>
-              <span className="provider-step-sub">{step.sub}</span>
+              <span className="provider-step-label">{t(`steps.${stepId}.label`)}</span>
+              <span className="provider-step-sub">{t(`steps.${stepId}.sub`)}</span>
             </div>
-            {idx < STEPS.length - 1 && <span className="provider-step-rail" aria-hidden />}
+            {idx < STEP_IDS.length - 1 && <span className="provider-step-rail" aria-hidden />}
           </li>
         )
       })}
@@ -420,24 +420,25 @@ const Stepper: React.FC<{ currentIndex: number }> = ({ currentIndex }) => {
 }
 
 const NoProviderHero: React.FC<{ onCreate: () => void }> = ({ onCreate }) => {
+  const { t } = useTranslation('providers')
   return (
     <section className="provider-hero">
       <div className="provider-hero-mark">[01]</div>
-      <h2 className="provider-hero-title">接入第一个模型供应商</h2>
-      <p className="provider-hero-lede">选择你已经在用的供应商、账号或本地模型服务，接入后就能与 CRABOT 聊天、一起做事。</p>
+      <h2 className="provider-hero-title">{t('hero.title')}</h2>
+      <p className="provider-hero-lede">{t('hero.lede')}</p>
       <ul className="provider-hero-bullets">
         <li>
-          <span className="provider-hero-bullet-h">从厂商导入</span>
-          <span>—— 选预置厂商 + 填 API key，自动拉模型列表，一分钟完事</span>
+          <span className="provider-hero-bullet-h">{t('hero.presetTitle')}</span>
+          <span>{t('hero.presetDesc')}</span>
         </li>
         <li>
-          <span className="provider-hero-bullet-h">手动配置</span>
-          <span>—— 适合自托管 / Ollama / LiteLLM 等任何 OpenAI 兼容端点</span>
+          <span className="provider-hero-bullet-h">{t('hero.manualTitle')}</span>
+          <span>{t('hero.manualDesc')}</span>
         </li>
       </ul>
       <div className="provider-hero-cta-row">
-        <Button variant="primary" onClick={onCreate}>开始配置</Button>
-        <span className="provider-hero-note">支持 OpenAI · Anthropic · Gemini · ChatGPT 订阅</span>
+        <Button variant="primary" onClick={onCreate}>{t('hero.startButton')}</Button>
+        <span className="provider-hero-note">{t('hero.supportedNote')}</span>
       </div>
     </section>
   )

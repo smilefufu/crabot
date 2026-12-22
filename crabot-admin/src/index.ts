@@ -1,5 +1,5 @@
 import { verifyWorkspaceRecoveryAdmin } from './workspace-recovery-auth.js'
-import { assertWorkspaceExecutionAllowed, isExecutionProtectionStatus, workspaceMaintenancePending } from 'crabot-shared'
+import { assertWorkspaceExecutionAllowed, isExecutionProtectionStatus, workspaceMaintenancePending, detectSystemLocale, resolveLocale, type SupportedLocale } from 'crabot-shared'
 import { createWorkspaceFinalizationWeb } from './workspace-finalization-web.js'
 import { createWorkspaceRecoveryFinalizationWeb } from './workspace-recovery-finalization-web.js'
 import { createWorkspaceInterruptedFinalizationWeb } from './workspace-interrupted-finalization-web.js'
@@ -8876,6 +8876,7 @@ export class AdminModule extends ModuleBase {
       model_config: resolvedModelConfig,
       tmp_page_base_url: tmpPageBaseUrl,
       observability_retention_days: this.modelProviderManager.getGlobalConfig().observability_retention_days ?? 7,
+      locale: resolveLocale(this.modelProviderManager.getGlobalConfig().locale, detectSystemLocale()),
       mcp_servers: mcpServerConfigs,
       skills: this.skillManager.list()
         .filter((s) => {
@@ -12197,12 +12198,17 @@ export class AdminModule extends ModuleBase {
   /** §10.3 `GET /api/agent/workers` → `list_workers_admin`（§8.3）。 */
   /** §8.4/§10.3：GET /api/agent/managers —— exact Agent `list_managers_admin` 透传。 */
   private async handleListManagersApi(
-    _req: IncomingMessage,
+    req: IncomingMessage,
     res: ServerResponse,
     url: URL,
   ): Promise<void> {
     const page = parseIntParam(url.searchParams.get('page'), 1)
     const pageSize = parseIntParam(url.searchParams.get('page_size'), 20)
+    const acceptLang = typeof req.headers['accept-language'] === 'string' ? req.headers['accept-language'] : undefined
+    const locale = resolveLocale(
+      this.modelProviderManager.getGlobalConfig().locale,
+      acceptLang ? acceptLang.split(',')[0]?.split(';')[0]?.trim() : detectSystemLocale(),
+    )
     await this.proxyAgentRpc<
       { pagination: { page: number; page_size: number } },
       { items: Array<{ manager_key: string; [key: string]: unknown }>; pagination: unknown }
@@ -12211,11 +12217,14 @@ export class AdminModule extends ModuleBase {
       'list_managers_admin',
       { pagination: { page, page_size: pageSize } },
       undefined,
-      (result) => this.addManagerDisplayNames(result),
+      (result) => this.addManagerDisplayNames(result, locale),
     )
   }
 
-  private async addManagerDisplayNames<T extends { items: Array<{ manager_key: string }>; pagination: unknown }>(result: T): Promise<T & { items: Array<T['items'][number] & { display_name: string }> }> {
+  private async addManagerDisplayNames<T extends { items: Array<{ manager_key: string }>; pagination: unknown }>(
+    result: T,
+    locale: SupportedLocale = resolveLocale(this.modelProviderManager.getGlobalConfig().locale, detectSystemLocale()),
+  ): Promise<T & { items: Array<T['items'][number] & { display_name: string }> }> {
     const sessionsByChannel = new Map<string, Map<string, { title: string }>>()
     // Agent 分页上限100；每个页面只 exact lookup 页面里需要的 session_id，不扫描 channel 全历史。
     const pairs = result.items.slice(0, 100).flatMap((item) => {
@@ -12236,26 +12245,29 @@ export class AdminModule extends ModuleBase {
     }))
     return {
       ...result,
-      items: result.items.map((item) => ({ ...item, display_name: this.managerDisplayName(item.manager_key, sessionsByChannel) })),
+      items: result.items.map((item) => ({ ...item, display_name: this.managerDisplayName(item.manager_key, sessionsByChannel, locale) })),
     }
   }
 
   private managerDisplayName(
     managerKey: string,
     sessionsByChannel: ReadonlyMap<string, ReadonlyMap<string, { title: string }>>,
+    locale: SupportedLocale = 'zh-CN',
   ): string {
     const separator = managerKey.indexOf('::')
     if (separator < 1) return managerKey
     const channelId = managerKey.slice(0, separator)
     const sessionId = managerKey.slice(separator + 2)
     if (channelId === 'admin-web') {
-      if (sessionId === 'admin-chat') return 'Admin Web · 聊天'
-      if (sessionId === 'system-tasks') return 'Admin Web · 系统任务'
+      if (sessionId === 'admin-chat') return locale === 'en' ? 'Admin Web · Chat' : 'Admin Web · 聊天'
+      if (sessionId === 'system-tasks') return locale === 'en' ? 'Admin Web · System Tasks' : 'Admin Web · 系统任务'
     }
     const session = sessionsByChannel.get(channelId)?.get(sessionId)
     if (!session?.title) return managerKey
     const channel = this.channelManager.getInstance(channelId)
-    const platformLabels: Record<string, string> = { wechat: '微信', feishu: '飞书', telegram: 'Telegram', web: 'Web' }
+    const platformLabels: Record<string, string> = locale === 'en'
+      ? { wechat: 'WeChat', feishu: 'Feishu', dingtalk: 'DingTalk', slack: 'Slack', telegram: 'Telegram', matrix: 'Matrix', voice: 'Voice', web: 'Web' }
+      : { wechat: '微信', feishu: '飞书', dingtalk: '钉钉', slack: 'Slack', telegram: 'Telegram', matrix: 'Matrix', voice: '语音', web: 'Web' }
     const platform = platformLabels[channel?.platform ?? ''] ?? channel?.platform ?? channelId
     const rawChannelName = channel?.name ?? channelId
     const cleanedChannelName = rawChannelName

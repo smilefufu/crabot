@@ -9,9 +9,11 @@
  */
 import React from 'react'
 import { useNavigate } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { chatService } from '../../services/chat'
+import { formatDateTime } from '../../utils/format'
 import { MessageMedia } from './MessageMedia'
 import { TaskStatusIcon } from './TaskStatusIcon'
 import type { ChatMessage, ChatTaskSnapshot } from '../../types/chat'
@@ -37,11 +39,13 @@ interface ChatMessageItemProps {
 }
 
 export const ChatMessageItem = React.memo(function ChatMessageItem({ message, onContextMenu, taskSnapshot, highlighted }: ChatMessageItemProps) {
+  const { t } = useTranslation('chat')
   const navigate = useNavigate()
   const isUser = message.role === 'user'
 
   // task_created 消息（含历史存量）渲染为居中单行系统提示样式，不挂右键引用、不挂任务图标
-  if (message.task_id && message.content.text?.startsWith('已创建任务')) {
+  // 注意：此处匹配后端下发的历史/现网文本前缀「已创建任务」，不可随 UI 语言翻译
+  if (message.task_id && message.content.text?.startsWith('已创建任务')) { // i18n-ignore backend prefix
     return (
       <div style={{ textAlign: 'center', margin: '0.75rem 0' }}>
         <span style={{ fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
@@ -51,7 +55,7 @@ export const ChatMessageItem = React.memo(function ChatMessageItem({ message, on
             href="#"
             style={{ color: 'var(--primary)', marginLeft: '0.5rem', textDecoration: 'none' }}
           >
-            详情 →
+            {t('message.detailsLink')}
           </a>
         </span>
       </div>
@@ -64,8 +68,8 @@ export const ChatMessageItem = React.memo(function ChatMessageItem({ message, on
     if (message.reply_type !== 'task_completed' && message.reply_type !== 'task_failed') return null
 
     const hints = {
-      task_completed: { text: '✓ 任务已完成', color: 'var(--success)' },
-      task_failed: { text: '✗ 任务执行失败', color: 'var(--error)' },
+      task_completed: { text: t('message.taskCompleted'), color: 'var(--success)' },
+      task_failed: { text: t('message.taskFailed'), color: 'var(--error)' },
     } as const
 
     const hint = hints[message.reply_type]
@@ -193,7 +197,7 @@ export const ChatMessageItem = React.memo(function ChatMessageItem({ message, on
       {/* 「已接收」标记（user 消息；agent commit 后经 chat_acknowledge 打标，对齐 channel acknowledged reaction） */}
       {isUser && message.acknowledged_at && (
         <span
-          title={`已接收 ${new Date(message.acknowledged_at).toLocaleString()}`}
+          title={t('message.acknowledged', { time: formatDateTime(message.acknowledged_at) })}
           style={{ fontSize: '0.78rem', color: 'var(--text-secondary)', flexShrink: 0 }}
         >
           ✓

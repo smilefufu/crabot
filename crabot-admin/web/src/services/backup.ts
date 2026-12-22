@@ -2,6 +2,7 @@
  * 备份导出 API 客户端。
  */
 import { api, fetchAdmin } from './api'
+import i18n from '../i18n'
 
 export interface BackupOptions {
   categories: string[]
@@ -26,7 +27,7 @@ export async function downloadBackup(categories: string[], includeSecrets: boole
   })
   if (!res.ok) {
     const body = await res.json().catch(() => ({})) as { error?: string }
-    throw new Error(body.error ?? '导出失败')
+    throw new Error(body.error ?? i18n.t('common:backup.exportFailed'))
   }
   const disposition = res.headers.get('Content-Disposition') ?? ''
   const match = disposition.match(/filename="([^"]+)"/)

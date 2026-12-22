@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react'
 import { flushSync } from 'react-dom'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
+import { formatDate } from '../../utils/format'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { chatService } from '../../services/chat'
 import type { ChatMessageContent, ChatServerMessage, ChatTaskSnapshot, ConnectionStatus } from '../../types/chat'
@@ -23,15 +26,20 @@ export function chatConnectionLabel(
   startupGraceExpired: boolean,
 ): { color: string; text: string } {
   if (desktop && status === 'error' && !everConnected && !startupGraceExpired) {
-    return { color: '#f59e0b', text: '服务启动中…' }
+    return { color: '#f59e0b', text: i18n.t('chat:connection.startingUp') }
   }
-  const syncText = { synced: '已同步', syncing: '正在同步...', partial: '状态未完全同步', error: '状态未完全同步' }[syncStatus]
+  const syncText = {
+    synced: i18n.t('chat:connection.synced'),
+    syncing: i18n.t('chat:connection.syncing'),
+    partial: i18n.t('chat:connection.partial'),
+    error: i18n.t('chat:connection.partial'),
+  }[syncStatus]
   return {
-    connecting: { color: '#f59e0b', text: '连接中...' },
+    connecting: { color: '#f59e0b', text: i18n.t('chat:connection.connecting') },
     connected: { color: syncStatus === 'synced' ? '#10b981' : '#f59e0b', text: syncText },
-    disconnected: { color: '#94a3b8', text: '已断开' },
-    error: { color: '#ef4444', text: '连接错误' },
-    replaced: { color: '#94a3b8', text: '聊天已在另一个窗口打开' },
+    disconnected: { color: '#94a3b8', text: i18n.t('chat:connection.disconnected') },
+    error: { color: '#ef4444', text: i18n.t('chat:connection.error') },
+    replaced: { color: '#94a3b8', text: i18n.t('chat:connection.replaced') },
   }[status]
 }
 
@@ -44,18 +52,19 @@ function sameLocalDay(a: string, b: string): boolean {
   return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate()
 }
 
-/** 日期分隔标签：今天 / 昨天 / yyyy年M月d日 */
+/** 日期分隔标签：今天 / 昨天 / 本地化完整日期 */
 function formatDateLabel(ts: string): string {
   const d = new Date(ts)
   const now = new Date()
-  if (sameLocalDay(ts, now.toISOString())) return '今天'
+  if (sameLocalDay(ts, now.toISOString())) return i18n.t('chat:date.today')
   const yesterday = new Date(now)
   yesterday.setDate(now.getDate() - 1)
-  if (sameLocalDay(ts, yesterday.toISOString())) return '昨天'
-  return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日`
+  if (sameLocalDay(ts, yesterday.toISOString())) return i18n.t('chat:date.yesterday')
+  return formatDate(d, { year: 'numeric', month: 'long', day: 'numeric' })
 }
 
 export const Chat: React.FC = () => {
+  const { t } = useTranslation('chat')
   const pendingSend = useRef<{ id: string; text: string; files: File[] } | null>(null)
   const toast = useToast()
   const [messages, setMessages] = useState<MessageState[]>([])
@@ -454,7 +463,7 @@ export const Chat: React.FC = () => {
     } else if (message.type === 'chat_error') {
       // 占位气泡退役后无原地收口对象：错误以普通系统提示呈现（toast）。
       // 失败说明（fail-loud）另经 chat_push 作为独立消息到达，与此不重复。
-      toast.error(message.error || '消息处理失败')
+      toast.error(message.error || i18n.t('chat:errors.processFailed'))
 
     }
   }
@@ -466,7 +475,7 @@ export const Chat: React.FC = () => {
     const list = Array.from(incoming)
     const valid = list.filter((f) => f.size <= 25 * 1024 * 1024)
     if (valid.length < list.length) {
-      toast.warning(`${list.length - valid.length} 个文件超过 25MB 已忽略`)
+      toast.warning(i18n.t('chat:attachments.oversized', { count: list.length - valid.length }))
     }
     // 生成 objectURL 用于预览缩略图
     valid.forEach((f) => {
@@ -567,8 +576,8 @@ export const Chat: React.FC = () => {
         && typeof error.body === 'object' && error.body !== null
         && (error.body as { code?: unknown }).code === 'EXECUTION_PROTECTION_UNAVAILABLE'
       toast.error(executionProtectionUnavailable
-        ? '执行保护当前不可用，消息未发送。请到「设置 → 执行保护」查看原因，修复后再发送'
-        : (uncertain ? '发送结果尚未确认，草稿已保留。原样重试会核对同一条消息。' : '发送失败，草稿已保留，请重试'))
+        ? t('errors.executionProtectionUnavailable')
+        : (uncertain ? t('errors.sendUncertain') : t('errors.sendFailed')))
     } finally {
       if (isCurrent()) setIsSending(false)
     }
@@ -648,7 +657,8 @@ export const Chat: React.FC = () => {
   const composeWithQuote = (text: string): string => {
     if (!quote) return text
     const quoted = quote.text.split('\n').map((l) => `> ${l}`).join('\n')
-    return `> 引用${quote.role === 'user' ? '我' : ' CRABOT'}的消息：\n${quoted}\n\n${text}`
+    const header = quote.role === 'user' ? t('quote.composedHeaderMe') : t('quote.composedHeaderBot')
+    return `${header}\n${quoted}\n\n${text}`
   }
 
   // 连接状态指示器
@@ -681,7 +691,7 @@ export const Chat: React.FC = () => {
               cursor: 'pointer',
             }}
           >
-            {connectionStatus === 'connected' ? '重新同步' : '重连'}
+            {connectionStatus === 'connected' ? t('connection.resync') : t('connection.reconnect')}
           </button>
         )}
       </div>
@@ -710,20 +720,20 @@ export const Chat: React.FC = () => {
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <h1 style={{ fontSize: '2rem', fontWeight: 700 }}>聊天</h1>
+            <h1 style={{ fontSize: '2rem', fontWeight: 700 }}>{t('header.title')}</h1>
             <button
               onClick={() => setShowSettings(true)}
-              title="聊天媒体设置"
+              title={t('header.settingsTitle')}
               style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '1.1rem', color: 'var(--text-secondary)' }}
             >
               ⚙
             </button>
             <button
               onClick={() => setShowClearConfirm(true)}
-              title="清空聊天记录"
+              title={t('header.clearTitle')}
               style={{ background: 'transparent', border: 'none', cursor: 'pointer', fontSize: '0.85rem', color: 'var(--text-secondary)', padding: '0.25rem 0.5rem' }}
             >
-              清空
+              {t('header.clearButton')}
             </button>
           </div>
           {renderConnectionStatus()}
@@ -767,7 +777,7 @@ export const Chat: React.FC = () => {
                 color: 'var(--text-secondary)',
               }}
             >
-              你好，我是 CRABOT。发条消息，开始和你的 AI 伙伴相处吧。
+              {t('empty.greeting')}
             </div>
           ) : (
             <>
@@ -776,12 +786,12 @@ export const Chat: React.FC = () => {
               {loadingMore && (
                 <div style={{ textAlign: 'center', padding: '0.5rem', color: 'var(--text-secondary)' }}>
                   <div className="spinner" style={{ width: '16px', height: '16px', borderWidth: '2px', display: 'inline-block', verticalAlign: 'middle' }} />
-                  <span style={{ marginLeft: '0.5rem', fontSize: '0.85rem' }}>加载更多...</span>
+                  <span style={{ marginLeft: '0.5rem', fontSize: '0.85rem' }}>{t('history.loadingMore')}</span>
                 </div>
               )}
               {!hasMore && messages.length > 0 && (
                 <div style={{ textAlign: 'center', padding: '0.5rem', color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
-                  已加载全部消息
+                  {t('history.allLoaded')}
                 </div>
               )}
               {messages.map((message, i) => {
@@ -846,7 +856,7 @@ export const Chat: React.FC = () => {
               }}
             >
               <span style={{ fontSize: '1rem' }}>↓</span>
-              {unreadCount > 0 ? `${unreadCount} 条新消息` : '回到最新'}
+              {unreadCount > 0 ? t('scroll.unread', { count: unreadCount }) : t('scroll.backToLatest')}
             </button>
           )}
         </div>
@@ -878,7 +888,7 @@ export const Chat: React.FC = () => {
               userSelect: 'none',
             }}
           >
-            引用
+            {t('quote.floatingButton')}
           </button>
         )}
 
@@ -899,7 +909,7 @@ export const Chat: React.FC = () => {
             }}
           >
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              引用{quote.role === 'user' ? '我' : ' CRABOT'}：{quote.text.slice(0, 80)}
+              {t(quote.role === 'user' ? 'quote.prefixMe' : 'quote.prefixBot', { text: quote.text.slice(0, 80) })}
             </span>
             <button
               onClick={() => setQuote(null)}
@@ -956,7 +966,7 @@ export const Chat: React.FC = () => {
                     background: 'none', border: 'none', cursor: 'pointer',
                     color: 'var(--text-secondary)', fontSize: '0.9rem', padding: '0 2px',
                   }}
-                  title="移除附件"
+                  title={t('attachments.removeTitle')}
                 >
                   ✕
                 </button>
@@ -992,7 +1002,7 @@ export const Chat: React.FC = () => {
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={connectionStatus !== 'connected'}
-            title="添加附件"
+            title={t('attachments.addTitle')}
             style={{
               background: 'transparent',
               border: '1px solid var(--border)',
@@ -1020,7 +1030,7 @@ export const Chat: React.FC = () => {
             onCompositionEnd={() => { isComposingRef.current = false }}
             onBlur={() => { isComposingRef.current = false }}
             onKeyDown={handleKeyDown}
-            placeholder={connectionStatus === 'connected' ? '输入消息，可粘贴或拖拽附件...' : '等待连接...'}
+            placeholder={connectionStatus === 'connected' ? t('input.placeholder') : t('input.waitingPlaceholder')}
             disabled={connectionStatus !== 'connected'}
             className="input"
             style={{ flex: 1, resize: 'none', overflowY: 'auto', maxHeight: '160px', lineHeight: '1.5', fontFamily: 'inherit' }}
@@ -1032,19 +1042,19 @@ export const Chat: React.FC = () => {
               className="btn btn-primary"
               style={{ padding: '0.5rem 1.5rem' }}
             >
-              {isSending ? '发送中...' : '发送'}
+              {isSending ? t('input.sending') : t('input.send')}
             </button>
             <button
               onClick={toggleSendMode}
               title={sendMode === 'enter'
-                ? '当前：Enter 发送，Shift+Enter 换行（点击切换）'
-                : `当前：Enter 换行，${modifiedSendKey} 发送（点击切换）`}
+                ? t('input.modeEnterTitle')
+                : t('input.modeModTitle', { key: modifiedSendKey })}
               style={{
                 background: 'transparent', border: 'none', cursor: 'pointer',
                 fontSize: '0.7rem', color: 'var(--text-secondary)', padding: 0, whiteSpace: 'nowrap',
               }}
             >
-              {sendMode === 'enter' ? 'Enter 发送 ⇄' : `${modifiedSendKey} 发送 ⇄`}
+              {sendMode === 'enter' ? t('input.modeEnterLabel') : t('input.modeModLabel', { key: modifiedSendKey })}
             </button>
           </div>
         </div>
@@ -1064,9 +1074,9 @@ export const Chat: React.FC = () => {
           }}
           onCopy={() => {
             navigator.clipboard.writeText(contextMenu.message.content.text ?? '').then(() => {
-              toast.success('已复制')
+              toast.success(t('errors.copySuccess'))
             }).catch(() => {
-              toast.error('复制失败')
+              toast.error(t('errors.copyFailed'))
             })
           }}
           onDelete={() => {
@@ -1078,7 +1088,7 @@ export const Chat: React.FC = () => {
             // 服务端消息调接口删，成功后还会推 chat_message_deleted，前端 filter 为幂等
             if (!msg.message_id.startsWith('msg_')) {
               chatService.deleteMessage(msg.message_id).catch(() => {
-                toast.error('删除失败')
+                toast.error(t('errors.deleteFailed'))
               })
             }
           }}
@@ -1089,9 +1099,9 @@ export const Chat: React.FC = () => {
       {/* 清空聊天历史二次确认 */}
       <ConfirmModal
         open={showClearConfirm}
-        title="清空聊天记录"
-        message="确定清空全部聊天记录吗？此操作不可撤销。"
-        confirmText="清空"
+        title={t('clearModal.title')}
+        message={t('clearModal.message')}
+        confirmText={t('clearModal.confirm')}
         confirmVariant="danger"
         loading={isClearingMessages}
         onCancel={() => setShowClearConfirm(false)}
@@ -1103,9 +1113,9 @@ export const Chat: React.FC = () => {
             setWaitingRequests(new Map())
             setTaskStatuses(new Map())
             setShowClearConfirm(false)
-            toast.success('已清空')
+            toast.success(t('errors.clearSuccess'))
           } catch {
-            toast.error('清空失败')
+            toast.error(t('errors.clearFailed'))
           } finally {
             setIsClearingMessages(false)
           }

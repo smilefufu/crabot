@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { MemoryGraphData, MemoryGraphNode, MemoryGraphEdge } from '../../../../services/memoryV2'
 import { stepForce, type SimNode, type SimEdge } from '../utils/forceLayout'
 
@@ -15,14 +16,6 @@ const EDGE_COLORS: Record<EdgeType, string> = {
   source_case: '#60a5fa',
   invalidated: '#f87171',
   version: '#c084fc',
-}
-
-const EDGE_LABELS: Record<EdgeType, string> = {
-  membership: '归属',
-  link: '关联',
-  source_case: '来源案例',
-  invalidated: '已失效',
-  version: '版本',
 }
 
 const MEMORY_TYPE_COLORS: Record<string, string> = {
@@ -54,6 +47,7 @@ export interface MemoryGraphPanelProps {
 }
 
 export const MemoryGraphPanel: React.FC<MemoryGraphPanelProps> = ({ data }) => {
+  const { t } = useTranslation('memory')
   const nodeById = useMemo(
     () => new Map(data.nodes.map(n => [n.id, n])),
     [data.nodes],
@@ -295,24 +289,24 @@ export const MemoryGraphPanel: React.FC<MemoryGraphPanelProps> = ({ data }) => {
     <div className="mem-graph">
       <div className="mem-graph__bar">
         <span className="mem-graph__stat">
-          图谱：{data.stats.node_count} 节点，{data.stats.edge_count} 边
+          {t('graph.stats', { nodes: data.stats.node_count, edges: data.stats.edge_count })}
         </span>
         <div className="mem-graph__zoom">
-          <button type="button" className="mem-graph__zoom-btn" onClick={() => zoomBy(1.25)} title="放大">＋</button>
-          <button type="button" className="mem-graph__zoom-btn" onClick={() => zoomBy(0.8)} title="缩小">－</button>
-          <button type="button" className="mem-graph__zoom-btn" onClick={fitView} title="适配视图">适配</button>
+          <button type="button" className="mem-graph__zoom-btn" onClick={() => zoomBy(1.25)} title={t('graph.zoomIn')}>＋</button>
+          <button type="button" className="mem-graph__zoom-btn" onClick={() => zoomBy(0.8)} title={t('graph.zoomOut')}>－</button>
+          <button type="button" className="mem-graph__zoom-btn" onClick={fitView} title={t('graph.fitTitle')}>{t('graph.fit')}</button>
           <span className="mem-graph__zoom-level">{Math.round(view.k * 100)}%</span>
         </div>
         <div className="mem-graph__toggles">
-          {ALL_EDGE_TYPES.map(t => (
-            <label key={t} className="mem-graph__toggle">
+          {ALL_EDGE_TYPES.map(edgeType => (
+            <label key={edgeType} className="mem-graph__toggle">
               <input
                 type="checkbox"
-                checked={!hiddenTypes.has(t)}
-                onChange={() => toggleEdgeType(t)}
+                checked={!hiddenTypes.has(edgeType)}
+                onChange={() => toggleEdgeType(edgeType)}
               />
-              <span className="mem-graph__swatch" style={{ background: EDGE_COLORS[t] }} />
-              {EDGE_LABELS[t]}
+              <span className="mem-graph__swatch" style={{ background: EDGE_COLORS[edgeType] }} />
+              {t(`graph.edges.${edgeType}`)}
             </label>
           ))}
         </div>
@@ -324,7 +318,7 @@ export const MemoryGraphPanel: React.FC<MemoryGraphPanelProps> = ({ data }) => {
           className="mem-graph__canvas"
           viewBox={`0 0 ${W} ${H}`}
           role="img"
-          aria-label="记忆图谱"
+          aria-label={t('graph.canvasAria')}
           style={{ cursor: 'grab', touchAction: 'none' }}
           onMouseDown={onCanvasMouseDown}
           onClick={() => { if (!panRef.current) setSelectedId(null) }}
@@ -405,14 +399,14 @@ export const MemoryGraphPanel: React.FC<MemoryGraphPanelProps> = ({ data }) => {
           {selectedNode ? (
             <NodeDetail node={selectedNode} />
           ) : (
-            <div className="mem-graph__detail-empty">滚轮缩放 · 拖背景平移 · 拖节点固定 · 点节点看详情</div>
+            <div className="mem-graph__detail-empty">{t('graph.emptyDetail')}</div>
           )}
           <div className="mem-graph__legend">
-            <div className="mem-graph__legend-title">节点类型</div>
-            <LegendItem color={MEMORY_TYPE_COLORS.concept} label="概念 concept" />
-            <LegendItem color={MEMORY_TYPE_COLORS.fact} label="事实 fact" />
-            <LegendItem color={MEMORY_TYPE_COLORS.lesson} label="教训 lesson" />
-            <LegendItem color={ENTITY_COLOR} label="实体 entity（菱形）" />
+            <div className="mem-graph__legend-title">{t('graph.legendTitle')}</div>
+            <LegendItem color={MEMORY_TYPE_COLORS.concept} label={t('graph.legendConcept')} />
+            <LegendItem color={MEMORY_TYPE_COLORS.fact} label={t('graph.legendFact')} />
+            <LegendItem color={MEMORY_TYPE_COLORS.lesson} label={t('graph.legendLesson')} />
+            <LegendItem color={ENTITY_COLOR} label={t('graph.legendEntity')} />
           </div>
         </aside>
       </div>
@@ -427,26 +421,30 @@ const LegendItem: React.FC<{ color: string; label: string }> = ({ color, label }
   </div>
 )
 
-const NodeDetail: React.FC<{ node: MemoryGraphNode }> = ({ node }) => (
-  <div className="mem-graph__detail-card">
-    <div className="mem-graph__detail-kind">{node.kind === 'entity' ? '实体' : '记忆'}</div>
-    {node.kind === 'entity' ? (
-      <>
-        <Field label="名称" value={node.name} />
-        <Field label="实体类型" value={node.entity_type} />
-        <Field label="ID" value={node.id} mono />
-      </>
-    ) : (
-      <>
-        <Field label="摘要" value={node.brief} />
-        <Field label="类型" value={node.type} />
-        <Field label="成熟度" value={node.maturity} />
-        {node.invalidated ? <Field label="状态" value="已失效" /> : null}
-        <Field label="ID" value={node.id} mono />
-      </>
-    )}
-  </div>
-)
+const NodeDetail: React.FC<{ node: MemoryGraphNode }> = ({ node }) => {
+  const { t } = useTranslation('memory')
+
+  return (
+    <div className="mem-graph__detail-card">
+      <div className="mem-graph__detail-kind">{node.kind === 'entity' ? t('graph.kindEntity') : t('graph.kindMemory')}</div>
+      {node.kind === 'entity' ? (
+        <>
+          <Field label={t('graph.fieldName')} value={node.name} />
+          <Field label={t('graph.fieldEntityType')} value={node.entity_type} />
+          <Field label={t('graph.fieldId')} value={node.id} mono />
+        </>
+      ) : (
+        <>
+          <Field label={t('graph.fieldBrief')} value={node.brief} />
+          <Field label={t('graph.fieldType')} value={node.type} />
+          <Field label={t('graph.fieldMaturity')} value={node.maturity} />
+          {node.invalidated ? <Field label={t('graph.fieldStatus')} value={t('graph.statusInvalidated')} /> : null}
+          <Field label={t('graph.fieldId')} value={node.id} mono />
+        </>
+      )}
+    </div>
+  )
+}
 
 const Field: React.FC<{ label: string; value?: string; mono?: boolean }> = ({ label, value, mono }) => (
   <div className="mem-graph__field">

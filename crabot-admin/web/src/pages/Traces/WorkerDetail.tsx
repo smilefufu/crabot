@@ -4,9 +4,12 @@ import type { ExecutionObservation } from 'crabot-shared/dist/execution-observat
  * 默认隐藏的协议事件仍可在「技术事件」模式查看，cursor 与读接口语义不变。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import { Link, useParams } from 'react-router-dom'
 import { Loading } from '../../components/Common/Loading'
 import { MainLayout } from '../../components/Layout/MainLayout'
+import i18n from '../../i18n'
+import { formatDateTime, formatTime } from '../../utils/format'
 import {
   agentObservabilityService,
   type LedgerWorker,
@@ -22,21 +25,47 @@ import { ExecutionFacts } from './ExecutionFacts'
 import { RequestAuthority } from './RequestAuthority'
 import type { WorkerRequestAuthorityView } from '../../services/agent-observability'
 
-const IMPL_LABEL: Record<WorkerIncarnation['impl'], string> = {
-  builtin: '内置',
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  legacy: '旧版记录',
+function implLabel(impl: WorkerIncarnation['impl']): string {
+  switch (impl) {
+    case 'builtin': return i18n.t('tasks:workerDetail.impl.builtin')
+    case 'claude-code': return 'Claude Code'
+    case 'codex': return 'Codex'
+    case 'legacy': return i18n.t('tasks:workerDetail.impl.legacy')
+  }
 }
-const INCARNATION_STATE_LABEL: Record<string, string> = {
-  running: '执行中', idle: '等输入', exited: '已结束',
+
+function incarnationStateLabel(state: string): string {
+  switch (state) {
+    case 'running':
+    case 'idle':
+    case 'exited':
+      return i18n.t(`tasks:workerDetail.incarnationState.${state}`)
+    default:
+      return state
+  }
 }
-const SOURCE_LABEL: Record<string, string> = { harness: '执行器', native: '原生记录', legacy: '旧版记录' }
-const ORIGIN_LABEL: Record<LedgerWorker['origin']['trigger_type'], string> = {
-  message: '消息', scheduled: '定时任务', system: '系统',
+
+function sourceLabel(source: string): string {
+  switch (source) {
+    case 'harness':
+    case 'native':
+    case 'legacy':
+      return i18n.t(`tasks:workerDetail.source.${source}`)
+    default:
+      return source
+  }
 }
-const KIND_LABEL: Record<WorkerTraceEvent['kind'], string> = {
-  message: '消息', llm_call: '模型调用', tool_call: '工具调用', tool_result: '工具结果', thinking: '思考', lifecycle: '生命周期', error: '错误',
+
+function originLabel(triggerType: LedgerWorker['origin']['trigger_type']): string {
+  return i18n.t(`tasks:workerDetail.origin.${triggerType}`)
+}
+
+function kindLabel(kind: WorkerTraceEvent['kind']): string {
+  return i18n.t(`tasks:workerDetail.kind.${kind}`)
+}
+
+function subagentStatusLabel(status: WorkerSubagentSummary['status']): string {
+  return i18n.t(`tasks:workerDetail.subagentStatus.${status}`)
 }
 const ACTIVITY_TONE_COLOR: Record<ActivityTone, string> = {
   manager: 'var(--info)', worker: 'var(--success)', tool: 'var(--warning)', status: 'var(--text-muted)', failure: 'var(--error)',
@@ -137,43 +166,66 @@ function lifecycleActivity(event: WorkerTraceEvent): ActivityEntry | undefined {
   if (event.source !== 'harness') return undefined
   const detail = asRecord(event.detail)
   if (event.summary.startsWith('legacy_imported')) {
-    return { event, label: '历史记录', tone: 'status', body: '已导入旧版运行记录' }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.history'), tone: 'status', body: i18n.t('tasks:workerDetail.lifecycle.legacyImported') }
   }
   if (event.summary.startsWith('spawned')) {
-    const impl = typeof detail?.impl === 'string' ? IMPL_LABEL[detail.impl as WorkerIncarnation['impl']] ?? detail.impl : undefined
-    return { event, label: '任务状态', tone: 'status', body: impl ? `已由 ${impl} 启动` : '已启动' }
+    const impl = typeof detail?.impl === 'string'
+      ? (['builtin', 'claude-code', 'codex', 'legacy'].includes(detail.impl) ? implLabel(detail.impl as WorkerIncarnation['impl']) : detail.impl)
+      : undefined
+    return {
+      event,
+      label: i18n.t('tasks:workerDetail.lifecycle.taskState'),
+      tone: 'status',
+      body: impl ? i18n.t('tasks:workerDetail.lifecycle.spawnedWithImpl', { impl }) : i18n.t('tasks:workerDetail.lifecycle.spawned'),
+    }
   }
   if (event.summary.startsWith('state_changed')) {
-    const state = typeof detail?.to === 'string' ? INCARNATION_STATE_LABEL[detail.to] ?? detail.to : undefined
+    const state = typeof detail?.to === 'string' ? incarnationStateLabel(detail.to) : undefined
     const reason = typeof detail?.reason === 'string' ? detail.reason : undefined
     if (detail?.to === 'exited' && reason && reason !== 'completed') {
-      return { event, label: '任务异常退出', tone: 'failure', body: `已结束：${reason}` }
+      return { event, label: i18n.t('tasks:workerDetail.lifecycle.abnormalExit'), tone: 'failure', body: i18n.t('tasks:workerDetail.lifecycle.exitedReason', { reason }) }
     }
-    return { event, label: '任务状态', tone: 'status', body: state ? `状态变为：${state}` : event.summary }
+    return {
+      event,
+      label: i18n.t('tasks:workerDetail.lifecycle.taskState'),
+      tone: 'status',
+      body: state ? i18n.t('tasks:workerDetail.lifecycle.stateChanged', { state }) : event.summary,
+    }
   }
   if (event.summary.startsWith('exited')) {
     const reason = failureReason(detail, event.summary)
-    return { event, label: '任务异常退出', tone: 'failure', body: `已结束：${reason}` }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.abnormalExit'), tone: 'failure', body: i18n.t('tasks:workerDetail.lifecycle.exitedReason', { reason }) }
   }
   if (event.summary.startsWith('killed')) {
-    const reason = typeof detail?.reason === 'string' ? `：${detail.reason}` : ''
-    return { event, label: '任务状态', tone: 'status', body: `已停止${reason}` }
+    const reason = typeof detail?.reason === 'string' ? detail.reason : undefined
+    return {
+      event,
+      label: i18n.t('tasks:workerDetail.lifecycle.taskState'),
+      tone: 'status',
+      body: reason ? i18n.t('tasks:workerDetail.lifecycle.killedWithReason', { reason }) : i18n.t('tasks:workerDetail.lifecycle.killed'),
+    }
   }
   if (event.summary.startsWith('superseded')) {
-    return { event, label: '任务状态', tone: 'status', body: '已交接到新的化身' }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.taskState'), tone: 'status', body: i18n.t('tasks:workerDetail.lifecycle.superseded') }
   }
   if (event.summary.startsWith('resumed')) {
-    const fromSeq = typeof detail?.from_seq === 'number' ? `从化身 #${detail.from_seq} ` : ''
-    return { event, label: '任务状态', tone: 'status', body: `已${fromSeq}恢复执行` }
+    return {
+      event,
+      label: i18n.t('tasks:workerDetail.lifecycle.taskState'),
+      tone: 'status',
+      body: typeof detail?.from_seq === 'number'
+        ? i18n.t('tasks:workerDetail.lifecycle.resumedFrom', { seq: detail.from_seq })
+        : i18n.t('tasks:workerDetail.lifecycle.resumed'),
+    }
   }
   if (event.summary.startsWith('input_delivery_failed')) {
-    return { event, label: '投递失败', tone: 'failure', body: failureReason(detail, event.summary) }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.deliveryFailed'), tone: 'failure', body: failureReason(detail, event.summary) }
   }
   if (event.summary.startsWith('query_completed')) {
-    return { event, label: '侧问完成', tone: 'status', body: '临时侧问已完成，可在相应化身中查看结果' }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.queryCompleted'), tone: 'status', body: i18n.t('tasks:workerDetail.lifecycle.queryCompletedBody') }
   }
   if (event.summary.startsWith('query_failed')) {
-    return { event, label: '侧问失败', tone: 'failure', body: failureReason(detail, event.summary) }
+    return { event, label: i18n.t('tasks:workerDetail.lifecycle.queryFailed'), tone: 'failure', body: failureReason(detail, event.summary) }
   }
   return undefined
 }
@@ -183,25 +235,32 @@ function activityFor(event: WorkerTraceEvent, actorLabel: string, isSubagentTrac
   if (progress) {
     // 快照可能携带旧错误；只有错误事件或本次压缩失败进入历史活动。
     const failed = event.kind === 'error' || (progress.event === 'compaction_finished' && !!progress.runtime.error)
-    return failed ? { event, label: '请求或执行错误', tone: 'failure', body: runtimeEventText(event)! } : undefined
+    return failed ? { event, label: i18n.t('tasks:workerDetail.activity.runtimeError'), tone: 'failure', body: runtimeEventText(event)! } : undefined
   }
   if (event.source === 'legacy') {
-    return { event, label: '历史记录', tone: 'status', body: event.summary }
+    return { event, label: i18n.t('tasks:workerDetail.activity.history'), tone: 'status', body: event.summary }
   }
   if (event.kind === 'message' && event.role === 'user') {
-    return { event, label: !isSubagentTrace && event.source === 'native' ? '输入' : `${actorLabel} 指令`, tone: 'manager', body: messageText(event) }
+    return {
+      event,
+      label: !isSubagentTrace && event.source === 'native'
+        ? i18n.t('tasks:workerDetail.activity.input')
+        : i18n.t('tasks:workerDetail.activity.actorInstruction', { actor: actorLabel }),
+      tone: 'manager',
+      body: messageText(event),
+    }
   }
   if (event.kind === 'message' && event.role === 'assistant') {
-    return { event, label: `${actorLabel} 文本`, tone: 'worker', body: messageText(event) }
+    return { event, label: i18n.t('tasks:workerDetail.activity.actorText', { actor: actorLabel }), tone: 'worker', body: messageText(event) }
   }
   if (event.kind === 'tool_call') {
-    return { event, label: '工具调用', tone: 'tool', title: toolName(event), body: toolArguments(event) }
+    return { event, label: i18n.t('tasks:workerDetail.activity.toolCall'), tone: 'tool', title: toolName(event), body: toolArguments(event) }
   }
   if (event.kind === 'tool_result') {
-    return { event, label: '工具结果', tone: 'tool', body: toolResult(event) }
+    return { event, label: i18n.t('tasks:workerDetail.activity.toolResult'), tone: 'tool', body: toolResult(event) }
   }
   if (event.kind === 'error') {
-    return { event, label: '执行器错误', tone: 'failure', body: failureReason(asRecord(event.detail), event.summary) }
+    return { event, label: i18n.t('tasks:workerDetail.activity.executorError'), tone: 'failure', body: failureReason(asRecord(event.detail), event.summary) }
   }
   if (event.kind === 'lifecycle') return lifecycleActivity(event)
   return undefined
@@ -255,7 +314,7 @@ function mainlineIncarnation(incarnations: WorkerIncarnation[]): WorkerIncarnati
 }
 
 function oneLine(text: string): string {
-  return text.replace(/\s+/g, ' ').trim() || '（无摘要）'
+  return text.replace(/\s+/g, ' ').trim() || i18n.t('tasks:workerDetail.activity.noSummary')
 }
 
 function formatDetail(text: string): string {
@@ -268,11 +327,13 @@ function formatDetail(text: string): string {
 
 function activityPreview(entry: ActivityEntry): string {
   if (entry.event.kind === 'tool_call') {
-    const name = entry.title ? `调用 ${entry.title}` : '工具调用'
-    if (entry.result) return `${name} · 已返回结果`
-    return hasExplicitCallId(entry.event) ? `${name} · 执行中` : name
+    const name = entry.title
+      ? i18n.t('tasks:workerDetail.activity.callTool', { name: entry.title })
+      : i18n.t('tasks:workerDetail.activity.toolCall')
+    if (entry.result) return `${name} · ${i18n.t('tasks:workerDetail.activity.returnedResult')}`
+    return hasExplicitCallId(entry.event) ? `${name} · ${i18n.t('tasks:workerDetail.activity.executing')}` : name
   }
-  if (entry.event.kind === 'tool_result') return '工具结果'
+  if (entry.event.kind === 'tool_result') return i18n.t('tasks:workerDetail.activity.toolResult')
   return oneLine(entry.body)
 }
 
@@ -285,34 +346,35 @@ function DetailText({ children }: { children: string }) {
 }
 
 function TimelineEvent({ entry, expanded, onToggle, workerId }: { entry: ActivityEntry; expanded: boolean; onToggle: () => void; workerId: string }) {
+  const { t } = useTranslation('tasks')
   const preview = activityPreview(entry)
-  const action = expanded ? '收起详情' : '展开详情'
+  const action = expanded ? t('workerDetail.activity.collapseDetail') : t('workerDetail.activity.expandDetail')
   return (
     <article style={{ borderBottom: '1px solid var(--border)' }}>
-      <button type="button" aria-expanded={expanded} aria-label={`${entry.label}：${preview}，${action}`} onClick={onToggle} style={{ display: 'grid', gridTemplateColumns: 'minmax(44px, 62px) minmax(76px, 112px) minmax(0, 1fr) auto', gap: 10, alignItems: 'center', width: '100%', padding: '9px 0', border: 0, borderRadius: 0, background: 'transparent', color: 'inherit', font: 'inherit', fontSize: 13, textAlign: 'left', cursor: 'pointer' }}>
+      <button type="button" aria-expanded={expanded} aria-label={t('workerDetail.activity.eventAria', { label: entry.label, preview, action })} onClick={onToggle} style={{ display: 'grid', gridTemplateColumns: 'minmax(44px, 62px) minmax(76px, 112px) minmax(0, 1fr) auto', gap: 10, alignItems: 'center', width: '100%', padding: '9px 0', border: 0, borderRadius: 0, background: 'transparent', color: 'inherit', font: 'inherit', fontSize: 13, textAlign: 'left', cursor: 'pointer' }}>
         <time style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: 12 }}>
-          {entry.event.ts ? new Date(entry.event.ts).toLocaleTimeString('zh-CN', { hour12: false }) : ''}
+          {entry.event.ts ? formatTime(entry.event.ts, { hour12: false }) : ''}
         </time>
         <span style={{ color: ACTIVITY_TONE_COLOR[entry.tone], fontSize: 12, fontWeight: 700 }}>{entry.label}</span>
         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{preview}</span>
-        <span aria-hidden="true" style={{ color: 'var(--text-muted)', fontSize: 12 }}>{expanded ? '收起' : '展开'}</span>
+        <span aria-hidden="true" style={{ color: 'var(--text-muted)', fontSize: 12 }}>{expanded ? t('workerDetail.activity.collapse') : t('workerDetail.activity.expand')}</span>
       </button>
       {expanded && (
         <div style={{ padding: '0 0 12px 72px', minWidth: 0 }}>
           {entry.event.kind === 'tool_call' ? (
             <>
-              <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>输入{entry.title ? ` · ${entry.title}` : ''}</div>
+              <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{t('workerDetail.activity.inputLabel')}{entry.title ? ` · ${entry.title}` : ''}</div>
               <DetailText>{entry.body}</DetailText>
               {entry.result && (
                 <>
-                  <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, margin: '10px 0 4px' }}>输出</div>
+                  <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, margin: '10px 0 4px' }}>{t('workerDetail.activity.outputLabel')}</div>
                   <DetailText>{entry.result}</DetailText>
                 </>
               )}
             </>
           ) : entry.event.kind === 'tool_result' ? (
             <>
-              <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>输出</div>
+              <div style={{ color: 'var(--text-muted)', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>{t('workerDetail.activity.outputLabel')}</div>
               <DetailText>{entry.body}</DetailText>
             </>
           ) : (
@@ -320,7 +382,7 @@ function TimelineEvent({ entry, expanded, onToggle, workerId }: { entry: Activit
           )}
           {entry.subagentId && (
             <Link to={`/traces/workers/${encodeURIComponent(workerId)}/subagents/${encodeURIComponent(entry.subagentId)}`} style={{ display: 'inline-block', marginTop: 10, color: 'var(--primary)', fontSize: 12 }}>
-              查看子 Agent
+              {t('workerDetail.activity.viewSubagent')}
             </Link>
           )}
         </div>
@@ -330,24 +392,25 @@ function TimelineEvent({ entry, expanded, onToggle, workerId }: { entry: Activit
 }
 
 function TechnicalEvent({ event, expanded, onToggle, workerId }: { event: WorkerTraceEvent; expanded: boolean; onToggle: () => void; workerId: string }) {
-  const source = event.source ? SOURCE_LABEL[event.source] ?? event.source : '—'
-  const label = `${source} · ${KIND_LABEL[event.kind]}`
-  const action = expanded ? '收起详情' : '展开详情'
+  const { t } = useTranslation('tasks')
+  const source = event.source ? sourceLabel(event.source) : '—'
+  const label = `${source} · ${kindLabel(event.kind)}`
+  const action = expanded ? t('workerDetail.activity.collapseDetail') : t('workerDetail.activity.expandDetail')
   const childId = subagentId(event)
   return (
     <article style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-muted)' }}>
-      <button type="button" aria-expanded={expanded} aria-label={`${label}：${oneLine(event.summary)}，${action}`} onClick={onToggle} style={{ display: 'grid', gridTemplateColumns: 'minmax(44px, 62px) minmax(76px, 112px) minmax(0, 1fr) auto', gap: 10, alignItems: 'center', width: '100%', padding: '9px 0', border: 0, borderRadius: 0, background: 'transparent', color: 'inherit', fontFamily: 'var(--font-mono)', fontSize: 12, textAlign: 'left', cursor: 'pointer' }}>
-        <time>{event.ts ? new Date(event.ts).toLocaleTimeString('zh-CN', { hour12: false }) : ''}</time>
+      <button type="button" aria-expanded={expanded} aria-label={t('workerDetail.activity.eventAria', { label, preview: oneLine(event.summary), action })} onClick={onToggle} style={{ display: 'grid', gridTemplateColumns: 'minmax(44px, 62px) minmax(76px, 112px) minmax(0, 1fr) auto', gap: 10, alignItems: 'center', width: '100%', padding: '9px 0', border: 0, borderRadius: 0, background: 'transparent', color: 'inherit', fontFamily: 'var(--font-mono)', fontSize: 12, textAlign: 'left', cursor: 'pointer' }}>
+        <time>{event.ts ? formatTime(event.ts, { hour12: false }) : ''}</time>
         <span>{label}</span>
         <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{oneLine(event.summary)}</span>
-        <span aria-hidden="true">{expanded ? '收起' : '展开'}</span>
+        <span aria-hidden="true">{expanded ? t('workerDetail.activity.collapse') : t('workerDetail.activity.expand')}</span>
       </button>
       {expanded && (
         <div style={{ padding: '0 0 12px 72px' }}>
           {event.detail !== undefined && <DetailText>{JSON.stringify(event.detail)}</DetailText>}
           {childId && (
             <Link to={`/traces/workers/${encodeURIComponent(workerId)}/subagents/${encodeURIComponent(childId)}`} style={{ display: 'inline-block', marginTop: 10, color: 'var(--primary)', fontSize: 12 }}>
-              查看子 Agent
+              {t('workerDetail.activity.viewSubagent')}
             </Link>
           )}
         </div>
@@ -359,7 +422,7 @@ function TechnicalEvent({ event, expanded, onToggle, workerId }: { event: Worker
 export function Timeline({
   workerId,
   seq,
-  heading = '活动记录',
+  heading,
   actorLabel = 'Worker',
   isSubagentTrace = false,
   loadTrace,
@@ -371,6 +434,8 @@ export function Timeline({
   isSubagentTrace?: boolean
   loadTrace?: (cursor?: string) => Promise<{ events: WorkerTraceEvent[]; next_cursor?: string; unavailable_reason?: string }>
 }) {
+  const { t, i18n: i18nInstance } = useTranslation('tasks')
+  const resolvedHeading = heading ?? t('workerDetail.timeline.defaultHeading')
   const [events, setEvents] = useState<WorkerTraceEvent[]>([])
   const [nextCursor, setNextCursor] = useState<string | undefined>(undefined)
   const [unavailableReason, setUnavailableReason] = useState<string | undefined>(undefined)
@@ -385,7 +450,7 @@ export function Timeline({
   const inFlight = useRef<number | undefined>(undefined)
   const cursorRef = useRef<string | undefined>(undefined)
   const invalidRef = useRef(false)
-  const projected = useMemo(() => projectTimeline(events, actorLabel, isSubagentTrace), [events, actorLabel, isSubagentTrace])
+  const projected = useMemo(() => projectTimeline(events, actorLabel, isSubagentTrace), [events, actorLabel, isSubagentTrace, i18nInstance.language])
 
   const load = useCallback(async (cursor?: string) => {
     const current = generation.current
@@ -464,24 +529,24 @@ export function Timeline({
     setExpandedEntry(undefined)
   }
   return (
-    <section style={{ maxWidth: 930 }} aria-label="任务活动">
+    <section style={{ maxWidth: 930 }} aria-label={t('workerDetail.timeline.ariaLabel')}>
       {!isSubagentTrace && <WorkerRuntime runtime={runtime} stale={!!error || cursorInvalid} />}
-      {error && <div role="status" style={{ color: 'var(--error)', padding: '8px 0' }}>数据已过期，刷新失败：{error}</div>}
+      {error && <div role="status" style={{ color: 'var(--error)', padding: '8px 0' }}>{t('workerDetail.timeline.staleRefresh', { error })}</div>}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 11 }}>
-        <h2 style={{ fontSize: 15, margin: 0 }}>{heading}</h2>
+        <h2 style={{ fontSize: 15, margin: 0 }}>{resolvedHeading}</h2>
         <div style={{ display: 'inline-flex', gap: 2, padding: 2, border: '1px solid var(--border-highlight)', borderRadius: 6, background: 'var(--bg-primary)' }}>
           <button type="button" aria-pressed={mode === 'human'} onClick={() => selectMode('human')} style={{ border: 0, borderRadius: 4, padding: '5px 9px', background: mode === 'human' ? 'var(--primary)' : 'transparent', color: mode === 'human' ? 'var(--text-on-primary)' : 'var(--text-secondary)', fontWeight: mode === 'human' ? 600 : 400, transition: 'background 0.15s ease, color 0.15s ease' }}>
-            对话与操作
+            {t('workerDetail.timeline.modeHuman')}
           </button>
           <button type="button" aria-pressed={mode === 'technical'} onClick={() => selectMode('technical')} style={{ border: 0, borderRadius: 4, padding: '5px 9px', background: mode === 'technical' ? 'var(--primary)' : 'transparent', color: mode === 'technical' ? 'var(--text-on-primary)' : 'var(--text-secondary)', fontWeight: mode === 'technical' ? 600 : 400, transition: 'background 0.15s ease, color 0.15s ease' }}>
-            技术事件 {projected.technical.length}
+            {t('workerDetail.timeline.modeTechnical', { count: projected.technical.length })}
           </button>
         </div>
       </div>
       <div style={{ borderTop: '1px solid var(--border)' }}>
         {unavailableReason && <div style={{ fontSize: 12, color: 'var(--color-warning, #d97706)', padding: '4px 0' }}>{unavailableReason}</div>}
         {visibleEvents.length === 0 ? (
-          <div style={{ color: 'var(--text-muted)', padding: 12 }}>{mode === 'human' ? '该化身暂无可读活动。' : '该化身暂无技术事件。'}</div>
+          <div style={{ color: 'var(--text-muted)', padding: 12 }}>{mode === 'human' ? t('workerDetail.timeline.emptyHuman') : t('workerDetail.timeline.emptyTechnical')}</div>
         ) : mode === 'human' ? (
           humanPageEvents.map((entry, index) => {
             const entryKey = `activity-${pageStart + index}-${entry.event.ts}-${entry.event.kind}-${callId(entry.event) ?? ''}`
@@ -495,20 +560,20 @@ export function Timeline({
         )}
         {cursorInvalid && (
           <div style={{ fontSize: 12, color: 'var(--color-warning, #d97706)', padding: '8px 0' }}>
-            游标已失效。
+            {t('workerDetail.timeline.cursorInvalid')}
             <button type="button" onClick={() => { invalidRef.current = false; setCursorInvalid(false); setEvents([]); setPage(1); setExpandedEntry(undefined); void load(undefined) }} style={{ marginLeft: 8 }}>
-              从头重新加载
+              {t('workerDetail.timeline.reloadFromStart')}
             </button>
           </div>
         )}
         {!cursorInvalid && (visibleEvents.length > 0 || nextCursor) && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', paddingTop: 10 }}>
-            <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>第 {page} / {pageCount} 页</span>
+            <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>{t('common.pageOf', { page, total: pageCount })}</span>
             <div style={{ display: 'flex', gap: 8 }}>
-              <button type="button" disabled={page === 1} onClick={() => { setPage((current) => current - 1); setExpandedEntry(undefined) }}>上一页</button>
-              <button type="button" disabled={page === pageCount} onClick={() => { setPage((current) => current + 1); setExpandedEntry(undefined) }}>下一页</button>
-              {page < pageCount && <button type="button" onClick={() => setPage(pageCount)}>最新活动</button>}
-              {nextCursor && <button type="button" disabled={refreshing} onClick={() => void checkNewActivity()}>{refreshing ? '读取中…' : '检查新活动'}</button>}
+              <button type="button" disabled={page === 1} onClick={() => { setPage((current) => current - 1); setExpandedEntry(undefined) }}>{t('common.prevPage')}</button>
+              <button type="button" disabled={page === pageCount} onClick={() => { setPage((current) => current + 1); setExpandedEntry(undefined) }}>{t('common.nextPage')}</button>
+              {page < pageCount && <button type="button" onClick={() => setPage(pageCount)}>{t('workerDetail.timeline.latestActivity')}</button>}
+              {nextCursor && <button type="button" disabled={refreshing} onClick={() => void checkNewActivity()}>{refreshing ? t('common.loading') : t('workerDetail.timeline.checkNew')}</button>}
             </div>
           </div>
         )}
@@ -517,13 +582,9 @@ export function Timeline({
   )
 }
 
-const SUBAGENT_STATUS_LABEL: Record<WorkerSubagentSummary['status'], string> = {
-  running: '执行中', completed: '已完成', failed: '失败', stopped: '已停止', interrupted: '已中断', unknown: '状态未知',
-}
-
 function formatSubagentStartedAt(value: string | undefined): string {
-  if (!value) return '开始时间未知'
-  return new Date(value).toLocaleString('zh-CN', {
+  if (!value) return i18n.t('tasks:workerDetail.subagents.startTimeUnknown')
+  return formatDateTime(value, {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   })
 }
@@ -534,13 +595,18 @@ function formatSubagentDuration(subagent: WorkerSubagentSummary): string | undef
   const end = Date.parse(subagent.ended_at ?? new Date().toISOString())
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined
   const minutes = Math.floor((end - start) / 60_000)
-  if (minutes < 1) return subagent.status === 'running' ? '已运行不足 1 分钟' : '用时不足 1 分钟'
+  if (minutes < 1) {
+    return i18n.t(subagent.status === 'running' ? 'tasks:workerDetail.subagents.runningUnderMin' : 'tasks:workerDetail.subagents.elapsedUnderMin')
+  }
   const hours = Math.floor(minutes / 60)
-  const label = subagent.status === 'running' ? '已运行' : '用时'
-  return hours > 0 ? `${label} ${hours} 小时 ${minutes % 60} 分钟` : `${label} ${minutes} 分钟`
+  const label = i18n.t(subagent.status === 'running' ? 'tasks:workerDetail.subagents.runningPrefix' : 'tasks:workerDetail.subagents.elapsedPrefix')
+  return hours > 0
+    ? i18n.t('tasks:workerDetail.subagents.hoursMinutes', { label, hours, minutes: minutes % 60 })
+    : i18n.t('tasks:workerDetail.subagents.minutes', { label, minutes })
 }
 
 function WorkerSubagentsPanel({ workerId }: { workerId: string }) {
+  const { t } = useTranslation('tasks')
   const [subagents, setSubagents] = useState<WorkerSubagentSummary[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -562,15 +628,15 @@ function WorkerSubagentsPanel({ workerId }: { workerId: string }) {
   if (!error && subagents.length === 0) return null
 
   return (
-    <section aria-label="子 Agent" style={{ maxWidth: 930, marginTop: 30 }}>
+    <section aria-label={t('workerDetail.subagents.title')} style={{ maxWidth: 930, marginTop: 30 }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, marginBottom: 10 }}>
         <div>
-          <h2 style={{ fontSize: 15, margin: 0 }}>子 Agent</h2>
-          <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 3 }}>该 Worker 直接启动的子 Agent</div>
+          <h2 style={{ fontSize: 15, margin: 0 }}>{t('workerDetail.subagents.title')}</h2>
+          <div style={{ color: 'var(--text-muted)', fontSize: 12, marginTop: 3 }}>{t('workerDetail.subagents.subtitle')}</div>
         </div>
-        <button type="button" onClick={() => void load()} disabled={loading}>{loading ? '读取中…' : '刷新'}</button>
+        <button type="button" onClick={() => void load()} disabled={loading}>{loading ? t('common.loading') : t('common.refresh')}</button>
       </div>
-      {error && <div style={{ color: 'var(--color-warning, #d97706)', fontSize: 12, padding: '8px 0' }}>子 Agent 暂不可用：{error}</div>}
+      {error && <div style={{ color: 'var(--color-warning, #d97706)', fontSize: 12, padding: '8px 0' }}>{t('workerDetail.subagents.unavailable', { error })}</div>}
       {subagents.length > 0 && (
         <div style={{ borderTop: '1px solid var(--border)' }}>
           {subagents.map((subagent) => {
@@ -585,8 +651,8 @@ function WorkerSubagentsPanel({ workerId }: { workerId: string }) {
                   <span style={{ display: 'block', whiteSpace: 'nowrap' }}>{formatSubagentStartedAt(subagent.started_at)}</span>
                   {duration && <span style={{ display: 'block', marginTop: 3 }}>{duration}</span>}
                 </span>
-                <span style={{ fontSize: 12 }}>{SUBAGENT_STATUS_LABEL[subagent.status]}</span>
-                <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>查看 →</span>
+                <span style={{ fontSize: 12 }}>{subagentStatusLabel(subagent.status)}</span>
+                <span aria-hidden="true" style={{ color: 'var(--text-muted)' }}>{t('workerDetail.subagents.viewLink')}</span>
               </Link>
             )
           })}
@@ -598,14 +664,15 @@ function WorkerSubagentsPanel({ workerId }: { workerId: string }) {
 
 function terminalLabel(view: WorkerTerminalView): string {
   switch (view.kind) {
-    case 'live_terminal': return '当前终端画面'
-    case 'final_terminal': return '最终终端画面'
-    case 'headless_text': return '无头文本输出'
-    case 'unavailable': return '终端画面不可用'
+    case 'live_terminal': return i18n.t('tasks:workerDetail.terminal.live')
+    case 'final_terminal': return i18n.t('tasks:workerDetail.terminal.final')
+    case 'headless_text': return i18n.t('tasks:workerDetail.terminal.headless')
+    case 'unavailable': return i18n.t('tasks:workerDetail.terminal.unavailable')
   }
 }
 
 function OutputPanel({ workerId, seq }: { workerId: string; seq?: number }) {
+  const { t } = useTranslation('tasks')
   const [terminal, setTerminal] = useState<WorkerTerminalView | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -630,29 +697,25 @@ function OutputPanel({ workerId, seq }: { workerId: string; seq?: number }) {
   return (
     <div>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
-        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{terminal ? terminalLabel(terminal) : '读取终端画面'}</span>
-        <button type="button" onClick={() => void load()} disabled={loading}>{loading ? '刷新中' : '刷新画面'}</button>
+        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{terminal ? terminalLabel(terminal) : t('workerDetail.terminal.loading')}</span>
+        <button type="button" onClick={() => void load()} disabled={loading}>{loading ? t('workerDetail.terminal.refreshing') : t('workerDetail.terminal.refresh')}</button>
       </div>
-      {error && <div style={{ color: 'var(--color-warning, #d97706)', fontSize: 12, marginBottom: 8 }}>终端画面暂不可用：{error}</div>}
+      {error && <div style={{ color: 'var(--color-warning, #d97706)', fontSize: 12, marginBottom: 8 }}>{t('workerDetail.terminal.error', { error })}</div>}
       {terminal?.kind === 'unavailable' ? (
-        <div style={{ color: 'var(--text-muted)', padding: 12 }}>不可用原因：{terminal.unavailable_reason}</div>
+        <div style={{ color: 'var(--text-muted)', padding: 12 }}>{t('workerDetail.terminal.unavailableReason', { reason: terminal.unavailable_reason })}</div>
       ) : (
       <pre style={{ background: 'var(--bg-muted, #f6f6f6)', padding: 12, borderRadius: 8, maxHeight: 320, overflow: 'auto', fontSize: 12, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-        {terminal?.text || '（无内容）'}
+        {terminal?.text || t('workerDetail.terminal.empty')}
       </pre>
       )}
     </div>
   )
 }
 
-function formatTimestamp(value: string | undefined): string {
-  return value ? new Date(value).toLocaleString('zh-CN') : '—'
-}
-
 function incarnationRole(incarnation: WorkerIncarnation, mainline: boolean): string {
-  if (mainline) return '主线'
-  if (incarnation.forked_from !== undefined) return `临时侧问（来自 #${incarnation.forked_from}）`
-  return '历史化身'
+  if (mainline) return i18n.t('tasks:workerDetail.role.mainline')
+  if (incarnation.forked_from !== undefined) return i18n.t('tasks:workerDetail.role.sideQuery', { seq: incarnation.forked_from })
+  return i18n.t('tasks:workerDetail.role.historical')
 }
 
 function OverviewFact({ label, children, accent = false, separated = false }: {
@@ -675,18 +738,20 @@ function IncarnationRow({ incarnation, mainline, onSelect, selected }: {
   selected: boolean
   onSelect: () => void
 }) {
+  const { t } = useTranslation('tasks')
   const role = incarnationRole(incarnation, mainline)
   return (
     <button type="button" onClick={onSelect} aria-pressed={selected} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(118px, 1fr))', gap: 12, width: '100%', padding: '10px 12px', border: 0, borderTop: '1px solid var(--border)', borderRadius: 0, background: selected ? 'var(--bg-muted)' : 'transparent', color: 'inherit', font: 'inherit', fontSize: 12, textAlign: 'left', cursor: 'pointer' }}>
       <span style={{ fontWeight: 700 }}>#{incarnation.seq} · {role}</span>
-      <span>{IMPL_LABEL[incarnation.impl]}</span>
-      <span style={{ color: 'var(--text-muted)' }}>{INCARNATION_STATE_LABEL[incarnation.state] ?? incarnation.state}{incarnation.ended_reason ? ` · ${incarnation.ended_reason}` : ''}</span>
-      <span style={{ color: 'var(--text-muted)' }}>{formatTimestamp(incarnation.started_at)}{incarnation.ended_at ? ` → ${formatTimestamp(incarnation.ended_at)}` : ' → 现在'}</span>
+      <span>{implLabel(incarnation.impl)}</span>
+      <span style={{ color: 'var(--text-muted)' }}>{incarnationStateLabel(incarnation.state)}{incarnation.ended_reason ? ` · ${incarnation.ended_reason}` : ''}</span>
+      <span style={{ color: 'var(--text-muted)' }}>{formatDateTime(incarnation.started_at)}{incarnation.ended_at ? ` → ${formatDateTime(incarnation.ended_at)}` : ` → ${t('workerDetail.now')}`}</span>
     </button>
   )
 }
 
 const WorkerDetailContent: React.FC = () => {
+  const { t } = useTranslation('tasks')
   const { workerId = '' } = useParams()
   const [worker, setWorker] = useState<LedgerWorker | null>(null)
   const [observations, setObservations] = useState<ExecutionObservation[]>([])
@@ -736,7 +801,7 @@ const WorkerDetailContent: React.FC = () => {
   }, [workerId])
 
   if (loading) return <Loading />
-  if (!worker) return <div style={{ color: 'var(--text-muted)', padding: 24 }}>任务详情暂不可用：{error ?? '未找到'}</div>
+  if (!worker) return <div style={{ color: 'var(--text-muted)', padding: 24 }}>{t('workerDetail.unavailable', { error: error ?? t('workerDetail.notFound') })}</div>
 
   const statePhrase = describeWorkerTask(worker.task)
 
@@ -745,9 +810,9 @@ const WorkerDetailContent: React.FC = () => {
   const selectedIncarnation = worker.incarnations.find((incarnation) => incarnation.seq === selectedSeq) ?? mainline
   return (
     <div style={{ maxWidth: 980 }}>
-      {error && <div role="status" style={{ color: 'var(--error)', marginBottom: 12 }}>任务状态数据已过期：{error}</div>}
+      {error && <div role="status" style={{ color: 'var(--error)', marginBottom: 12 }}>{t('workerDetail.staleState', { error })}</div>}
       <div style={{ marginBottom: 18 }}>
-        <Link to="/traces" style={{ color: 'var(--text-muted)', fontSize: 12 }}>← 返回任务列表</Link>
+        <Link to="/traces" style={{ color: 'var(--text-muted)', fontSize: 12 }}>{t('workerDetail.backToList')}</Link>
         <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: 16, marginTop: 8, flexWrap: 'wrap' }}>
           <div style={{ minWidth: 0 }}>
             <h1 style={{ fontSize: 22, lineHeight: 1.3, margin: 0 }}>{worker.task.title}</h1>
@@ -760,36 +825,43 @@ const WorkerDetailContent: React.FC = () => {
         {worker.task.halt && (
           <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
             {[
-              `停止于 ${new Date(worker.task.halt.halted_at).toLocaleString()}`,
-              ...(worker.task.halt.worker_self_report ? [`执行器自报${worker.task.halt.worker_self_report.outcome === 'failed' ? '失败' : '完成'}：${worker.task.halt.worker_self_report.summary}`] : []),
-              ...(worker.task.halt.stop_unverified ? ['停止未核验'] : []),
-              ...(worker.task.halt.detail ? [`详情：${worker.task.halt.detail}`] : []),
+              t('workerDetail.haltedAt', { time: formatDateTime(worker.task.halt.halted_at) }),
+              ...(worker.task.halt.worker_self_report
+                ? [t('workerDetail.selfReport', {
+                  outcome: worker.task.halt.worker_self_report.outcome === 'failed'
+                    ? t('workerDetail.selfReportFailed')
+                    : t('workerDetail.selfReportCompleted'),
+                  summary: worker.task.halt.worker_self_report.summary,
+                })]
+                : []),
+              ...(worker.task.halt.stop_unverified ? [t('workerDetail.stopUnverified')] : []),
+              ...(worker.task.halt.detail ? [t('workerDetail.haltDetail', { detail: worker.task.halt.detail })] : []),
             ].join(' · ')}
           </div>
         )}
         {worker.task.closed && (
           <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 6 }}>
-            {`关闭于 ${new Date(worker.task.closed.at).toLocaleString()}（${worker.task.closed.by}）${worker.task.closed.note ? ` · ${worker.task.closed.note}` : ''}`}
+            {`${t('workerDetail.closedAt', { time: formatDateTime(worker.task.closed.at), by: worker.task.closed.by })}${worker.task.closed.note ? ` · ${worker.task.closed.note}` : ''}`}
           </div>
         )}
       </div>
 
-      <section aria-label="任务概览" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', margin: '22px 0 28px', borderTop: '1px solid var(--border)', borderBottom: '1px solid var(--border)' }}>
-        <OverviewFact label="主线实现" accent>{mainline ? IMPL_LABEL[mainline.impl] : '—'}</OverviewFact>
-        <OverviewFact label="当前化身" separated>{selectedIncarnation ? `#${selectedIncarnation.seq} ${incarnationRole(selectedIncarnation, selectedIncarnation.seq === mainlineSeq)}` : '—'}</OverviewFact>
-        <OverviewFact label="回报目标" separated>{worker.report_to.channel_id} / {worker.report_to.session_id}</OverviewFact>
-        <OverviewFact label="最近活动" separated>{formatTimestamp(worker.updated_at)}</OverviewFact>
+      <section aria-label={t('workerDetail.overviewAria')} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', margin: '22px 0 28px', borderTop: '1px solid var(--border)', borderBottom: '1px solid var(--border)' }}>
+        <OverviewFact label={t('workerDetail.mainlineImpl')} accent>{mainline ? implLabel(mainline.impl) : '—'}</OverviewFact>
+        <OverviewFact label={t('workerDetail.currentIncarnation')} separated>{selectedIncarnation ? `#${selectedIncarnation.seq} ${incarnationRole(selectedIncarnation, selectedIncarnation.seq === mainlineSeq)}` : '—'}</OverviewFact>
+        <OverviewFact label={t('workerDetail.reportTarget')} separated>{worker.report_to.channel_id} / {worker.report_to.session_id}</OverviewFact>
+        <OverviewFact label={t('workerDetail.recentActivity')} separated>{formatDateTime(worker.updated_at)}</OverviewFact>
       </section>
 
       {worker.legacy_source && (
         <div style={{ background: 'var(--warning-bg)', border: '1px solid var(--warning-border)', borderRadius: 6, padding: 10, margin: '-12px 0 24px', color: 'var(--warning-text)' }}>
-          这是从旧版运行时导入的旧版记录，不代表当前可运行的任务化身。
-          {worker.legacy_source.trace_ids?.length ? ` 保留 ${worker.legacy_source.trace_ids.length} 条旧版追踪记录引用。` : ''}
+          {t('workerDetail.legacyBanner')}
+          {worker.legacy_source.trace_ids?.length ? ` ${t('workerDetail.legacyTraceCount', { count: worker.legacy_source.trace_ids.length })}` : ''}
         </div>
       )}
 
-      <section aria-label="化身链" style={{ maxWidth: 930 }}>
-        <h2 style={{ fontSize: 15, margin: '0 0 11px' }}>化身链</h2>
+      <section aria-label={t('workerDetail.incarnationChain')} style={{ maxWidth: 930 }}>
+        <h2 style={{ fontSize: 15, margin: '0 0 11px' }}>{t('workerDetail.incarnationChain')}</h2>
         <div style={{ borderBottom: '1px solid var(--border)' }}>
           {worker.incarnations.map((incarnation) => (
             <IncarnationRow key={incarnation.seq} incarnation={incarnation} mainline={incarnation.seq === mainlineSeq} selected={incarnation.seq === selectedSeq} onSelect={() => setSelectedSeq(incarnation.seq)} />
@@ -807,18 +879,18 @@ const WorkerDetailContent: React.FC = () => {
       <WorkerSubagentsPanel workerId={worker.worker_id} />
 
       <details style={{ maxWidth: 930, marginTop: 28, padding: '12px 14px', border: '1px solid var(--border)', background: 'var(--bg-muted)' }}>
-        <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>终端画面</summary>
+        <summary style={{ cursor: 'pointer', fontSize: 13, fontWeight: 600 }}>{t('workerDetail.terminal.summary')}</summary>
         <div style={{ marginTop: 12 }}><OutputPanel workerId={worker.worker_id} seq={selectedSeq} /></div>
       </details>
 
       <details style={{ maxWidth: 930, marginTop: 14, color: 'var(--text-muted)', fontSize: 12 }}>
-        <summary style={{ cursor: 'pointer' }}>运行上下文</summary>
+        <summary style={{ cursor: 'pointer' }}>{t('workerDetail.runtimeContext')}</summary>
         <div style={{ display: 'grid', gap: 4, marginTop: 10 }}>
-          <div>所属会话：<Link to={`/traces/managers/${encodeURIComponent(worker.manager_key)}`}>{managerDisplayName === undefined ? '正在读取名称…' : managerDisplayName ?? '名称暂不可用'}</Link></div>
-          {mainline?.workspace && <div>工作区：{worker.workspace_id
+          <div>{t('workerDetail.managerLabel')}<Link to={`/traces/managers/${encodeURIComponent(worker.manager_key)}`}>{managerDisplayName === undefined ? t('workerDetail.managerLoading') : managerDisplayName ?? t('workerDetail.managerUnavailable')}</Link></div>
+          {mainline?.workspace && <div>{t('workerDetail.workspaceLabel')}{worker.workspace_id
             ? <Link to={`/workspaces?workspace_id=${encodeURIComponent(worker.workspace_id)}`}>{mainline.workspace}</Link>
-            : <span style={{ fontFamily: 'var(--font-mono)' }}>{mainline.workspace}（历史记录未关联项目）</span>}</div>}
-          <div>来源：{ORIGIN_LABEL[worker.origin.trigger_type]}{worker.origin.spawned_by_episode ? ` · 执行轮次 ${worker.origin.spawned_by_episode.slice(0, 8)}` : ''}</div>
+            : <span style={{ fontFamily: 'var(--font-mono)' }}>{mainline.workspace}{t('workerDetail.workspaceUnlinked')}</span>}</div>}
+          <div>{t('workerDetail.originLabel')}{originLabel(worker.origin.trigger_type)}{worker.origin.spawned_by_episode ? ` · ${t('workerDetail.originEpisode', { id: worker.origin.spawned_by_episode.slice(0, 8) })}` : ''}</div>
         </div>
       </details>
     </div>

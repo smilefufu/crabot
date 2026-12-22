@@ -4,6 +4,7 @@ import type { ManagerKey } from './types.js'
 import { assembleDailyReflectionPrompt } from './daily-reflection-prompt.js'
 import { splitManagerKey } from './principal.js'
 import { guidanceCatalog } from '../guidance/catalog.js'
+import type { SupportedLocale } from 'crabot-shared'
 
 export interface PromptInputs {
   readonly computerUse?: boolean
@@ -15,6 +16,19 @@ export interface PromptInputs {
   readonly isBuiltinDailyReflection?: boolean
   readonly dialogProfile?: string
   readonly adminPersonality?: string
+  readonly locale?: SupportedLocale
+}
+
+export function buildLanguagePolicy(
+  locale: SupportedLocale | undefined,
+  isSystemThread: boolean,
+  isBuiltinDailyReflection?: boolean,
+): string {
+  const defaultLanguage = locale === 'en' ? 'English' : '简体中文'
+  if (isSystemThread || isBuiltinDailyReflection) {
+    return `## 输出语言 / Output Language\n\n当前为无当轮人类输入的系统任务/主动消息场景，请使用 **${defaultLanguage}** 撰写对外答复、通知与任务板摘要（除非任务内容本身明确要求其它语言）。`
+  }
+  return `## 输出语言 / Output Language\n\n- 回复人类消息时，**默认跟随用户当前消息所用语言**（用户明确指定语言时遵从用户要求）；例如用户用英文提问则全篇使用自然英文回复，不要夹杂中文内部术语。\n- 主动消息、系统通知、恢复汇报或无当轮用户输入时，默认使用 **${defaultLanguage}**。`
 }
 
 const LATEST_HUMAN_REQUIREMENTS = `以人类最新提出或确认的要求为准，未被修改的历史要求继续有效。最新要求与历史要求或约束冲突时，已明确覆盖的直接执行；覆盖意图不明确的，列清冲突点请人类确认，并按确认结果执行。同一决定已经明确，不重复确认。要求变化时，同步更新相关任务板和执行器委托。`
@@ -137,6 +151,7 @@ export function assembleManagerSystemPrompt(inputs: PromptInputs): string {
   if (inputs.dialogProfile) parts.push('## 对话对象档案\n\n' + inputs.dialogProfile)
   if (voice) parts.push(VOICE_REPLY_PROMPT)
   if (voice && requestMode === 'shared') parts.push(VOICE_MANAGEMENT_REQUEST_PROMPT)
+  parts.push(buildLanguagePolicy(inputs.locale, inputs.isSystemThread, inputs.isBuiltinDailyReflection))
   parts.push(executionResourceContext())
   return parts.join('\n\n')
 }

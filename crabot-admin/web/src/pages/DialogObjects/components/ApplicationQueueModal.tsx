@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo } from 'react'
 import { createPortal } from 'react-dom'
+import { useTranslation } from 'react-i18next'
 import { Button } from '../../../components/Common/Button'
 import type { DialogObjectApplication } from '../../../types'
 
@@ -19,10 +20,11 @@ interface ApplicationQueueModalProps {
 
 type Intent = DialogObjectApplication['intent']
 
-const INTENT_LABEL: Record<Intent, string> = {
-  pair: '认主申请',
-  apply: '普通申请',
+const INTENT_LABEL_KEYS: Record<Intent, string> = {
+  pair: 'applicationQueue.pairTitle',
+  apply: 'applicationQueue.applyTitle',
 }
+const CLAIM_COMMAND = '/认主' // i18n-ignore protocol slash command
 
 export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
   open,
@@ -37,6 +39,8 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
   onLinkMaster,
   onReject,
 }) => {
+  const { t } = useTranslation('social')
+
   useEffect(() => {
     if (!open) return
     const onKeyDown = (event: KeyboardEvent) => {
@@ -64,16 +68,16 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
   const renderListColumn = () => (
     <aside className="dlg-queue-list">
       {([
-        ['认主申请', 'pair', groupedApplications.pair],
-        ['普通申请', 'apply', groupedApplications.apply],
+        [t('applicationQueue.pairTitle'), 'pair', groupedApplications.pair],
+        [t('applicationQueue.applyTitle'), 'apply', groupedApplications.apply],
       ] as const).map(([title, variant, items]) => (
-        <section key={title} className="dlg-queue-list__group">
+        <section key={variant} className="dlg-queue-list__group">
           <header className="dlg-queue-list__group-header">
             <h3>{title}</h3>
             <span className="dlg-queue-list__count">{items.length}</span>
           </header>
           {items.length === 0 ? (
-            <div className="dlg-queue-list__empty">暂无</div>
+            <div className="dlg-queue-list__empty">{t('applicationQueue.groupEmpty')}</div>
           ) : (
             <ul className="dlg-queue-list__items">
               {items.map((item) => {
@@ -86,7 +90,7 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
                       className={`dlg-queue-list__item${active ? ' is-active' : ''}`}
                     >
                       <span className={`dlg-intent-badge dlg-intent-badge--${variant}`}>
-                        {variant === 'pair' ? '认主' : '申请'}
+                        {variant === 'pair' ? t('applicationQueue.pairBadge') : t('applicationQueue.applyBadge')}
                       </span>
                       <span className="dlg-queue-list__item-name">
                         {item.platform_display_name}
@@ -108,7 +112,7 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
       return (
         <div className="dlg-queue-detail dlg-queue-detail--empty">
           <div className="dlg-queue-detail__empty-icon">∅</div>
-          <p>暂无申请，等待新事件接入。</p>
+          <p>{t('applicationQueue.empty')}</p>
         </div>
       )
     }
@@ -116,31 +120,31 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
     const isPair = selectedApplication.intent === 'pair'
     const hint = isPair
       ? (masterFriendCount > 0
-          ? `当前已有 ${masterFriendCount} 个 Master，可直接并入现有 Master。`
-          : '当前没有 Master，可直接创建新的 Master。')
-      : '普通申请可以归到已有好友，或按当前申请直接新建好友。'
+          ? t('applicationQueue.hintPairHasMaster', { count: masterFriendCount })
+          : t('applicationQueue.hintPairNoMaster'))
+      : t('applicationQueue.hintApply')
 
     return (
       <div className="dlg-queue-detail">
         <header className="dlg-queue-detail__header">
           <span className={`dlg-intent-badge dlg-intent-badge--${selectedApplication.intent}`}>
-            {INTENT_LABEL[selectedApplication.intent]}
+            {t(INTENT_LABEL_KEYS[selectedApplication.intent])}
           </span>
           <h3>{selectedApplication.platform_display_name}</h3>
         </header>
 
         <dl className="dlg-queue-detail__meta">
           <div>
-            <dt>来源聊天方式</dt>
+            <dt>{t('applicationQueue.sourceChannel')}</dt>
             <dd className="mono">{selectedApplication.channel_id}</dd>
           </div>
           <div>
-            <dt>来源私聊</dt>
+            <dt>{t('applicationQueue.sourceSession')}</dt>
             <dd className="mono">{selectedApplication.source_session_id}</dd>
           </div>
           <div>
-            <dt>内容预览</dt>
-            <dd>{selectedApplication.content_preview || '（无）'}</dd>
+            <dt>{t('applicationQueue.contentPreview')}</dt>
+            <dd>{selectedApplication.content_preview || t('applicationQueue.noContent')}</dd>
           </div>
         </dl>
 
@@ -154,14 +158,14 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
                 onClick={() => onLinkMaster(selectedApplication)}
                 disabled={actionLoading}
               >
-                {masterFriendCount > 0 ? '并入现有 Master' : '新建 Master'}
+                {masterFriendCount > 0 ? t('applicationQueue.linkExistingMaster') : t('applicationQueue.createMaster')}
               </Button>
               <Button
                 variant="secondary"
                 onClick={() => onReject(selectedApplication)}
                 disabled={actionLoading}
               >
-                拒绝申请
+                {t('applicationQueue.reject')}
               </Button>
             </>
           ) : (
@@ -171,21 +175,21 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
                 onClick={() => onCreateFriend(selectedApplication)}
                 disabled={actionLoading}
               >
-                新建好友
+                {t('applicationQueue.createFriend')}
               </Button>
               <Button
                 variant="secondary"
                 onClick={() => onAssignExistingFriend(selectedApplication)}
                 disabled={actionLoading}
               >
-                归到已有好友
+                {t('applicationQueue.assignExistingFriend')}
               </Button>
               <Button
                 variant="secondary"
                 onClick={() => onReject(selectedApplication)}
                 disabled={actionLoading}
               >
-                拒绝申请
+                {t('applicationQueue.reject')}
               </Button>
             </>
           )}
@@ -205,13 +209,13 @@ export const ApplicationQueueModal: React.FC<ApplicationQueueModalProps> = ({
       >
         <header className="dlg-modal__header">
           <div>
-            <span className="dlg-modal__eyebrow">事件归属</span>
-            <h2 id="dlg-queue-title">申请队列</h2>
+            <span className="dlg-modal__eyebrow">{t('applicationQueue.eyebrow')}</span>
+            <h2 id="dlg-queue-title">{t('applicationQueue.title')}</h2>
             <p>
-              集中处理 <code>/认主</code> 与 <code>/apply</code> 事件，按当前对话对象模型完成归属。
+              {t('applicationQueue.subtitlePrefix')}<code>{CLAIM_COMMAND}</code>{t('applicationQueue.subtitleMiddle')}<code>/apply</code>{t('applicationQueue.subtitleSuffix')}
             </p>
           </div>
-          <button type="button" className="dlg-modal__close" onClick={onClose} aria-label="关闭">
+          <button type="button" className="dlg-modal__close" onClick={onClose} aria-label={t('applicationQueue.closeAria')}>
             ×
           </button>
         </header>

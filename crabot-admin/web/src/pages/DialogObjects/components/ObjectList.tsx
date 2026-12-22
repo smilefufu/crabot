@@ -1,4 +1,5 @@
 import React from 'react'
+import { useTranslation } from 'react-i18next'
 import type {
   DialogObjectFriend,
   DialogObjectGroupEntry,
@@ -19,36 +20,38 @@ interface ObjectListProps {
   onSelect: (id: string) => void
 }
 
-const TITLE_BY_DOMAIN: Record<DialogDomain, string> = {
-  friends: '好友',
-  privatePool: '私聊池',
-  groups: '群聊',
-}
-
-function describe(item: DialogObjectListItem): { title: string; subtitle: string; tag?: string } {
-  if ('display_name' in item) {
-    const friend = item as DialogObjectFriend
-    return {
-      title: friend.display_name,
-      subtitle: `${friend.identities.length} 个聊天方式身份`,
-      tag: friend.permission === 'master' ? 'Master' : undefined,
-    }
-  }
-  return {
-    title: 'title' in item ? item.title : '',
-    subtitle: 'channel_id' in item ? `${item.channel_id} · ${item.type}` : '',
-  }
+const TITLE_KEY_BY_DOMAIN: Record<DialogDomain, string> = {
+  friends: 'domain.friends',
+  privatePool: 'domain.privatePool',
+  groups: 'domain.groups',
 }
 
 export const ObjectList: React.FC<ObjectListProps> = ({ domain, items, selectedId, onSelect }) => {
+  const { t } = useTranslation('social')
+
+  const describe = (item: DialogObjectListItem): { title: string; subtitle: string; tag?: string } => {
+    if ('display_name' in item) {
+      const friend = item as DialogObjectFriend
+      return {
+        title: friend.display_name,
+        subtitle: t('objectList.identityCount', { count: friend.identities.length }),
+        tag: friend.permission === 'master' ? 'Master' : undefined,
+      }
+    }
+    return {
+      title: 'title' in item ? item.title : '',
+      subtitle: 'channel_id' in item ? `${item.channel_id} · ${item.type}` : '',
+    }
+  }
+
   return (
     <div className="dlg-list">
       <div className="dlg-list__header">
-        <span className="dlg-list__title">{TITLE_BY_DOMAIN[domain]}</span>
+        <span className="dlg-list__title">{t(TITLE_KEY_BY_DOMAIN[domain])}</span>
         <span className="dlg-list__count">{items.length}</span>
       </div>
       {items.length === 0 ? (
-        <div className="dlg-list__empty">当前对象域暂无数据</div>
+        <div className="dlg-list__empty">{t('objectList.empty')}</div>
       ) : (
         <ul className="dlg-list__items">
           {items.map((item) => {

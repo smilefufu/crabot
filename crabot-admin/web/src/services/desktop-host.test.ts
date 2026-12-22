@@ -5,7 +5,7 @@ const ready = (generation = 'b232f3cb-a297-440f-8aba-03af28359e36'): DesktopHost
   instance_id: 'a'.repeat(64), generation, admin_url: 'http://127.0.0.1:3000' })
 let emit: (value: DesktopHostState) => void
 beforeEach(() => {
-  vi.resetModules(); localStorage.clear()
+  vi.resetModules(); localStorage.clear(); localStorage.setItem('crabot_locale', 'zh-CN')
   const listeners = new Set<(value: DesktopHostState) => void>()
   emit = value => listeners.forEach(listener => listener(value))
   window.crabotDesktop = { getState: vi.fn(async () => ready()), onStateChanged: (listener: (value: DesktopHostState) => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },

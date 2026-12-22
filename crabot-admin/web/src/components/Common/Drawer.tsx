@@ -1,4 +1,5 @@
 import React, { useEffect } from 'react'
+import { useTranslation } from 'react-i18next'
 
 interface DrawerProps {
   open: boolean
@@ -8,6 +9,7 @@ interface DrawerProps {
 }
 
 export const Drawer: React.FC<DrawerProps> = ({ open, onClose, width = 420, children }) => {
+  const { t } = useTranslation('common')
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose()
@@ -23,7 +25,7 @@ export const Drawer: React.FC<DrawerProps> = ({ open, onClose, width = 420, chil
   return (
     <div className="drawer-overlay" onClick={onClose}>
       <div className="drawer-panel" style={{ width }} onClick={(e) => e.stopPropagation()}>
-        <button className="drawer-close" onClick={onClose} aria-label="关闭">×</button>
+        <button className="drawer-close" onClick={onClose} aria-label={t('actions.close')}>×</button>
         <div className="drawer-content">
           {children}
         </div>

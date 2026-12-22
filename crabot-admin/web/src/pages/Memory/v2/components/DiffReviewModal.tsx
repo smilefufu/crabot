@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 
 export interface DiffReviewModalProps {
   open: boolean
@@ -13,6 +14,7 @@ export interface DiffReviewModalProps {
 export const DiffReviewModal: React.FC<DiffReviewModalProps> = ({
   open, title, oldLabel, newLabel, oldText, newText, onClose,
 }) => {
+  const { t } = useTranslation('memory')
   const closeBtnRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -42,7 +44,7 @@ export const DiffReviewModal: React.FC<DiffReviewModalProps> = ({
         </div>
         <div className="mem-modal__actions">
           <button ref={closeBtnRef} type="button" className="mem-modal__btn" onClick={onClose}>
-            关闭
+            {t('common.close')}
           </button>
         </div>
       </div>

@@ -4,6 +4,7 @@
  */
 
 import { api } from './api'
+import i18n from '../i18n'
 
 export interface BgEntity {
   entity_id: string
@@ -31,11 +32,11 @@ export interface BgEntityLogResult {
 
 export function bgStatusLabel(status: string): string {
   switch (status) {
-    case 'running': return '运行中'
-    case 'completed': return '已完成'
-    case 'failed': return '失败'
-    case 'killed': return '已停止'
-    case 'stalled': return '停滞'
+    case 'running': return i18n.t('common:bgStatus.running')
+    case 'completed': return i18n.t('common:bgStatus.completed')
+    case 'failed': return i18n.t('common:bgStatus.failed')
+    case 'killed': return i18n.t('common:bgStatus.killed')
+    case 'stalled': return i18n.t('common:bgStatus.stalled')
     default: return status
   }
 }

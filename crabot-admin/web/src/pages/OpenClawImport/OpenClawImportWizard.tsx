@@ -8,6 +8,8 @@
  * 视觉对齐 Admin 设计系统（见 OpenClawImportWizard.css）。
  */
 import React, { useMemo, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import i18n from '../../i18n'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { useToast } from '../../contexts/ToastContext'
 import {
@@ -26,43 +28,20 @@ import './OpenClawImportWizard.css'
 
 // ── OpenClaw 工具 ─────────────────────────────────────────
 
-const PROVIDER_SKIP_LABEL: Record<string, string> = {
-  oauth: 'OAuth 凭证无法迁移，请在 crabot 重新配置',
-  'secret-ref': '密钥为引用，备份中无明文，请重新填写',
-  'unsupported-format': 'crabot 不支持的类型',
-}
-
-const SKIP_REASON_LABEL: Record<string, string> = {
-  conflict: 'crabot 已存在同名，已跳过',
-  'not-migratable': '不可迁移',
-  'missing-secret': '密钥不在备份中',
-  'invalid-name': '实例名不合法（含大写/点号等）',
-}
-
-// ── Crabot 类别标签 ────────────────────────────────────────
-
-const CRABOT_CATEGORY_LABELS: Record<string, string> = {
-  config: '配置（模型 / Agent / 模板 / MCP）',
-  channels: '聊天方式与朋友（含权限）',
-  skills: '技能',
-  memory: '长期记忆',
-  tasks: '任务与日程',
-}
+const PROVIDER_SKIP_KEYS = new Set(['oauth', 'secret-ref', 'unsupported-format'])
+const SKIP_REASON_KEYS = new Set(['conflict', 'not-migratable', 'missing-secret', 'invalid-name'])
+const CRABOT_CATEGORY_KEYS = new Set(['config', 'channels', 'skills', 'memory', 'tasks'])
 
 function categoryLabel(key: string): string {
-  return CRABOT_CATEGORY_LABELS[key] ?? key
+  return CRABOT_CATEGORY_KEYS.has(key) ? i18n.t(`settings:import.categories.${key}`) : key
 }
-
-// ── 步骤标题（按当前分支动态算）─────────────────────────────
-
-const STEP_TITLES_OCI = ['上传与解析', '配置类', '内容类', '预览与执行']
-const STEP_TITLES_CRABOT = ['上传与识别', '选择内容', '执行导入']
 
 // ── 主向导 ────────────────────────────────────────────────
 
 type WizardBranch = 'none' | 'crabot' | 'openclaw'
 
 export const OpenClawImportWizard: React.FC = () => {
+  const { t } = useTranslation('settings')
   const toast = useToast()
 
   // 公共：上传步骤
@@ -115,7 +94,7 @@ export const OpenClawImportWizard: React.FC = () => {
         setAvailableCategories(overview.categories)
         setSelCategories(new Set(overview.categories))
         setCrabotStep(1)
-        toast.success('CRABOT 备份识别成功')
+        toast.success(t('import.toast.crabotDetected'))
       } else {
         // openclaw：需要再上传一次到 openclaw-import/parse
         setBranch('openclaw')
@@ -136,14 +115,14 @@ export const OpenClawImportWizard: React.FC = () => {
           setImportMemory(res.overview.memory.present)
           setImportWorkspace(false)
           setOciStep(1)
-          toast.success('OpenClaw 备份解析成功')
+          toast.success(t('import.toast.openclawParsed'))
         } catch (err) {
           setBranch('none')
-          toast.error(err instanceof Error ? err.message : 'OpenClaw 备份解析失败')
+          toast.error(err instanceof Error ? err.message : t('import.toast.openclawParseFailed'))
         }
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '识别备份失败')
+      toast.error(err instanceof Error ? err.message : t('import.toast.detectFailed'))
     } finally {
       setBusy(false)
     }
@@ -162,9 +141,9 @@ export const OpenClawImportWizard: React.FC = () => {
       setCrabotSummary(result)
       setCrabotStep(2)
       const ok = result.results.filter((r) => r.status === 'ok' || r.status === 'imported' || r.status === 'created').length
-      toast.success(`导入完成：成功 ${ok} 项`)
+      toast.success(t('import.toast.importDone', { count: ok }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导入失败')
+      toast.error(err instanceof Error ? err.message : t('import.toast.importFailed'))
     } finally {
       setBusy(false)
     }
@@ -192,9 +171,9 @@ export const OpenClawImportWizard: React.FC = () => {
       const result = await openclawImportService.executeImport(ociToken, ociSelections)
       setOciSummary(result)
       setOciStep(3)
-      toast.success(`导入完成：成功 ${result.results.filter((r) => r.status === 'imported').length} 项`)
+      toast.success(t('import.toast.importDone', { count: result.results.filter((r) => r.status === 'imported').length }))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '导入失败')
+      toast.error(err instanceof Error ? err.message : t('import.toast.importFailed'))
     } finally {
       setBusy(false)
     }
@@ -213,7 +192,9 @@ export const OpenClawImportWizard: React.FC = () => {
 
   // ── 步骤条数据 ────────────────────────────────────────
 
-  const stepTitles = branch === 'openclaw' ? STEP_TITLES_OCI : STEP_TITLES_CRABOT
+  const stepTitles = branch === 'openclaw'
+    ? [t('import.stepsOci.upload'), t('import.stepsOci.config'), t('import.stepsOci.content'), t('import.stepsOci.preview')]
+    : [t('import.stepsCrabot.upload'), t('import.stepsCrabot.select'), t('import.stepsCrabot.execute')]
   const currentStep = branch === 'openclaw' ? ociStep : branch === 'crabot' ? crabotStep : 0
 
   return (
@@ -222,9 +203,9 @@ export const OpenClawImportWizard: React.FC = () => {
         <header className="oci-head">
           <div className="oci-head-mark">📦</div>
           <div>
-            <h1 className="oci-title">导入</h1>
+            <h1 className="oci-title">{t('import.title')}</h1>
             <p className="oci-subtitle">
-              支持从 <strong>CRABOT 备份</strong> 或 <strong>OpenClaw 备份</strong> 导入。
+              {t('import.subtitlePrefix')}<strong>{t('import.subtitleCrabot')}</strong>{t('import.subtitleOr')}<strong>{t('import.subtitleOpenClaw')}</strong>{t('import.subtitleSuffix')}
             </p>
           </div>
         </header>
@@ -326,13 +307,14 @@ const UploadStep: React.FC<{
   busy: boolean
   onUpload: () => void
 }> = ({ file, setFile, busy, onUpload }) => {
+  const { t } = useTranslation('settings')
   const inputRef = useRef<HTMLInputElement>(null)
   return (
     <div className="oci-card">
       <div className={`oci-drop ${file ? 'has-file' : ''}`} onClick={() => inputRef.current?.click()}>
         <div className="oci-drop-icon">{file ? '📦' : '⬆'}</div>
-        <p className="oci-drop-main">{file ? '已选择备份文件' : '点击选择备份文件'}</p>
-        <p className="oci-drop-sub">支持 CRABOT 备份 或 OpenClaw 备份（.tar.gz）</p>
+        <p className="oci-drop-main">{file ? t('import.upload.selected') : t('import.upload.clickToSelect')}</p>
+        <p className="oci-drop-sub">{t('import.upload.supported')}</p>
         {file && (
           <p className="oci-drop-file">
             {file.name} · {(file.size / 1024 / 1024).toFixed(1)} MB
@@ -349,7 +331,7 @@ const UploadStep: React.FC<{
       <div className="oci-footer">
         <span />
         <button className="btn btn-primary btn-lg" disabled={busy || !file} onClick={onUpload}>
-          {busy ? '识别中…' : '上传并识别'}
+          {busy ? t('import.upload.submitting') : t('import.upload.submit')}
         </button>
       </div>
     </div>
@@ -367,14 +349,16 @@ const CrabotSelectStep: React.FC<{
   busy: boolean
   onBack: () => void
   onExecute: () => void
-}> = ({ categories, selCategories, onToggleCategory, onConflict, setOnConflict, busy, onBack, onExecute }) => (
+}> = ({ categories, selCategories, onToggleCategory, onConflict, setOnConflict, busy, onBack, onExecute }) => {
+  const { t } = useTranslation('settings')
+  return (
   <div>
     <section className="oci-card">
       <div className="oci-card-head">
-        <h3 className="oci-card-title">选择要导入的类别</h3>
+        <h3 className="oci-card-title">{t('import.crabot.selectTitle')}</h3>
         <span className="oci-count">{selCategories.size} / {categories.length}</span>
       </div>
-      {categories.length === 0 && <p className="oci-empty">备份中没有可导入的内容。</p>}
+      {categories.length === 0 && <p className="oci-empty">{t('import.crabot.empty')}</p>}
       {categories.map((cat, i) => (
         <Row key={cat} index={i} checked={selCategories.has(cat)} onToggle={() => onToggleCategory(cat)}>
           <span className="oci-row-main">
@@ -386,7 +370,7 @@ const CrabotSelectStep: React.FC<{
 
     <section className="oci-card">
       <div className="oci-card-head">
-        <h3 className="oci-card-title">冲突策略</h3>
+        <h3 className="oci-card-title">{t('import.crabot.conflictTitle')}</h3>
       </div>
       <label className="oci-row">
         <input
@@ -397,9 +381,9 @@ const CrabotSelectStep: React.FC<{
           onChange={() => setOnConflict('skip')}
         />
         <span className="oci-row-main">
-          <span className="oci-row-name">合并（保留已有 id）</span>
+          <span className="oci-row-name">{t('import.crabot.mergeTitle')}</span>
           <span className="oci-row-meta" style={{ marginLeft: 0, display: 'block' }}>
-            备份中与本地 id 相同的项跳过，不覆盖
+            {t('import.crabot.mergeDesc')}
           </span>
         </span>
       </label>
@@ -412,9 +396,9 @@ const CrabotSelectStep: React.FC<{
           onChange={() => setOnConflict('overwrite')}
         />
         <span className="oci-row-main">
-          <span className="oci-row-name">覆盖（按 id 替换）</span>
+          <span className="oci-row-name">{t('import.crabot.overwriteTitle')}</span>
           <span className="oci-row-meta" style={{ marginLeft: 0, display: 'block' }}>
-            备份中与本地 id 相同的项，用备份版本覆盖
+            {t('import.crabot.overwriteDesc')}
           </span>
         </span>
       </label>
@@ -422,28 +406,21 @@ const CrabotSelectStep: React.FC<{
 
     <div className="oci-footer">
       <button className="btn btn-secondary" onClick={onBack}>
-        上一步
+        {t('import.crabot.back')}
       </button>
       <button
         className="btn btn-primary btn-lg"
         disabled={busy || selCategories.size === 0}
         onClick={onExecute}
       >
-        {busy ? '导入中…' : '开始导入'}
+        {busy ? t('import.crabot.importing') : t('import.crabot.start')}
       </button>
     </div>
   </div>
-)
+  )
+}
 
 // ── Crabot 分支：结果 ─────────────────────────────────────
-
-const STATUS_LABEL: Record<string, string> = {
-  ok: '成功',
-  imported: '成功',
-  created: '成功',
-  skipped: '已跳过',
-  error: '错误',
-}
 
 const STATUS_CLASS: Record<string, string> = {
   ok: 'is-ok',
@@ -457,22 +434,29 @@ const CrabotResultStep: React.FC<{ summary: CrabotImportSummary; onReset: () => 
   summary,
   onReset,
 }) => {
+  const { t } = useTranslation('settings')
   const succeeded = summary.results.filter(
     (r) => r.status === 'ok' || r.status === 'imported' || r.status === 'created',
   )
   const skipped = summary.results.filter((r) => r.status === 'skipped')
   const errored = summary.results.filter((r) => r.status === 'error')
+  const statusLabel = (status: string) => {
+    if (status === 'ok' || status === 'imported' || status === 'created') return t('import.crabot.statusOk')
+    if (status === 'skipped') return t('import.crabot.statusSkipped')
+    if (status === 'error') return t('import.crabot.statusError')
+    return status
+  }
 
   return (
     <section className="oci-card">
       <div className="oci-result-head">
         <div className="oci-result-badge">✓</div>
         <div>
-          <h3 className="oci-card-title">导入完成</h3>
+          <h3 className="oci-card-title">{t('import.crabot.doneTitle')}</h3>
           <p className="oci-subtitle">
-            成功 {succeeded.length} 项 · 跳过 {skipped.length} 项
-            {errored.length > 0 ? ` · 错误 ${errored.length}` : ''}
-            {summary.errors.length > 0 ? ` · 系统错误 ${summary.errors.length}` : ''}
+            {t('import.crabot.summary', { succeeded: succeeded.length, skipped: skipped.length })}
+            {errored.length > 0 ? t('import.crabot.summaryErrors', { count: errored.length }) : ''}
+            {summary.errors.length > 0 ? t('import.crabot.summarySystemErrors', { count: summary.errors.length }) : ''}
           </p>
         </div>
       </div>
@@ -481,10 +465,10 @@ const CrabotResultStep: React.FC<{ summary: CrabotImportSummary; onReset: () => 
         <table className="oci-result-table">
           <thead>
             <tr>
-              <th>类型</th>
-              <th>ID</th>
-              <th>状态</th>
-              <th>说明</th>
+              <th>{t('import.crabot.colType')}</th>
+              <th>{t('import.crabot.colId')}</th>
+              <th>{t('import.crabot.colStatus')}</th>
+              <th>{t('import.crabot.colNote')}</th>
             </tr>
           </thead>
           <tbody>
@@ -494,7 +478,7 @@ const CrabotResultStep: React.FC<{ summary: CrabotImportSummary; onReset: () => 
                   <span className="oci-result-kind">{r.kind}</span>
                 </td>
                 <td className="oci-result-id">{r.id}</td>
-                <td>{STATUS_LABEL[r.status] ?? r.status}</td>
+                <td>{statusLabel(r.status)}</td>
                 <td className="oci-result-reason">{r.reason ?? ''}</td>
               </tr>
             ))}
@@ -504,7 +488,7 @@ const CrabotResultStep: React.FC<{ summary: CrabotImportSummary; onReset: () => 
 
       {summary.errors.length > 0 && (
         <>
-          <div className="oci-group-label is-err">系统错误</div>
+          <div className="oci-group-label is-err">{t('import.crabot.systemErrors')}</div>
           {summary.errors.map((e, i) => (
             <div className="oci-result-row" key={i} style={{ color: 'var(--error)' }}>
               {e}
@@ -516,7 +500,7 @@ const CrabotResultStep: React.FC<{ summary: CrabotImportSummary; onReset: () => 
       <div className="oci-footer">
         <span />
         <button className="btn btn-secondary" onClick={onReset}>
-          重新导入
+          {t('import.crabot.reimport')}
         </button>
       </div>
     </section>
@@ -534,14 +518,16 @@ const ConfigStep: React.FC<{
   channelKey: (c: { source_channel: string; account_id?: string }) => string
   onBack: () => void
   onNext: () => void
-}> = ({ overview, selProviders, selChannels, onToggleProvider, onToggleChannel, channelKey, onBack, onNext }) => (
+}> = ({ overview, selProviders, selChannels, onToggleProvider, onToggleChannel, channelKey, onBack, onNext }) => {
+  const { t } = useTranslation('settings')
+  return (
   <div>
     <section className="oci-card">
       <div className="oci-card-head">
         <h3 className="oci-card-title">Provider</h3>
         <span className="oci-count">{overview.providers.length}</span>
       </div>
-      {overview.providers.length === 0 && <p className="oci-empty">备份中没有 provider。</p>}
+      {overview.providers.length === 0 && <p className="oci-empty">{t('import.openclaw.emptyProviders')}</p>}
       {overview.providers.map((p, i) => (
         <Row
           key={p.source_name}
@@ -557,7 +543,7 @@ const ConfigStep: React.FC<{
             </span>
           </span>
           {!p.migratable && p.skip_reason && (
-            <span className="oci-tag">{PROVIDER_SKIP_LABEL[p.skip_reason]}</span>
+            <span className="oci-tag">{PROVIDER_SKIP_KEYS.has(p.skip_reason) ? t(`import.providerSkip.${p.skip_reason}`) : p.skip_reason}</span>
           )}
         </Row>
       ))}
@@ -568,8 +554,8 @@ const ConfigStep: React.FC<{
         <h3 className="oci-card-title">Channel</h3>
         <span className="oci-count">{overview.channels.length}</span>
       </div>
-      <p className="oci-hint">仅 Telegram / 飞书 / Lark 可迁移，其余 channel crabot 暂无对应模块。</p>
-      {overview.channels.length === 0 && <p className="oci-empty">备份中没有可识别的 channel。</p>}
+      <p className="oci-hint">{t('import.openclaw.channelHint')}</p>
+      {overview.channels.length === 0 && <p className="oci-empty">{t('import.openclaw.emptyChannels')}</p>}
       {overview.channels.map((c, i) => {
         const key = channelKey(c)
         const selectable = c.migratable && c.credentials === 'available'
@@ -592,11 +578,11 @@ const ConfigStep: React.FC<{
             </span>
             {!c.migratable && (
               <span className="oci-tag oci-tag--muted">
-                {c.skip_reason === 'invalid-name' ? '实例名不合法' : '无对应模块'}
+                {c.skip_reason === 'invalid-name' ? t('import.openclaw.invalidName') : t('import.openclaw.noModule')}
               </span>
             )}
             {c.migratable && c.credentials === 'unavailable' && (
-              <span className="oci-tag">密钥不在备份，需手填</span>
+              <span className="oci-tag">{t('import.openclaw.missingSecret')}</span>
             )}
           </Row>
         )
@@ -605,14 +591,15 @@ const ConfigStep: React.FC<{
 
     <div className="oci-footer">
       <button className="btn btn-secondary" onClick={onBack}>
-        上一步
+        {t('import.openclaw.back')}
       </button>
       <button className="btn btn-primary" onClick={onNext}>
-        下一步
+        {t('import.openclaw.next')}
       </button>
     </div>
   </div>
-)
+  )
+}
 
 const ContentStep: React.FC<{
   overview: BackupOverview
@@ -639,6 +626,7 @@ const ContentStep: React.FC<{
   onBack,
   onNext,
 }) => {
+  const { t } = useTranslation('settings')
   const noWs = !overview.manifest.includeWorkspace
   return (
     <div>
@@ -647,7 +635,7 @@ const ContentStep: React.FC<{
           <h3 className="oci-card-title">Skills</h3>
           <span className="oci-count">{overview.skills.length}</span>
         </div>
-        {overview.skills.length === 0 && <p className="oci-empty">备份中没有 skill。</p>}
+        {overview.skills.length === 0 && <p className="oci-empty">{t('import.openclaw.emptySkills')}</p>}
         {overview.skills.map((s, i) => (
           <Row key={s} index={i} checked={selSkills.has(s)} onToggle={() => onToggleSkill(s)}>
             <span className="oci-row-main">
@@ -662,7 +650,7 @@ const ContentStep: React.FC<{
           <h3 className="oci-card-title">MCP Servers</h3>
           <span className="oci-count">{overview.mcpServers.length}</span>
         </div>
-        {overview.mcpServers.length === 0 && <p className="oci-empty">备份中没有 MCP server。</p>}
+        {overview.mcpServers.length === 0 && <p className="oci-empty">{t('import.openclaw.emptyMcp')}</p>}
         {overview.mcpServers.map((m, i) => (
           <Row
             key={m.source_name}
@@ -675,18 +663,18 @@ const ContentStep: React.FC<{
               <span className="oci-row-name">{m.name}</span>
               <span className="oci-row-meta">{m.transport}</span>
             </span>
-            {m.requires_local_env && <span className="oci-tag">依赖本机环境</span>}
+            {m.requires_local_env && <span className="oci-tag">{t('import.openclaw.requiresLocalEnv')}</span>}
           </Row>
         ))}
       </section>
 
       <section className="oci-card">
         <div className="oci-card-head">
-          <h3 className="oci-card-title">记忆与工作区</h3>
+          <h3 className="oci-card-title">{t('import.openclaw.memoryWorkspaceTitle')}</h3>
         </div>
         {noWs && (
           <p className="oci-hint" style={{ color: 'var(--warning-text)' }}>
-            此备份未包含 workspace，记忆与工作区文件均缺失。请用完整备份（不带 --no-include-workspace）重新导出。
+            {t('import.openclaw.noWorkspaceHint')}
           </p>
         )}
         <Row
@@ -696,8 +684,8 @@ const ContentStep: React.FC<{
           onToggle={() => setImportMemory(!importMemory)}
         >
           <span className="oci-row-main">
-            <span className="oci-row-name">导入记忆</span>
-            <span className="oci-row-meta">{overview.memory.fileCount} 个文件 → Memory v2</span>
+            <span className="oci-row-name">{t('import.openclaw.importMemory')}</span>
+            <span className="oci-row-meta">{t('import.openclaw.memoryMeta', { count: overview.memory.fileCount })}</span>
           </span>
         </Row>
         <Row
@@ -707,18 +695,18 @@ const ContentStep: React.FC<{
           onToggle={() => setImportWorkspace(!importWorkspace)}
         >
           <span className="oci-row-main">
-            <span className="oci-row-name">导入工作区文件</span>
-            <span className="oci-row-meta">{overview.workspace.fileCount} 个文件</span>
+            <span className="oci-row-name">{t('import.openclaw.importWorkspace')}</span>
+            <span className="oci-row-meta">{t('import.openclaw.workspaceMeta', { count: overview.workspace.fileCount })}</span>
           </span>
         </Row>
       </section>
 
       <div className="oci-footer">
         <button className="btn btn-secondary" onClick={onBack}>
-          上一步
+          {t('import.openclaw.back')}
         </button>
         <button className="btn btn-primary" onClick={onNext}>
-          下一步
+          {t('import.openclaw.next')}
         </button>
       </div>
     </div>
@@ -730,11 +718,13 @@ const PreviewStep: React.FC<{
   busy: boolean
   onBack: () => void
   onExecute: () => void
-}> = ({ selections, busy, onBack, onExecute }) => (
+}> = ({ selections, busy, onBack, onExecute }) => {
+  const { t } = useTranslation('settings')
+  return (
   <div>
     <section className="oci-card">
       <div className="oci-card-head">
-        <h3 className="oci-card-title">即将导入</h3>
+        <h3 className="oci-card-title">{t('import.openclaw.previewTitle')}</h3>
       </div>
       <ul className="oci-stats">
         <li>
@@ -754,30 +744,32 @@ const PreviewStep: React.FC<{
           <b>{selections.skills.length}</b>
         </li>
         <li>
-          <span>记忆</span>
-          <b>{selections.memory ? '是' : '否'}</b>
+          <span>{t('import.openclaw.previewMemory')}</span>
+          <b>{selections.memory ? t('import.openclaw.yes') : t('import.openclaw.no')}</b>
         </li>
         <li>
-          <span>工作区文件</span>
-          <b>{selections.workspace ? '是' : '否'}</b>
+          <span>{t('import.openclaw.previewWorkspace')}</span>
+          <b>{selections.workspace ? t('import.openclaw.yes') : t('import.openclaw.no')}</b>
         </li>
       </ul>
       <p className="oci-hint" style={{ marginTop: 'var(--space-3)', marginBottom: 0 }}>
-        冲突项（crabot 已存在同名）将自动跳过。
+        {t('import.openclaw.conflictHint')}
       </p>
     </section>
     <div className="oci-footer">
       <button className="btn btn-secondary" onClick={onBack}>
-        上一步
+        {t('import.openclaw.back')}
       </button>
       <button className="btn btn-primary btn-lg" disabled={busy} onClick={onExecute}>
-        {busy ? '导入中…' : '执行导入'}
+        {busy ? t('import.openclaw.executing') : t('import.openclaw.execute')}
       </button>
     </div>
   </div>
-)
+  )
+}
 
 const OciResultStep: React.FC<{ summary: OciImportSummary }> = ({ summary }) => {
+  const { t } = useTranslation('settings')
   const imported = summary.results.filter((r) => r.status === 'imported')
   const skipped = summary.results.filter((r) => r.status === 'skipped')
   return (
@@ -785,17 +777,17 @@ const OciResultStep: React.FC<{ summary: OciImportSummary }> = ({ summary }) => 
       <div className="oci-result-head">
         <div className="oci-result-badge">✓</div>
         <div>
-          <h3 className="oci-card-title">导入完成</h3>
+          <h3 className="oci-card-title">{t('import.openclaw.doneTitle')}</h3>
           <p className="oci-subtitle">
-            成功 {imported.length} 项 · 跳过 {skipped.length} 项
-            {summary.errors.length ? ` · 错误 ${summary.errors.length}` : ''}
+            {t('import.openclaw.summary', { imported: imported.length, skipped: skipped.length })}
+            {summary.errors.length ? t('import.openclaw.summaryErrors', { count: summary.errors.length }) : ''}
           </p>
         </div>
       </div>
 
       {imported.length > 0 && (
         <>
-          <div className="oci-group-label is-ok">已导入</div>
+          <div className="oci-group-label is-ok">{t('import.openclaw.importedGroup')}</div>
           {imported.map((r, i) => (
             <div className="oci-result-row" key={i}>
               <span className="oci-result-kind">{r.kind}</span>
@@ -807,11 +799,11 @@ const OciResultStep: React.FC<{ summary: OciImportSummary }> = ({ summary }) => 
 
       {skipped.length > 0 && (
         <>
-          <div className="oci-group-label is-skip">已跳过</div>
+          <div className="oci-group-label is-skip">{t('import.openclaw.skippedGroup')}</div>
           {skipped.map((r, i) => (
             <div className="oci-result-row" key={i}>
               <span className="oci-result-kind">{r.kind}</span>
-              {r.name} — {r.reason ? SKIP_REASON_LABEL[r.reason] : '已跳过'}
+              {r.name} — {r.reason && SKIP_REASON_KEYS.has(r.reason) ? t(`import.skipReason.${r.reason}`) : t('import.openclaw.skippedFallback')}
             </div>
           ))}
         </>
@@ -819,7 +811,7 @@ const OciResultStep: React.FC<{ summary: OciImportSummary }> = ({ summary }) => 
 
       {summary.errors.length > 0 && (
         <>
-          <div className="oci-group-label is-err">错误</div>
+          <div className="oci-group-label is-err">{t('import.openclaw.errorsGroup')}</div>
           {summary.errors.map((e, i) => (
             <div className="oci-result-row" key={i} style={{ color: 'var(--error)' }}>
               {e}
