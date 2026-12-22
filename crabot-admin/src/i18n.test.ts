@@ -19,6 +19,8 @@ import {
   localizeSystemPermissionTemplate,
   parseAcceptLanguage,
   resolveRequestLocale,
+  restoreBuiltinSkillDescription,
+  restoreBuiltinSubAgentDescription,
 } from './i18n.js'
 import { BUILTIN_PRESET_VENDORS } from './preset-vendors.js'
 import { validatePresetVendor } from './vendor-registry.js'
@@ -29,6 +31,7 @@ import { PermissionTemplateManager } from './permission-template-manager.js'
 import { BUILTIN_CHANNEL_CATALOG } from './channel-catalog.js'
 import { ChannelManager } from './channel-manager.js'
 import { ChannelRegistryStore } from './channel-registry.js'
+import { SubAgentManager } from './subagent-manager.js'
 import AdminModule from './index.js'
 import type { ChannelImplementation, ChannelOnboardingMethod, Schedule } from './types.js'
 
@@ -464,6 +467,97 @@ describe('Admin HTTP handlers & /api/config/status localization', () => {
       const secondZh = await cm.checkPluginUpdates(undefined, { force: false, locale: 'zh-CN' })
       expect(fetchCalls).toBe(callsAfterFirstZh)
       expect(secondZh).toEqual(firstZh)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents English projection write-back on builtin SubAgent and Skill updates while allowing real custom overrides', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-admin-i18n-writeback-'))
+    try {
+      const admin = new AdminModule(
+        { moduleId: 'admin-web', moduleType: 'admin', version: '1', protocolVersion: '1', port: 0, subscriptions: [] },
+        { web_port: 0, data_dir: dir },
+      )
+      await admin['modelProviderManager'].initialize()
+
+      const defaults = getBuiltinSubAgents()
+      const subAgentManager = new SubAgentManager(dir, getBuiltinSubAgents)
+      await subAgentManager.initialize()
+      await subAgentManager.seedBuiltin(defaults)
+      ;(admin as any).subAgentManager = subAgentManager
+
+      const target = defaults[0]
+      const projectedEn = localizeBuiltinSubAgent(target, 'en')
+      expect(projectedEn.description).not.toBe(target.description)
+
+      // 1. Echoing projected English description while toggling enabled must NOT persist a description override
+      ;(admin as any).readJsonBody = async () => ({
+        description: projectedEn.description,
+        enabled: false,
+      })
+      const updateEnRes = makeMockRes()
+      await (admin as any).handleUpdateSubAgentApi(fakeReq('en'), updateEnRes, target.id)
+      expect(updateEnRes.statusCode).toBe(200)
+      expect(updateEnRes.json.description).toBe(projectedEn.description)
+      expect(updateEnRes.json.enabled).toBe(false)
+      expect(subAgentManager.get(target.id)?.description).toBe(target.description)
+
+      const storedAfterEn = JSON.parse(await fs.readFile(path.join(dir, 'subagents.json'), 'utf8'))
+      const storedEntryAfterEn = storedAfterEn.entries.find((e: any) => e.id === target.id)
+      expect(storedEntryAfterEn.enabled).toBe(false)
+      expect('description' in storedEntryAfterEn).toBe(false)
+
+      // 2. Submitting a genuine custom description MUST be persisted as a user override
+      ;(admin as any).readJsonBody = async () => ({
+        description: 'Custom planner description',
+      })
+      const customRes = makeMockRes()
+      await (admin as any).handleUpdateSubAgentApi(fakeReq('en'), customRes, target.id)
+      expect(customRes.statusCode).toBe(200)
+      expect(customRes.json.description).toBe('Custom planner description')
+      expect(subAgentManager.get(target.id)?.description).toBe('Custom planner description')
+
+      const storedAfterCustom = JSON.parse(await fs.readFile(path.join(dir, 'subagents.json'), 'utf8'))
+      const storedEntryAfterCustom = storedAfterCustom.entries.find((e: any) => e.id === target.id)
+      expect(storedEntryAfterCustom.description).toBe('Custom planner description')
+
+      // 3. Same inverse-projection guard for builtin Skills via handleUpdateSkillApi
+      const skillDefault = getBuiltinSkills()[0]
+      const skillEn = localizeBuiltinSkill(skillDefault, 'en')
+      let currentSkill = { ...skillDefault }
+      const receivedSkillUpdates: any[] = []
+      ;(admin as any).skillManager = {
+        get: (id: string) => (id === skillDefault.id ? currentSkill : undefined),
+        update: async (_id: string, params: any) => {
+          receivedSkillUpdates.push(params)
+          currentSkill = { ...currentSkill, ...params }
+          return currentSkill
+        },
+        toRestEntry: async (entry: typeof currentSkill) => entry,
+      }
+      ;(admin as any).readJsonBody = async () => ({
+        description: skillEn.description,
+        enabled: false,
+      })
+      const skillUpdateEnRes = makeMockRes()
+      await (admin as any).handleUpdateSkillApi(fakeReq('en'), skillUpdateEnRes, skillDefault.id)
+      expect(skillUpdateEnRes.statusCode).toBe(200)
+      expect(skillUpdateEnRes.json.description).toBe(skillEn.description)
+      expect(receivedSkillUpdates[0].description).toBe(skillDefault.description)
+      expect(currentSkill.description).toBe(skillDefault.description)
+
+      // Custom Skill description still persists
+      ;(admin as any).readJsonBody = async () => ({ description: 'My custom skill summary' })
+      const skillCustomRes = makeMockRes()
+      await (admin as any).handleUpdateSkillApi(fakeReq('en'), skillCustomRes, skillDefault.id)
+      expect(skillCustomRes.statusCode).toBe(200)
+      expect(skillCustomRes.json.description).toBe('My custom skill summary')
+      expect(currentSkill.description).toBe('My custom skill summary')
+
+      // Direct pure helper checks for edge cases
+      expect(restoreBuiltinSubAgentDescription(undefined, { description: 'x' })).toEqual({ description: 'x' })
+      expect(restoreBuiltinSkillDescription(undefined, { description: 'x' })).toEqual({ description: 'x' })
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }

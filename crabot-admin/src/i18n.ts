@@ -234,6 +234,20 @@ export function localizeBuiltinSkill<T extends Pick<SkillRegistryEntry, 'id' | '
   return { ...entry, description: mapping.en }
 }
 
+/**
+ * 更新内置 Skill 前的反投影：若存储条目仍为默认中文描述，且请求体原样回传了英文投影串，
+ * 则还原为默认中文种子，避免 HTTP 语言投影被误写回磁盘。
+ */
+export function restoreBuiltinSkillDescription<T extends { description?: string }>(
+  existing: Pick<SkillRegistryEntry, 'id' | 'is_builtin' | 'description'> | undefined,
+  params: T,
+): T {
+  if (!existing?.is_builtin) return params
+  const mapping = BUILTIN_SKILL_DESC_MAP[existing.id]
+  if (!mapping || existing.description !== mapping.zh || params.description !== mapping.en) return params
+  return { ...params, description: mapping.zh }
+}
+
 const BUILTIN_SUBAGENT_DESC_MAP: Readonly<Record<string, { zh: string; en: string }>> = {
   [BUILTIN_SUBAGENT_IDS.codePlanner]: {
     zh: '代码改动规划专家：分析需求 + 输出详细 plan 到 markdown 文件',
@@ -273,6 +287,20 @@ export function localizeBuiltinSubAgent<T extends Pick<SubAgentRegistryEntry, 'i
   const mapping = BUILTIN_SUBAGENT_DESC_MAP[entry.id]
   if (!mapping || entry.description !== mapping.zh) return entry
   return { ...entry, description: mapping.en }
+}
+
+/**
+ * 更新内置 SubAgent 前的反投影：若存储条目仍为默认中文描述，且请求体原样回传了英文投影串，
+ * 则还原为默认中文种子，避免英文投影作为 override 写入 subagents.json 并污染 delegate_task 描述。
+ */
+export function restoreBuiltinSubAgentDescription<T extends { description?: string }>(
+  existing: Pick<SubAgentRegistryEntry, 'id' | 'is_builtin' | 'description'> | undefined,
+  params: T,
+): T {
+  if (!existing?.is_builtin) return params
+  const mapping = BUILTIN_SUBAGENT_DESC_MAP[existing.id]
+  if (!mapping || existing.description !== mapping.zh || params.description !== mapping.en) return params
+  return { ...params, description: mapping.zh }
 }
 
 const SYSTEM_PERMISSION_TEMPLATE_MAP: Readonly<Record<string, { nameZh: string; nameEn: string; descZh: string; descEn: string }>> = {

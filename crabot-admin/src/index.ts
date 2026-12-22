@@ -123,6 +123,8 @@ import {
   localizeSystemPermissionTemplate,
   resolveEffectiveGlobalLocale,
   resolveRequestLocale,
+  restoreBuiltinSkillDescription,
+  restoreBuiltinSubAgentDescription,
 } from './i18n.js'
 import {
   isRetiredNonAgentSkill,
@@ -9343,10 +9345,13 @@ export class AdminModule extends ModuleBase {
     id: string
   ): Promise<void> {
     try {
-      const params = await this.readJsonBody<Parameters<SkillManager['update']>[1]>(req)
+      const locale = this.resolveRequestLocale(req)
+      const rawParams = await this.readJsonBody<Parameters<SkillManager['update']>[1]>(req)
+      const params = restoreBuiltinSkillDescription(this.skillManager.get(id), rawParams)
       const skill = await this.skillManager.update(id, params)
+      const entry = await this.skillManager.toRestEntry(skill)
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(await this.skillManager.toRestEntry(skill)))
+      res.end(JSON.stringify(localizeBuiltinSkill(entry, locale)))
     } catch (err) {
       const status = err instanceof Error && err.message.includes('not found') ? 404 : 400
       res.writeHead(status, { 'Content-Type': 'application/json' })
@@ -9422,10 +9427,12 @@ export class AdminModule extends ModuleBase {
     id: string,
   ): Promise<void> {
     try {
-      const body = await this.readJsonBody<Parameters<typeof this.subAgentManager.update>[1]>(req)
+      const locale = this.resolveRequestLocale(req)
+      const rawBody = await this.readJsonBody<Parameters<typeof this.subAgentManager.update>[1]>(req)
+      const body = restoreBuiltinSubAgentDescription(this.subAgentManager.get(id), rawBody)
       const entry = await this.subAgentManager.update(id, body)
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(entry))
+      res.end(JSON.stringify(localizeBuiltinSubAgent(entry, locale)))
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       const status = msg.includes('not found') ? 404 : 400
