@@ -39,7 +39,20 @@ jobs:
         run: |
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
-          pnpm --dir crabot-shared test
+          (cd crabot-shared && node --import tsx --test \
+            src/audio-client.test.ts \
+            src/canonical-json.test.ts \
+            src/instance-id.test.ts \
+            src/markdown.test.ts \
+            src/media-fetch/media-cleaner.test.ts \
+            src/media-fetch/media-fetch-manager.test.ts \
+            src/media-fetch/media-handle-store.test.ts \
+            src/module-base.test.ts \
+            src/proxy-manager.test.ts \
+            src/rpc-error.test.ts \
+            src/runtime-rpc.test.ts \
+            src/voice-connection.test.ts \
+            src/voice-wire.test.ts)
           pnpm --dir crabot-channel-sdk install --frozen-lockfile
           pnpm --dir crabot-channel-sdk run build
           pnpm --dir crabot-channel-sdk test
