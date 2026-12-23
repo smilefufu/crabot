@@ -19,6 +19,7 @@ import {
   localizeSystemPermissionTemplate,
   parseAcceptLanguage,
   resolveRequestLocale,
+  restoreBuiltinScheduleFields,
   restoreBuiltinSkillDescription,
   restoreBuiltinSubAgentDescription,
 } from './i18n.js'
@@ -37,7 +38,7 @@ import type { ChannelImplementation, ChannelOnboardingMethod, Schedule } from '.
 
 const CJK_RE = /[\u4e00-\u9fff]/
 const HERE = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(HERE, '../..')
+const FIXTURES_DIR = path.resolve(HERE, '../tests/fixtures/channel-manifests')
 
 function fakeReq(acceptLanguage?: string | string[]): http.IncomingMessage {
   return {
@@ -201,10 +202,10 @@ describe('Channel catalog, registry i18n merge, and all 6 official manifests', (
     }
   })
 
-  it('projects all 6 in-repo crabot-module.yaml manifests cleanly to English with zero CJK in UI fields', () => {
+  it('falls back cleanly for all 6 legacy manifest fixtures without i18n', () => {
     const channels = ['feishu', 'slack', 'telegram', 'dingtalk', 'wechat', 'voice']
     for (const platform of channels) {
-      const manifestPath = path.join(REPO_ROOT, `crabot-channel-${platform}`, 'crabot-module.yaml')
+      const manifestPath = path.join(FIXTURES_DIR, `${platform}.yaml`)
       const manifest = yaml.load(fsSync.readFileSync(manifestPath, 'utf8')) as {
         module_id: string
         name: string
@@ -226,36 +227,87 @@ describe('Channel catalog, registry i18n merge, and all 6 official manifests', (
         created_at: '2026-01-01T00:00:00.000Z',
         updated_at: '2026-01-01T00:00:00.000Z',
       }
-      const en = localizeChannelImplementation(impl, 'en')
-      expect(CJK_RE.test(en.name)).toBe(false)
-      expect(CJK_RE.test(en.i18n?.en?.description ?? '')).toBe(false)
-
-      const props = (en.config_schema?.properties ?? {}) as Record<string, Record<string, unknown>>
-      for (const [key, prop] of Object.entries(props)) {
-        if (typeof prop.title === 'string') expect(CJK_RE.test(prop.title), `${platform}.${key}.title`).toBe(false)
-        if (typeof prop.description === 'string') expect(CJK_RE.test(prop.description), `${platform}.${key}.description`).toBe(false)
-        if (Array.isArray(prop.enum_titles)) {
-          for (const t of prop.enum_titles) {
-            expect(CJK_RE.test(String(t)), `${platform}.${key}.enum_titles`).toBe(false)
-          }
-        }
-      }
-
-      for (const method of en.onboarding_methods ?? []) {
-        expect(CJK_RE.test(method.name), `${platform}.${method.id}.name`).toBe(false)
-        expect(CJK_RE.test(method.description ?? ''), `${platform}.${method.id}.description`).toBe(false)
-        const pProps = method.params_schema?.properties ?? {}
-        for (const [pKey, pProp] of Object.entries(pProps)) {
-          if (typeof pProp.title === 'string') expect(CJK_RE.test(pProp.title), `${platform}.${method.id}.${pKey}.title`).toBe(false)
-          if (typeof pProp.description === 'string') expect(CJK_RE.test(pProp.description), `${platform}.${method.id}.${pKey}.description`).toBe(false)
-          if (Array.isArray(pProp.enum_titles)) {
-            for (const t of pProp.enum_titles) {
-              expect(CJK_RE.test(String(t)), `${platform}.${method.id}.${pKey}.enum_titles`).toBe(false)
-            }
-          }
-        }
-      }
+      expect(localizeChannelImplementation(impl, 'en')).toBe(impl)
     }
+  })
+
+  it('projects manifest top-level, onboarding_methods, params_schema, and config_schema i18n overlays without mutating input', () => {
+    const impl: ChannelImplementation = {
+      id: 'channel-feishu',
+      name: 'Feishu (飞书 / Lark)',
+      i18n: { en: { name: 'Feishu / Lark', description: 'Feishu / Lark channel module' } },
+      platform: 'feishu',
+      type: 'installed',
+      version: '0.1.4',
+      onboarding_methods: [
+        {
+          id: 'device_code_oauth',
+          name: '扫码授权',
+          description: '用飞书 App 扫码授权',
+          i18n: { en: { name: 'QR Authorization', description: 'Scan with the Feishu app to authorize' } },
+          type: 'device_code',
+          handler: 'dist/onboard.js',
+          params_schema: {
+            type: 'object',
+            properties: {
+              domain: {
+                type: 'string',
+                title: '接入域',
+                description: '选择服务区域',
+                enum: ['feishu', 'lark'],
+                enum_titles: ['国内飞书', '国际版 Lark'],
+                i18n: {
+                  en: {
+                    title: 'Service Region',
+                    description: 'Select the service region',
+                    enum_titles: ['China Feishu', 'International Lark'],
+                  },
+                },
+                default: 'feishu',
+              },
+            },
+          },
+        },
+      ],
+      config_schema: {
+        type: 'object',
+        properties: {
+          FEISHU_ONLY_RESPOND_TO_MENTIONS: {
+            type: 'string',
+            title: '群聊仅响应 @ Crabot',
+            description: '启用时群聊里只有 @ Crabot 的消息才会触发事件',
+            enum: ['true', 'false'],
+            enum_titles: ['是', '否'],
+            i18n: {
+              en: {
+                title: 'Respond Only to @CRABOT in Groups',
+                description: 'When enabled, only @CRABOT mentions trigger events in group chats',
+                enum_titles: ['Yes', 'No'],
+              },
+            },
+          },
+        },
+      },
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    }
+    const en = localizeChannelImplementation(impl, 'en')
+    expect(CJK_RE.test(en.name)).toBe(false)
+    expect(CJK_RE.test(en.i18n?.en?.description ?? '')).toBe(false)
+    expect(en.onboarding_methods?.[0].name).toBe('QR Authorization')
+    expect(en.onboarding_methods?.[0].description).toBe('Scan with the Feishu app to authorize')
+    const domainProp = en.onboarding_methods?.[0].params_schema?.properties?.domain
+    expect(domainProp?.title).toBe('Service Region')
+    expect(domainProp?.description).toBe('Select the service region')
+    expect(domainProp?.enum_titles).toEqual(['China Feishu', 'International Lark'])
+    const mentionProp = (en.config_schema?.properties as Record<string, Record<string, unknown>>).FEISHU_ONLY_RESPOND_TO_MENTIONS
+    expect(mentionProp.title).toBe('Respond Only to @CRABOT in Groups')
+    expect(mentionProp.description).toBe('When enabled, only @CRABOT mentions trigger events in group chats')
+    expect(mentionProp.enum_titles).toEqual(['Yes', 'No'])
+    // Original object stays untouched
+    expect(impl.name).toBe('Feishu (飞书 / Lark)')
+    expect(impl.onboarding_methods?.[0].name).toBe('扫码授权')
+    expect((impl.config_schema?.properties as Record<string, Record<string, unknown>>).FEISHU_ONLY_RESPOND_TO_MENTIONS.title).toBe('群聊仅响应 @ Crabot')
   })
 
   it('inherits builtin i18n when signed registry omits i18n and merges custom overrides', async () => {
@@ -558,6 +610,92 @@ describe('Admin HTTP handlers & /api/config/status localization', () => {
       // Direct pure helper checks for edge cases
       expect(restoreBuiltinSubAgentDescription(undefined, { description: 'x' })).toEqual({ description: 'x' })
       expect(restoreBuiltinSkillDescription(undefined, { description: 'x' })).toEqual({ description: 'x' })
+      expect(restoreBuiltinScheduleFields(undefined, { name: 'Daily Reflection' })).toEqual({ name: 'Daily Reflection' })
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('prevents English projection write-back on builtin Schedule updates while allowing real custom overrides', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-admin-i18n-sched-wb-'))
+    try {
+      const admin = new AdminModule(
+        { moduleId: 'admin-web', moduleType: 'admin', version: '1', protocolVersion: '1', port: 0, subscriptions: [] },
+        { web_port: 0, data_dir: dir },
+      )
+      await admin['modelProviderManager'].initialize()
+      ;(admin as any).cutoverActivated = true
+      ;(admin as any).saveData = async () => {
+        await fs.writeFile(
+          path.join(dir, 'schedules.json'),
+          JSON.stringify([...(admin as any).schedules.values()], null, 2),
+          'utf8',
+        )
+      }
+
+      const schedId = 'sched-daily-reflection' as Schedule['id']
+      const defaultName = '每日反思'
+      const defaultDesc = '每天凌晨 2 点自动执行反思，分析前一天任务执行情况，提炼经验写入长期记忆。'
+      const seedSchedule: Schedule = {
+        id: schedId,
+        name: defaultName,
+        description: defaultDesc,
+        is_builtin: true,
+        enabled: true,
+        trigger: (admin as any).getManagedBuiltinTrigger('daily_reflection'),
+        task_template: {
+          type: 'daily_reflection',
+          title: '每日反思 — {{date}}',
+          description: '内部执行 Prompt，保持单源。',
+          priority: 'low',
+          tags: ['daily_reflection', 'builtin'],
+        },
+        created_at: '2026-01-01T00:00:00.000Z',
+        updated_at: '2026-01-01T00:00:00.000Z',
+      } as Schedule
+      ;(admin as any).schedules.set(schedId, seedSchedule)
+
+      const projectedEn = localizeBuiltinSchedule(seedSchedule, 'en')
+      expect(projectedEn.name).toBe('Daily Reflection')
+      expect(projectedEn.description).not.toBe(defaultDesc)
+
+      // 1. Echoing projected English name/description while toggling enabled must NOT persist English strings
+      ;(admin as any).readJsonBody = async () => ({
+        name: projectedEn.name,
+        description: projectedEn.description,
+        enabled: false,
+      })
+      const updateEnRes = makeMockRes()
+      await (admin as any).handleUpdateScheduleApi(fakeReq('en'), updateEnRes, schedId)
+      expect(updateEnRes.statusCode).toBe(200)
+      expect(updateEnRes.json.schedule.name).toBe('Daily Reflection')
+      expect(updateEnRes.json.schedule.description).toBe(projectedEn.description)
+      expect(updateEnRes.json.schedule.enabled).toBe(false)
+
+      const inMemAfterEn = (admin as any).schedules.get(schedId) as Schedule
+      expect(inMemAfterEn.name).toBe(defaultName)
+      expect(inMemAfterEn.description).toBe(defaultDesc)
+      expect(inMemAfterEn.enabled).toBe(false)
+
+      const persistedAfterEn = JSON.parse(await fs.readFile(path.join(dir, 'schedules.json'), 'utf8'))
+      expect(persistedAfterEn[0].name).toBe(defaultName)
+      expect(persistedAfterEn[0].description).toBe(defaultDesc)
+      expect(persistedAfterEn[0].enabled).toBe(false)
+
+      // 2. Genuine custom name/description overrides MUST persist
+      ;(admin as any).readJsonBody = async () => ({
+        name: 'My Evening Review',
+        description: 'Custom schedule description',
+      })
+      const customRes = makeMockRes()
+      await (admin as any).handleUpdateScheduleApi(fakeReq('en'), customRes, schedId)
+      expect(customRes.statusCode).toBe(200)
+      expect(customRes.json.schedule.name).toBe('My Evening Review')
+      expect(customRes.json.schedule.description).toBe('Custom schedule description')
+
+      const persistedAfterCustom = JSON.parse(await fs.readFile(path.join(dir, 'schedules.json'), 'utf8'))
+      expect(persistedAfterCustom[0].name).toBe('My Evening Review')
+      expect(persistedAfterCustom[0].description).toBe('Custom schedule description')
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }

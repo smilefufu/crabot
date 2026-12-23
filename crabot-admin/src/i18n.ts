@@ -380,6 +380,35 @@ export function localizeBuiltinSchedule<T extends Pick<Schedule, 'name' | 'descr
   return { ...schedule, name: nextName, description: nextDesc }
 }
 
+/**
+ * 更新内置 Schedule 前的反投影：若存储条目仍为默认中文名称/描述，且请求体回传了对应的英文投影串，
+ * 则还原为默认中文种子，避免英文投影落盘并污染 schedule_name / {{schedule_name}}。
+ */
+export function restoreBuiltinScheduleFields<T extends { name?: string; description?: string }>(
+  existing: Pick<Schedule, 'name' | 'description' | 'is_builtin' | 'task_template'> | undefined,
+  params: T,
+): T {
+  if (!existing?.is_builtin) return params
+  const taskType = existing.task_template?.type
+  if (typeof taskType !== 'string') return params
+  const mapping = BUILTIN_SCHEDULE_MAP[taskType]
+  if (!mapping) return params
+  const nextName =
+    params.name !== undefined && existing.name === mapping.nameZh && params.name === mapping.nameEn
+      ? mapping.nameZh
+      : params.name
+  const nextDesc =
+    params.description !== undefined && existing.description === mapping.descZh && params.description === mapping.descEn
+      ? mapping.descZh
+      : params.description
+  if (nextName === params.name && nextDesc === params.description) return params
+  return {
+    ...params,
+    ...(nextName !== params.name ? { name: nextName } : {}),
+    ...(nextDesc !== params.description ? { description: nextDesc } : {}),
+  }
+}
+
 // ============================================================================
 // Channel Catalog / Onboarding / Manifest 只读投影
 // ============================================================================

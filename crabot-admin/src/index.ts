@@ -123,6 +123,7 @@ import {
   localizeSystemPermissionTemplate,
   resolveEffectiveGlobalLocale,
   resolveRequestLocale,
+  restoreBuiltinScheduleFields,
   restoreBuiltinSkillDescription,
   restoreBuiltinSubAgentDescription,
 } from './i18n.js'
@@ -7837,6 +7838,7 @@ export class AdminModule extends ModuleBase {
     auth?: AgentCliWebAuth,
   ): Promise<void> {
     try {
+      const locale = this.resolveRequestLocale(req)
       const body = await this.readJsonBody<Omit<UpdateScheduleParams, 'schedule_id'> & Record<string, unknown>>(req)
       if (Object.prototype.hasOwnProperty.call(body, 'expected_content_kind')
         || Object.prototype.hasOwnProperty.call(body, 'target_session')
@@ -7849,9 +7851,13 @@ export class AdminModule extends ModuleBase {
           && Object.keys(body).length === 1 && body.enabled === false
         if ((schedule.script && !pureScriptDisable) || body.script) this.requireAgentShell(auth)
       }
-      const result = await this.handleUpdateSchedule({ ...body, schedule_id: id })
+      const updateBody = restoreBuiltinScheduleFields(this.schedules.get(id as ScheduleId), body)
+      const result = await this.handleUpdateSchedule({ ...updateBody, schedule_id: id })
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(result))
+      res.end(JSON.stringify({
+        ...result,
+        schedule: localizeBuiltinSchedule(result.schedule, locale),
+      }))
     } catch (err) {
       const status = err instanceof RpcError && err.code === 'FORBIDDEN'
         ? 403
