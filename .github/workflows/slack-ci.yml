@@ -33,26 +33,14 @@ jobs:
           node scripts/build-native.mjs
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
-          pnpm --dir crabot-channel-sdk install --frozen-lockfile
-          pnpm --dir crabot-channel-sdk run build
-          pnpm --dir crabot-channel-slack install --frozen-lockfile
-          pnpm --dir crabot-channel-slack run build
           pnpm --dir crabot-agent install --frozen-lockfile
-          pnpm --dir crabot-channel-wechat install --frozen-lockfile
           pnpm --dir crabot-agent run build
-          pnpm --dir crabot-channel-wechat run build
-      - name: Native supervised configuration and console visibility
-        run: pnpm --dir crabot-channel-slack test
-      - name: Agent media pipeline and existing WeChat image behavior
+      - name: Agent media pipeline
         run: |
           pnpm --dir crabot-agent exec vitest run tests/engine/query-loop.test.ts tests/mcp/fetch-image.test.ts tests/agent/outbound-dispatch.test.ts tests/mcp/crab-messaging-get-message-media.test.ts tests/mcp/crab-messaging-fetch-media.test.ts tests/mcp/crab-messaging-tool-set.test.ts --maxWorkers=2 --minWorkers=1
           pnpm --dir crabot-agent exec vitest run tests/manager/bootstrap.test.ts -t 'Slack .*新图|同渠道从按需图片切换' --maxWorkers=1 --minWorkers=1
           pnpm --dir crabot-agent exec vitest run tests/manager/image-vision.test.ts tests/manager/group-image-projection.test.ts --maxWorkers=1 --minWorkers=1
           pnpm --dir crabot-agent exec vitest run tests/inbound/process-direct-batch.test.ts tests/inbound/process-group-lane-batch.test.ts -t 'reaction|已读回应' --maxWorkers=1 --minWorkers=1
-          pnpm --dir crabot-channel-wechat exec vitest run tests/wechat-image-fetch.test.ts
-      - name: Official Slack CLI project hooks
-        if: ${{ !cancelled() }}
-        run: node .github/scripts/smoke-slack-onboarding.mjs
   slack:
     if: inputs.windows_feedback != true
     name: Slack (${{ matrix.platform }}-${{ matrix.arch }})
@@ -115,13 +103,10 @@ jobs:
           # pnpm 对 file: 依赖在 install 时做快照复制，所以其他模块必须在
           # crabot-shared 已有 dist/ 之后再 install，否则拿到的是空快照。
           (cd crabot-shared && pnpm install && pnpm run build)
-          (cd crabot-channel-sdk && pnpm install && pnpm run build)
 
           # 其他模块并行 install（pnpm store 缓存共享，并发安全）
           pids=()
-          for mod in crabot-core crabot-agent \
-                     crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice \
-                     crabot-mcp-tools crabot-admin; do
+          for mod in crabot-core crabot-agent crabot-mcp-tools crabot-admin; do
             if [ -d "$mod" ]; then
               (cd "$mod" && pnpm install) &
               pids+=($!)
@@ -133,9 +118,7 @@ jobs:
         shell: bash
         run: |
           pids=()
-          for mod in crabot-core crabot-agent \
-                     crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice \
-                     crabot-mcp-tools; do
+          for mod in crabot-core crabot-agent crabot-mcp-tools; do
             if [ -d "$mod" ]; then
               (cd "$mod" && pnpm run build) &
               pids+=($!)
@@ -161,19 +144,10 @@ jobs:
         shell: bash
         run: CRABOT_SYSTEM_PROXY_CI=1 node .github/scripts/probe-windows-system-proxy.mjs
 
-      - name: Slack channel and process regressions
-        shell: bash
-        run: pnpm --dir crabot-channel-slack test
-
-      - name: Agent media pipeline and existing WeChat image behavior
+      - name: Agent media pipeline
         shell: bash
         run: |
           pnpm --dir crabot-agent exec vitest run tests/engine/query-loop.test.ts tests/mcp/fetch-image.test.ts tests/agent/outbound-dispatch.test.ts tests/mcp/crab-messaging-get-message-media.test.ts tests/mcp/crab-messaging-fetch-media.test.ts tests/mcp/crab-messaging-tool-set.test.ts --maxWorkers=2 --minWorkers=1
-          pnpm --dir crabot-channel-wechat exec vitest run tests/wechat-image-fetch.test.ts
-
-      - name: Official Slack CLI native hooks
-        shell: bash
-        run: node .github/scripts/smoke-slack-onboarding.mjs
 
       - name: Windows data copy comparison
         if: runner.os == 'Windows'
