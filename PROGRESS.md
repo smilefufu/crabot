@@ -1,5 +1,13 @@
 # Crabot 项目进度
 
+### 国际化 Phase 2：动态元数据、后端错误文案与双语 IM Slash 指令（2026-12-22 至 12-23，PR #315 已合并）
+
+- PR [#315](https://github.com/smilefufu/crabot/pull/315)（squash merge `1a142c5a`，`@claude` Approve [run `51243806118`](https://github.com/smilefufu/crabot/actions/runs/51243806118) 后自动合并）：依据 `crabot-docs` `a429e63`（Spec `2026-12-22-i18n-phase2-design.md`、`protocol-admin.md` v0.5.31、`crabot-module-spec.md` v0.2.2、`protocol-channel.md` v0.1.16），完成 D1–D7（D2/D3/D6 选项 A）：
+  - **请求语言与只读投影（D1/D4）**：新增 `crabot-admin/src/i18n.ts`（`Accept-Language` → `GlobalModelConfig.locale` → `detectSystemLocale()` → `'zh-CN'`），对 Core Agent `model_roles`/`extra_schema`、内置 Skills（3）、内置 Subagents（7）、系统权限模板（5）及内置 Schedules（`daily_reflection` / `memory_maintenance`）执行纯只读投影（不改写内部 LLM Prompt）；按两轮 `@claude` review 意见补齐内置 Subagent / Skill / Schedule 更新入口的反投影守卫（`restoreBuiltinSubAgentDescription`、`restoreBuiltinSkillDescription`、`restoreBuiltinScheduleFields`），防止英文投影在编辑保存时回写落盘。
+  - **厂商/渠道元数据与后端错误（D2/D3/D5）**：`PresetVendor`（含 `vendor.yaml`）与 `@crabot/channel-registry` / `crabot-module.yaml` 扩展纯增量可选 `i18n`（保持厂商顺序与既有错误码不变），`ChannelManager` 按语言隔离 `checkPluginUpdates` 冷却缓存，HTTP 层按请求语言投影 `/api/config/status`（保留英文 `LLM` 关键词）、`onboarding-params`、渠道插件及认证高频文案。
+  - **双语 IM Slash 指令（D6）**：`crabot-shared/src/slash-commands.ts` 与 `crabot-admin/src/goal-slash.ts` 在完整保留中文指令前提下新增 `/claim`、`/add-friend`、`/goal`、`/clear-goal`、`/goals` 及 `[System Response <cmd>]` 前缀，兼容中英文 `isSlashSystemResponse` / `isClaimSystemHint` 与旧版裸提示（`/pair`、`/apply` 仍保持退役）。
+- **合并处理与后续**：已合并 `origin/main`（PR #316 拆仓清理）并将 `i18n.test.ts` 改为基于旧格式夹具与结构化 manifest 夹具验证；**待办**：在 `smilefufu/crabot-official-channels` 仓为 6 个官方渠道 `crabot-module.yaml` 及 `@crabot/channel-registry` 补齐 `i18n.en`（另记非阻塞跟进：并发 `refreshCatalog` 失败错误语言、英文 Web UI `/认主` 引导文案）。
+
 ### 官方渠道独立仓库拆分（2026-12-22 至 12-23，PR #313 / #316 已合并，`crabot-official-channels` 上线）
 
 - **Phase 1（SDK 抽离与发包）**：PR [#313](https://github.com/smilefufu/crabot/pull/313)（squash merge `ed1ca20a`，`@claude` Approve [run `50973723196`](https://github.com/smilefufu/crabot/actions/runs/50973723196) 后自动合并）依据 `crabot-docs` `09b378a`（Spec `2026-12-22-official-channels-repo-split-design.md`）抽离 `crabot-channel-sdk`（`@crabot/channel-sdk@0.1.0` 已发布 `npmjs.org` 并同步 `npmmirror.com`），解耦主仓 `voice-transport.test.mjs` 与 `public-channel-packages.test.mjs`。
@@ -11,7 +19,7 @@
 
 - PR [#314](https://github.com/smilefufu/crabot/pull/314)（squash merge `03fa84cc`，`@claude` Approve [run `50974464688`](https://github.com/smilefufu/crabot/actions/runs/50974464688) 后自动合并）：依据 `crabot-docs` `d9ee409` / `6245370`（Spec `2026-12-22-i18n-phase1-design.md`、`protocol-admin.md` v0.5.30、`protocol-desktop.md` v1.17.2、`protocol-agent-v3.md` v3.23.32），落地 `crabot-shared` / `crabot-client` 共享 locale 契约、`GlobalModelConfig.locale`（`GET/PATCH /api/model-config/global`，纳入 `readCoreAgentSemanticSnapshot().global` 与 `'behavior'` 域修订）、Agent 语言跟随策略（保留单份核心中文 System Prompt）及双语 fail-loud/通知主语、`crabot-desktop` 零依赖词典（165 keys）+ `desktop-profile/locale.json` + `desktop:get-locale/set-locale` IPC 实时刷新托盘菜单、`crabot-admin/web` `i18next` + 13 个 namespace（3,224 keys）+ `utils/format.ts` + `Accept-Language` + 欢迎/登录/设密页切换器与全局设置语言卡片，以及 `scripts/check-i18n.mjs` / `.github/workflows/i18n-check.yml` 门禁（`50974464816` 通过）。
 - **Review 修复与发布提醒**：两轮 `@claude` review 捕获并修复了语义快照漏掉 `locale`、Desktop 先写后同步导致回滚漂移（`fd8c3fc50`）以及前端全局配置路由误写 `/config/global`（`16d049c1c`）。**发版提示**：`auto` 在 Admin/Agent 侧按宿主机 `LANG`/`LC_*` 解析，常见 Linux 服务器/容器为 `C`/`en_US` 时默认主动消息与 fail-loud 会输出英文，存量中文部署可在全局设置页显式选「简体中文」。
-- **后续 Phase**：Phase 2（后端错误码、厂商/渠道元数据、内置技能与中文 slash 指令）、Phase 3（NSIS 安装器、安装脚本/CLI、README 与官网）、Phase 4（`crabot-voice-android`）。
+- **后续 Phase**：Phase 2 已合并（PR #315）；剩余 Phase 3（NSIS 安装器、安装脚本/CLI、README 与官网）、Phase 4（`crabot-voice-android`）。
 
 ### Windows 11 ARM64 Slack 本地一键授权支持与 `crabot-channel-slack@0.1.6` 发布（2026-12-21，PR #312 已合并并双源发包）
 
