@@ -32,11 +32,10 @@
 | `crabot-admin` | TypeScript | Admin WebUI + REST API + 编排层 |
 | `crabot-agent` | TypeScript | AI 智能体，多格式 LLM 引擎（Anthropic/OpenAI/Gemini） |
 | `crabot-memory` | Python | 长短期记忆（LanceDB + 向量嵌入） |
-| `crabot-channel-telegram` | TypeScript | Telegram 渠道 |
-| `crabot-channel-wechat` | TypeScript | 微信渠道 |
-| `crabot-channel-feishu` | TypeScript | 飞书渠道 |
-| `crabot-channel-slack` | TypeScript | Slack 私聊/群聊渠道（Socket Mode） |
+| `crabot-channel-sdk` | TypeScript | 公开 Channel SDK（`@crabot/channel-sdk`，`crabot-shared` 对外子集） |
 | `crabot-mcp-tools` | TypeScript | 内置 MCP 工具服务 |
+
+> 官方渠道插件（飞书、微信、Telegram、钉钉、Slack、Voice、Matrix）与签名渠道目录 `@crabot/channel-registry` 维护在独立公开仓库：[crabot-official-channels](https://github.com/smilefufu/crabot-official-channels)。
 
 ## 快速开始
 

@@ -53,12 +53,7 @@ jobs:
         # These fixtures co-locate both ends of multiple native pipes in one Node process.
         env:
           UV_THREADPOOL_SIZE: '8'
-        run: |
-          pnpm --dir crabot-channel-sdk install --frozen-lockfile --ignore-scripts
-          pnpm --dir crabot-channel-sdk run build
-          pnpm --dir crabot-channel-voice install --frozen-lockfile --ignore-scripts
-          pnpm --dir crabot-channel-voice run build
-          node --test --test-concurrency=1 scripts/lib/__tests__/runtime-control.test.mjs scripts/lib/__tests__/voice-transport.test.mjs scripts/lib/__tests__/local-auth-transport.test.mjs
+        run: node --test --test-concurrency=1 scripts/lib/__tests__/runtime-control.test.mjs scripts/lib/__tests__/voice-transport.test.mjs scripts/lib/__tests__/local-auth-transport.test.mjs
       - name: Verify exact managed runtimes and Admin contracts
         timeout-minutes: 5
         env:
