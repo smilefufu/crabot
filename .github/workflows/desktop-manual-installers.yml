@@ -59,9 +59,7 @@ jobs:
           pnpm --dir scripts/lib install --frozen-lockfile
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
-          pnpm --dir crabot-channel-sdk install --frozen-lockfile
-          pnpm --dir crabot-channel-sdk run build
-          for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice; do
+          for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools; do
             pnpm --dir "$module" install --frozen-lockfile
             pnpm --dir "$module" run build
           done
@@ -312,9 +310,7 @@ jobs:
           pnpm --dir scripts/lib install --frozen-lockfile
           pnpm --dir crabot-shared install --frozen-lockfile
           pnpm --dir crabot-shared run build
-          pnpm --dir crabot-channel-sdk install --frozen-lockfile
-          pnpm --dir crabot-channel-sdk run build
-          for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools crabot-channel-telegram crabot-channel-wechat crabot-channel-feishu crabot-channel-dingtalk crabot-channel-slack crabot-channel-voice; do
+          for module in crabot-core crabot-agent crabot-admin crabot-mcp-tools; do
             pnpm --dir "$module" install --frozen-lockfile
             pnpm --dir "$module" run build
           done
@@ -327,13 +323,11 @@ jobs:
           node --test scripts/lib/__tests__/instance-runtime.test.mjs scripts/lib/__tests__/instance-stop-failures.test.mjs crabot-desktop/tests/controller.test.mjs crabot-desktop/tests/windows-offline-update.test.mjs
           pnpm --dir crabot-agent exec vitest run tests/engine/host-process-console.test.ts tests/engine/host-process.test.ts tests/engine/host-process-maintenance.test.ts tests/schedule-script-runner.test.ts --maxWorkers=1 --minWorkers=1
           node .github/scripts/probe-windows-background-tools.mjs
-      - name: Windows native proxy and Slack configuration regression
+      - name: Windows native proxy regression
         if: runner.os == 'Windows'
         run: |
           CRABOT_SYSTEM_PROXY_CI=1 node .github/scripts/probe-windows-system-proxy.mjs
           (cd crabot-shared && node --import tsx --test src/proxy-manager.test.ts)
-          pnpm --dir crabot-channel-slack test
-          node .github/scripts/smoke-slack-onboarding.mjs
       - name: Existing stopped GUI update retains location and data
         if: runner.os == 'Windows'
         run: |

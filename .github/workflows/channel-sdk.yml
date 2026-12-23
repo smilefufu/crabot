@@ -1,0 +1,58 @@
+name: Channel SDK
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crabot-channel-sdk/**'
+      - 'crabot-shared/src/channel-sdk/**'
+      - '.github/workflows/channel-sdk.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crabot-channel-sdk/**'
+      - 'crabot-shared/src/channel-sdk/**'
+      - '.github/workflows/channel-sdk.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: channel-sdk-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.22.3'
+          cache: 'pnpm'
+          cache-dependency-path: |
+            crabot-shared/pnpm-lock.yaml
+            crabot-channel-sdk/pnpm-lock.yaml
+      - name: Build and test crabot-shared and @crabot/channel-sdk
+        run: |
+          pnpm --dir crabot-shared install --frozen-lockfile
+          pnpm --dir crabot-shared run build
+          (cd crabot-shared && node --import tsx --test \
+            src/audio-client.test.ts \
+            src/canonical-json.test.ts \
+            src/instance-id.test.ts \
+            src/markdown.test.ts \
+            src/media-fetch/media-cleaner.test.ts \
+            src/media-fetch/media-fetch-manager.test.ts \
+            src/media-fetch/media-handle-store.test.ts \
+            src/module-base.test.ts \
+            src/proxy-manager.test.ts \
+            src/rpc-error.test.ts \
+            src/runtime-rpc.test.ts \
+            src/voice-connection.test.ts \
+            src/voice-wire.test.ts)
+          pnpm --dir crabot-channel-sdk install --frozen-lockfile
+          pnpm --dir crabot-channel-sdk run build
+          pnpm --dir crabot-channel-sdk test
