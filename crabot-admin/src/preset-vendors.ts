@@ -103,6 +103,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'chatgpt-subscription',
     name: 'ChatGPT 订阅',
+    i18n: { en: { name: 'ChatGPT Subscription' } },
     format: 'openai-responses',
     endpoint: 'https://chatgpt.com/backend-api/codex',
     models_api: '/models',
@@ -122,6 +123,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'siliconflow',
     name: '硅基流动',
+    i18n: { en: { name: 'SiliconFlow' } },
     format: 'openai',
     endpoint: 'https://api.siliconflow.cn/v1',
     models_api: '/models',
@@ -140,6 +142,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'dashscope',
     name: '阿里云百炼',
+    i18n: { en: { name: 'Alibaba Cloud Bailian' } },
     format: 'openai',
     endpoint: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     // DashScope OpenAI 兼容模式不支持 GET /models 端点，使用静态模型列表
@@ -150,6 +153,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'dashscope-coding',
     name: '百炼 Coding Plan',
+    i18n: { en: { name: 'Bailian Coding Plan' } },
     format: 'anthropic',
     endpoint: 'https://coding.dashscope.aliyuncs.com/apps/anthropic',
     docs_url: 'https://help.aliyun.com/zh/model-studio/',
@@ -159,6 +163,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'zhipu-coding',
     name: '智谱 Coding Plan',
+    i18n: { en: { name: 'Zhipu Coding Plan' } },
     format: 'anthropic',
     endpoint: 'https://open.bigmodel.cn/api/anthropic',
     docs_url: 'https://docs.bigmodel.cn/cn/guide/develop/claude',
@@ -197,6 +202,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'wowpy',
     name: '小栖科技',
+    i18n: { en: { name: 'Xiaoqi Tech (wowpy)' } },
     format: 'openai',
     endpoint: 'https://token.wowpy.cn/v1',
     models_api: '/models',
@@ -212,6 +218,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'xinshu-openai',
     name: 'xinshu (OpenAI 格式)',
+    i18n: { en: { name: 'xinshu (OpenAI Format)' } },
     format: 'openai',
     endpoint: 'https://gpt.xinshu.ai/v1',
     models_api: '/models',
@@ -220,6 +227,7 @@ export const BUILTIN_PRESET_VENDORS: readonly PresetVendor[] = [
   {
     id: 'xinshu-anthropic',
     name: 'xinshu (Anthropic 格式)',
+    i18n: { en: { name: 'xinshu (Anthropic Format)' } },
     format: 'anthropic',
     // endpoint 是裸 host：Anthropic SDK 会自动拼 /v1/messages
     endpoint: 'https://gpt.xinshu.ai',

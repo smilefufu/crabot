@@ -172,3 +172,32 @@ describe('话术格式化', () => {
     expect(out.includes('a3f8c3')).toBe(true)
   })
 })
+
+describe('英文话术格式化 (locale=en)', () => {
+  it('resolveTaskByShortIdPrefix 返回英文 invalid-input 原因', () => {
+    const r = resolveTaskByShortIdPrefix('a3f', [makeTask('a3f8c2-uuid')], 'en')
+    expect(r.kind).toBe('invalid-input')
+    if (r.kind === 'invalid-input') expect(r.reason).toContain('at least 4 characters')
+  })
+  it('所有 format* 函数输出 [System Response ...] 且不含中文', () => {
+    const task = makeTask('a3f8c2-uuid', 'ship phase 2')
+    const noGoal = makeTask('b7c2aa-uuid', 'no goal task', null)
+    const cjk = /[\u4e00-\u9fff]/
+    const outputs = [
+      formatGoalShowResponse('a3f8', task, 'en'),
+      formatGoalShowNotFound('zzzz', [task], 'en'),
+      formatGoalShowNoGoal('b7c2', noGoal, 'en'),
+      formatGoalClearResponse('a3f8', task.id, 'en'),
+      formatGoalClearAlreadyTerminal('a3f8', 'complete', 'en'),
+      formatGoalClearAmbiguous('a3f8', [task, makeTask('a3f8c3-uuid', 'other')], 'en'),
+      formatGoalListResponse([task], 'en'),
+      formatGoalListResponse([], 'en'),
+      formatMissingIdResponse('/goal', [task]),
+      formatMissingIdResponse('/clear-goal', []),
+    ]
+    for (const out of outputs) {
+      expect(out.startsWith('[System Response ')).toBe(true)
+      expect(cjk.test(out)).toBe(false)
+    }
+  })
+})

@@ -52,6 +52,7 @@ export interface OfficialChannelCatalogSpec {
   host_api: number
   description?: string
   experimental?: boolean
+  i18n?: Record<string, { name?: string; description?: string }>
 }
 
 export interface ChannelRegistryPayload {
@@ -175,6 +176,51 @@ export function verifyTarballIntegrity(buffer: Buffer, integrity: string): boole
   return crypto.timingSafeEqual(actual, expected)
 }
 
+function validateChannelI18n(
+  raw: unknown,
+  implementationId: string,
+): Record<string, { name?: string; description?: string }> | undefined {
+  if (raw === undefined) return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid i18n map for ${implementationId}`)
+  }
+  const out: Record<string, { name?: string; description?: string }> = {}
+  for (const [localeKey, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!localeKey.trim() || !value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error(`Invalid i18n entry for ${implementationId}:${localeKey}`)
+    }
+    const entry = value as Record<string, unknown>
+    if (entry.name !== undefined && typeof entry.name !== 'string') {
+      throw new Error(`Invalid i18n name for ${implementationId}:${localeKey}`)
+    }
+    if (entry.description !== undefined && typeof entry.description !== 'string') {
+      throw new Error(`Invalid i18n description for ${implementationId}:${localeKey}`)
+    }
+    const normalized: { name?: string; description?: string } = {}
+    if (typeof entry.name === 'string') normalized.name = entry.name
+    if (typeof entry.description === 'string') normalized.description = entry.description
+    if (normalized.name !== undefined || normalized.description !== undefined) {
+      out[localeKey] = normalized
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
+function mergeChannelI18n(
+  base: Record<string, { name?: string; description?: string }> | undefined,
+  override: Record<string, { name?: string; description?: string }> | undefined,
+): Record<string, { name?: string; description?: string }> | undefined {
+  if (!base && !override) return undefined
+  const merged: Record<string, { name?: string; description?: string }> = {}
+  for (const [localeKey, value] of Object.entries(base ?? {})) {
+    merged[localeKey] = { ...value }
+  }
+  for (const [localeKey, value] of Object.entries(override ?? {})) {
+    merged[localeKey] = { ...merged[localeKey], ...value }
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
 function validateChannelSpec(entry: unknown): OfficialChannelCatalogSpec {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new Error('Invalid channel entry in registry manifest')
@@ -211,6 +257,7 @@ function validateChannelSpec(entry: unknown): OfficialChannelCatalogSpec {
   if (ch.experimental !== undefined && typeof ch.experimental !== 'boolean') {
     throw new Error(`Invalid experimental flag for ${ch.implementation_id}`)
   }
+  const i18n = validateChannelI18n(ch.i18n, ch.implementation_id)
   return {
     implementation_id: ch.implementation_id,
     platform: ch.platform,
@@ -221,6 +268,7 @@ function validateChannelSpec(entry: unknown): OfficialChannelCatalogSpec {
     host_api: ch.host_api,
     ...(ch.description !== undefined ? { description: ch.description } : {}),
     ...(ch.experimental !== undefined ? { experimental: ch.experimental } : {}),
+    ...(i18n !== undefined ? { i18n } : {}),
   }
 }
 
@@ -433,6 +481,7 @@ export class ChannelRegistryStore {
       const existing = merged.get(spec.implementation_id)
       const description = spec.description ?? existing?.description
       const experimental = spec.experimental ?? existing?.experimental
+      const i18n = mergeChannelI18n(existing?.i18n, spec.i18n)
       merged.set(spec.implementation_id, {
         platform: spec.platform,
         name: spec.name,
@@ -444,6 +493,7 @@ export class ChannelRegistryStore {
         version: spec.baseline_version,
         ...(description !== undefined ? { description } : {}),
         ...(experimental !== undefined ? { experimental } : {}),
+        ...(i18n !== undefined ? { i18n } : {}),
       })
     }
 
