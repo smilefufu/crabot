@@ -624,3 +624,71 @@ test('port EACCES, invalid port, and startup failure report clear diagnostics', 
   assert.match(state.message, /crabot start/)
   assert.doesNotMatch(state.message, /runtime-1|D:\\Crabot/)
 })
+
+test('current() reuses mmAlive from inspectInstance without a second inspectProcess probe', async t => {
+  const coreRoot = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'desktop-mmalive-')))
+  const dataRoot = path.join(coreRoot, 'data')
+  const controller = new DesktopController({ coreRoot, dataRoot, appVersion: '1.0.0', platform: process.platform })
+  t.after(async () => { controller.close(); await fs.rm(coreRoot, { recursive: true, force: true }) })
+  let secondaryProbes = 0
+  const mm = identity.inspectProcess(process.pid)
+  controller.load = async file => {
+    if (file.endsWith('instance-runtime.mjs')) return {
+      inspectInstance: () => ({ state: 'running', record: { install_root: coreRoot, mm }, mmAlive: true }),
+      identity: { inspectProcess: () => { secondaryProbes++; return mm }, sameProcess: identity.sameProcess },
+    }
+    throw new Error('Unexpected adapter ' + file)
+  }
+  const current = await controller.current()
+  assert.equal(current.mmAlive, true)
+  assert.equal(secondaryProbes, 0)
+})
+
+test('recoverStaleRuntime guards state, preserves record on cancel, archives and starts on confirm, and surfaces CRABOT_INSTANCE_ELEVATED', async t => {
+  const controller = new DesktopController({ coreRoot: '/unused', dataRoot: '/unused/data', appVersion: '1.0.0', platform: process.platform })
+  t.after(() => controller.close())
+  const calls = []
+  let archived = 0, started = 0
+  controller.load = async file => {
+    if (file.endsWith('cli-lock.mjs')) return {
+      acquireCliLock: async (_data, op) => { calls.push('lock:' + op); return 'lock-handle' },
+      releaseCliLock: handle => calls.push('unlock:' + handle),
+    }
+    if (file.endsWith('instance-runtime.mjs')) return {
+      archiveUnverifiedInstanceRuntime: data => { calls.push('archive:' + data); archived++ },
+    }
+    throw new Error('Unexpected adapter ' + file)
+  }
+  controller.startCore = async () => { calls.push('start'); started++; controller.host.status('stopped', 'started') }
+
+  // Guard: non-CRABOT_PROCESS_IDENTITY error does nothing.
+  controller.host.status('error', 'elevated', 'CRABOT_INSTANCE_ELEVATED')
+  let state = await controller.recoverStaleRuntime(async () => { calls.push('confirm-unexpected'); return true })
+  assert.equal(state.code, 'CRABOT_INSTANCE_ELEVATED')
+  assert.deepEqual(calls, [])
+
+  // Cancel: preserves CRABOT_PROCESS_IDENTITY without touching locks or disk.
+  controller.host.status('error', 'Cannot inspect PID 4944', 'CRABOT_PROCESS_IDENTITY')
+  state = await controller.recoverStaleRuntime(async () => { calls.push('cancel'); return false })
+  assert.equal(state.code, 'CRABOT_PROCESS_IDENTITY')
+  assert.deepEqual(calls, ['cancel'])
+
+  // Confirm: acquires lock, archives, releases lock, starts Core.
+  state = await controller.recoverStaleRuntime(async () => { calls.push('confirm'); return true })
+  assert.equal(archived, 1); assert.equal(started, 1)
+  assert.deepEqual(calls, ['cancel', 'confirm', 'lock:desktop-recover-stale-runtime', 'archive:/unused/data', 'unlock:lock-handle', 'start'])
+
+  // Elevated detected during locked re-check: refuses archive and reports CRABOT_INSTANCE_ELEVATED.
+  controller.host.status('error', 'Cannot inspect PID 4944', 'CRABOT_PROCESS_IDENTITY')
+  controller.load = async file => {
+    if (file.endsWith('cli-lock.mjs')) return { acquireCliLock: async () => 'h2', releaseCliLock: () => {} }
+    if (file.endsWith('instance-runtime.mjs')) return {
+      archiveUnverifiedInstanceRuntime: () => { throw Object.assign(new Error('elevated'), { code: 'CRABOT_INSTANCE_ELEVATED', pid: 4944 }) },
+    }
+    throw new Error('Unexpected adapter')
+  }
+  state = await controller.recoverStaleRuntime(async () => true)
+  assert.equal(state.phase, 'error')
+  assert.equal(state.code, 'CRABOT_INSTANCE_ELEVATED')
+  assert.match(state.message, /4944/)
+})

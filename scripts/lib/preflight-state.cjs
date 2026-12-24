@@ -56,7 +56,14 @@ function acknowledge(dataDir, id) {
 function assertSettled(dataDir, recoveryId) {
   const record = read(dataDir)
   if (!record) return
-  if (record.child && identity.sameProcess(record.child, identity.inspectProcess(record.child.pid))) throw failure('CRABOT_PREFLIGHT_BUSY')
+  if (record.child) {
+    let child = null
+    try { child = identity.inspectProcess(record.child.pid) }
+    catch (error) {
+      if (identity.classifyUnreadableRecordedProcess(record.child, error, identity).status !== 'gone') throw error
+    }
+    if (child && identity.sameProcess(record.child, child)) throw failure('CRABOT_PREFLIGHT_BUSY')
+  }
   if (recoveryId === record.id) return // Startup will rerun the fixed orphan check under a fresh receipt.
   throw failure()
 }

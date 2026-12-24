@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { join } from 'node:path'
 import { realpathSync } from 'node:fs'
-import { createInstanceRuntime, readOwnStartingRuntime, recordMmProcess, clearInstanceRuntime } from './instance-runtime.mjs'
+import { createInstanceRuntime, readOwnStartingRuntime, recordMmProcess, clearInstanceRuntime, acquireInstanceLock, releaseInstanceLock, INSTANCE_CONTROLLER_LOCK } from './instance-runtime.mjs'
 import { createSupervisorShutdownController } from './supervisor-shutdown.mjs'
 
 // A controller owns one concrete MM child. CLI/GUI adapters decide presentation and when to launch.
@@ -10,6 +10,9 @@ export async function runManagedCore({ root, dataDir, mmPort, webPort, env, stdi
   root = realpathSync(root); dataDir = realpathSync(dataDir)
   const record = adoptGeneration === undefined ? createInstanceRuntime({ root, dataDir, mmPort, webPort })
     : readOwnStartingRuntime({ root, dataDir, mmPort, generation: adoptGeneration })
+  const controllerLockFile = adoptGeneration === undefined
+    ? acquireInstanceLock(dataDir, 'controller', record.generation)
+    : join(dataDir, INSTANCE_CONTROLLER_LOCK)
   const childEnv = { ...env, DATA_DIR: dataDir, CRABOT_INSTANCE_GENERATION: record.generation }
   delete childEnv.CRABOT_CLI_LOCK_HELD
   const mm = spawn(process.execPath, [join(root, 'crabot-core', 'dist', 'main.js')], {
@@ -25,6 +28,7 @@ export async function runManagedCore({ root, dataDir, mmPort, webPort, env, stdi
       // A crash retains evidence for precise orphan recovery, including the generation.
       try { if (code === 0) clearInstanceRuntime(dataDir, record.generation) }
       catch (error) { log(`[controller] runtime evidence retained: ${error.message}\n`); code = 1 }
+      releaseInstanceLock(controllerLockFile)
       cleanup(code)
     },
   })

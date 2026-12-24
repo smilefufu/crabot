@@ -27,13 +27,13 @@ async function fixture(t, { rpcFails = false, stale = false, denied = false, lat
   }
   const adapters = { identity, inspectInstance: () => ({ state: active.size ? 'running' : 'stopped', record }),
     clearInstanceRuntime: () => { cleared = true }, SUPERVISOR_FORCE_TIMEOUT_MS: 70000,
-    probeProcessStartIdentity: async () => null, processBirthAtLeast: () => true }
+    probeProcessStartIdentity: async () => null, windowsStartIdentityFromFiletime: v => `win32:${v}`, processBirthAtLeast: () => true }
   // Execute the actual controller with a fixture OS and accelerated clock. No real process is signalled.
   globalThis.__crabotStopFixture = adapters
   t.after(() => { delete globalThis.__crabotStopFixture })
   let source = await readFile(new URL('../instance-controller.mjs', import.meta.url), 'utf8')
   source = source.replace(/^import .*from '\.\/.*'$/gm, '')
-  source = `const {identity,inspectInstance,clearInstanceRuntime,SUPERVISOR_FORCE_TIMEOUT_MS,probeProcessStartIdentity,processBirthAtLeast}=globalThis.__crabotStopFixture;\n` + source
+  source = `const {identity,inspectInstance,clearInstanceRuntime,SUPERVISOR_FORCE_TIMEOUT_MS,probeProcessStartIdentity,windowsStartIdentityFromFiletime,processBirthAtLeast}=globalThis.__crabotStopFixture;\n` + source
   source = source.replaceAll("process.platform === 'win32'", 'true')
     .replace('const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))', 'let clock=0; const Date={now:()=>clock}; const sleep=async ms=>{clock+=ms}')
   await writeFile(join(root, 'controller.mjs'), source)
@@ -111,4 +111,19 @@ test('exec of an owned child does not count as exit of its original process gene
   await f.stop()
   assert.equal(f.active.size, 0)
   assert.ok(f.signals.includes(102))
+})
+
+test('unreadable departed module PID is ignored via birth probe while unreadable same-generation module still blocks', async t => {
+  const f = await fixture(t, { stale: true })
+  await writeFile(join(f.root, 'module-runtime-registry/records/stale.json'), JSON.stringify({ instance_id: 'fixture', root_pid: 103, process_start_identity: 'win32:old' }))
+  const originalInspect = globalThis.__crabotStopFixture.identity.inspectProcess
+  globalThis.__crabotStopFixture.identity.inspectProcess = pid => {
+    if (pid === 103) throw Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 103)'), { code: 'CRABOT_PROCESS_IDENTITY' })
+    return originalInspect(pid)
+  }
+  globalThis.__crabotStopFixture.identity.inspectProcessBirth = () => ({ pid: 103, started: 'reused-other' })
+  assert.equal(await f.observe(), false)
+
+  globalThis.__crabotStopFixture.identity.inspectProcessBirth = () => ({ pid: 103, started: 'old' })
+  await assert.rejects(f.observe(), { code: 'CRABOT_PROCESS_IDENTITY' })
 })

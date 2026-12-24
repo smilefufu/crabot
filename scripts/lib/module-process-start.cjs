@@ -62,8 +62,17 @@ function windowsStartIdentityFromFiletime(filetime) {
 }
 
 async function probeWindowsStartIdentity(pid) {
-  const process = require('./process-identity.cjs').inspectProcess(pid)
-  return process ? windowsStartIdentityFromFiletime(process.started) : null
+  const identity = require('./process-identity.cjs')
+  try {
+    const info = identity.inspectProcess(pid)
+    return info ? windowsStartIdentityFromFiletime(info.started) : null
+  } catch (error) {
+    if (identity.isAccessDeniedIdentityError(error)) {
+      const birth = identity.inspectProcessBirth(pid)
+      return birth ? windowsStartIdentityFromFiletime(birth.started) : null
+    }
+    throw error
+  }
 }
 
 async function probeProcessStartIdentity(pid) {

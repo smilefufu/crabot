@@ -10,6 +10,7 @@
 #include <cstring>
 #include <set>
 #include <cstddef>
+#include <cstdint>
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -31,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/file.h>
 #include <fcntl.h>
+#include <time.h>
 #ifdef __APPLE__
 #include <libproc.h>
 #include <sys/proc.h>
@@ -50,7 +52,13 @@ struct Identity {
   std::string owner, started, executable;
 };
 
+struct BirthIdentity {
+  int pid = 0;
+  std::string owner, started;
+};
+
 #ifdef _WIN32
+static constexpr DWORD kSentinelLockOffset = 0x7FFFFFFF;
 // Only immutable creator metadata is retained. Every Inspect still opens and
 // verifies the actual current process handle, birth, token, image and exit state.
 static std::mutex creatorMutex;
@@ -95,8 +103,9 @@ static Identity Inspect(int pid, const char** stage = nullptr) {
   if (stage) *stage = "identity-open-process";
   HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
   if (!process) {
-    if (GetLastError() == ERROR_INVALID_PARAMETER) return {};
-    throw std::runtime_error("Cannot inspect process identity");
+    const DWORD error = GetLastError();
+    if (error == ERROR_INVALID_PARAMETER) return {};
+    throw std::runtime_error("Cannot inspect process identity (Windows error " + std::to_string(error) + ", pid " + std::to_string(pid) + ")");
   }
   if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) { CloseHandle(process); return {}; }
   FILETIME created, exited, kernel, user;
@@ -197,7 +206,7 @@ static Identity Inspect(int pid, const char** stage = nullptr) {
   struct stat status;
   if (stat(base.c_str(), &status)) {
     if (errno == ENOENT || errno == ESRCH) return {};
-    throw std::runtime_error("Cannot inspect process identity");
+    throw std::runtime_error("Cannot inspect process identity (Linux errno " + std::to_string(errno) + ", pid " + std::to_string(pid) + ")");
   }
   std::string line = Read(base + "/stat");
   auto end = line.rfind(')');
@@ -211,7 +220,7 @@ static Identity Inspect(int pid, const char** stage = nullptr) {
   char path[65536]; auto length = readlink((base + "/exe").c_str(), path, sizeof(path));
   if (length < 0) {
     if (errno == ENOENT || errno == ESRCH) return {};
-    throw std::runtime_error("Cannot inspect process executable");
+    throw std::runtime_error("Cannot inspect process executable (Linux errno " + std::to_string(errno) + ", pid " + std::to_string(pid) + ")");
   }
   result.owner = std::to_string(status.st_uid); result.parent = std::stoi(values[1]);
   auto boot = Read("/proc/sys/kernel/random/boot_id");
@@ -220,6 +229,128 @@ static Identity Inspect(int pid, const char** stage = nullptr) {
   result.executable.assign(path, length);
 #endif
   return result;
+}
+
+static BirthIdentity InspectBirth(int pid) {
+  BirthIdentity result; result.pid = pid;
+#ifdef _WIN32
+  using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+  auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+  if (!query) throw std::runtime_error("Cannot query system process information");
+  static_assert(offsetof(SYSTEM_PROCESS_INFORMATION, Reserved1) == 8 && sizeof(SYSTEM_PROCESS_INFORMATION::Reserved1) == 48,
+    "Unexpected SYSTEM_PROCESS_INFORMATION layout");
+  constexpr NTSTATUS kStatusInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
+  constexpr size_t kMaxBufferSize = 64 * 1024 * 1024;
+  size_t bufferSize = 256 * 1024;
+  std::vector<unsigned char> buffer;
+  ULONG returned = 0;
+  NTSTATUS status = 0;
+  for (int attempt = 0; attempt < 8; attempt++) {
+    buffer.resize(bufferSize);
+    returned = 0;
+    status = query(SystemProcessInformation, buffer.data(), static_cast<ULONG>(buffer.size()), &returned);
+    if (status >= 0) break;
+    if (status != kStatusInfoLengthMismatch) {
+      throw std::runtime_error("Cannot query process birth identity (NTSTATUS " + std::to_string(static_cast<long>(status)) + ")");
+    }
+    size_t nextSize = bufferSize * 2;
+    if (returned > bufferSize && returned <= kMaxBufferSize - 65536) nextSize = static_cast<size_t>(returned) + 65536;
+    if (nextSize > kMaxBufferSize || nextSize <= bufferSize) throw std::runtime_error("System process snapshot exceeds buffer limit");
+    bufferSize = nextSize;
+  }
+  if (status < 0) throw std::runtime_error("Cannot query process birth identity (buffer exhausted)");
+  const size_t limit = (returned >= sizeof(SYSTEM_PROCESS_INFORMATION) && returned <= buffer.size())
+    ? static_cast<size_t>(returned) : buffer.size();
+  size_t offset = 0;
+  while (offset + sizeof(SYSTEM_PROCESS_INFORMATION) <= limit) {
+    SYSTEM_PROCESS_INFORMATION entry{};
+    std::memcpy(&entry, buffer.data() + offset, sizeof(entry));
+    if (reinterpret_cast<uintptr_t>(entry.UniqueProcessId) == static_cast<uintptr_t>(pid)) {
+      LONGLONG createTime = 0;
+      std::memcpy(&createTime, entry.Reserved1 + 24, sizeof(createTime));
+      if (createTime < 0) throw std::runtime_error("Invalid process creation identity");
+      result.started = std::to_string(static_cast<ULONGLONG>(createTime));
+      return result;
+    }
+    if (entry.NextEntryOffset == 0) break;
+    if (entry.NextEntryOffset < sizeof(SYSTEM_PROCESS_INFORMATION) || entry.NextEntryOffset > limit - offset) {
+      throw std::runtime_error("Invalid system process snapshot");
+    }
+    offset += entry.NextEntryOffset;
+  }
+  return {};
+#elif __APPLE__
+  int mib[] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, pid };
+  struct kinfo_proc kp{};
+  size_t size = sizeof(kp);
+  if (sysctl(mib, 4, &kp, &size, nullptr, 0) != 0) {
+    if (errno == ESRCH || errno == ENOENT) return {};
+    throw std::runtime_error("Cannot inspect process birth identity (macOS errno " + std::to_string(errno) + ", pid " + std::to_string(pid) + ")");
+  }
+  if (size == 0) return {};
+  if (size != sizeof(kp)) throw std::runtime_error("Invalid process birth identity");
+  if (kp.kp_proc.p_stat == SZOMB) return {};
+  result.owner = std::to_string(kp.kp_eproc.e_ucred.cr_uid);
+  result.started = std::to_string(kp.kp_proc.p_starttime.tv_sec) + ":" + std::to_string(kp.kp_proc.p_starttime.tv_usec);
+  return result;
+#else
+  std::string base = "/proc/" + std::to_string(pid);
+  struct stat status;
+  if (stat(base.c_str(), &status)) {
+    if (errno == ENOENT || errno == ESRCH) return {};
+    throw std::runtime_error("Cannot inspect process birth identity (Linux errno " + std::to_string(errno) + ", pid " + std::to_string(pid) + ")");
+  }
+  errno = 0;
+  std::ifstream file(base + "/stat");
+  if (!file) {
+    if (errno == ENOENT || errno == ESRCH) return {};
+    throw std::runtime_error("Cannot read process birth identity (Linux errno " + std::to_string(errno) + ", pid " + std::to_string(pid) + ")");
+  }
+  const std::string line(std::istreambuf_iterator<char>(file), {});
+  if (file.bad()) throw std::runtime_error("Cannot read process birth identity");
+  const auto end = line.rfind(')');
+  if (end == std::string::npos) return {};
+  std::istringstream fields(line.substr(end + 2));
+  std::vector<std::string> values; std::string value;
+  while (fields >> value) values.push_back(value);
+  if (values.size() < 20) throw std::runtime_error("Invalid process identity");
+  if (values[0] == "Z" || values[0] == "X" || values[0] == "x") return {};
+  auto boot = Read("/proc/sys/kernel/random/boot_id");
+  if (boot.empty()) throw std::runtime_error("Cannot inspect system boot identity");
+  result.owner = std::to_string(status.st_uid);
+  result.started = boot + ":" + values[19];
+  return result;
+#endif
+}
+
+static std::string SystemBootIdentity() {
+#ifdef _WIN32
+  using Query = NTSTATUS (NTAPI*)(SYSTEM_INFORMATION_CLASS, PVOID, ULONG, PULONG);
+  auto query = reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
+  if (!query) throw std::runtime_error("Cannot query system boot identity");
+  static_assert(sizeof(SYSTEM_TIMEOFDAY_INFORMATION) >= 48, "Unexpected SYSTEM_TIMEOFDAY_INFORMATION size");
+  SYSTEM_TIMEOFDAY_INFORMATION info{};
+  ULONG returned = 0;
+  const NTSTATUS status = query(SystemTimeOfDayInformation, &info, sizeof(info), &returned);
+  if (status < 0) throw std::runtime_error("Cannot inspect system boot identity (NTSTATUS " + std::to_string(static_cast<long>(status)) + ")");
+  LONGLONG bootTime = 0;
+  std::memcpy(&bootTime, &info, sizeof(bootTime));
+  if (bootTime <= 0) throw std::runtime_error("Invalid system boot identity");
+  return std::to_string(static_cast<ULONGLONG>(bootTime));
+#elif __APPLE__
+  int mib[] = { CTL_KERN, KERN_BOOTTIME };
+  struct timeval tv{};
+  size_t size = sizeof(tv);
+  if (sysctl(mib, 2, &tv, &size, nullptr, 0) != 0 || size != sizeof(tv) || tv.tv_sec <= 0) {
+    throw std::runtime_error("Cannot inspect system boot identity (macOS errno " + std::to_string(errno) + ")");
+  }
+  return std::to_string(tv.tv_sec) + ":" + std::to_string(tv.tv_usec);
+#else
+  auto boot = Read("/proc/sys/kernel/random/boot_id");
+  while (!boot.empty() && (boot.back() == '\n' || boot.back() == '\r')) boot.pop_back();
+  if (boot.empty()) throw std::runtime_error("Cannot inspect system boot identity");
+  return boot;
+#endif
 }
 
 // Read OS direct-parent PID metadata; callers separately bind creation/owner identity.
@@ -382,6 +513,22 @@ static int Argument(napi_env env, napi_callback_info info, bool descriptor = fal
 }
 static napi_value InspectCall(napi_env env, napi_callback_info info) {
   try { return Object(env, Inspect(Argument(env, info))); }
+  catch (const std::exception& error) { napi_throw_error(env, "CRABOT_PROCESS_IDENTITY", error.what()); return nullptr; }
+}
+static napi_value InspectBirthCall(napi_env env, napi_callback_info info) {
+  try {
+    const auto birth = InspectBirth(Argument(env, info));
+    napi_value value;
+    if (!birth.pid) { napi_get_null(env, &value); return value; }
+    napi_create_object(env, &value);
+    Property(env, value, "pid", Number(env, birth.pid));
+    if (!birth.owner.empty()) Property(env, value, "owner", String(env, birth.owner));
+    Property(env, value, "started", String(env, birth.started));
+    return value;
+  } catch (const std::exception& error) { napi_throw_error(env, "CRABOT_PROCESS_IDENTITY", error.what()); return nullptr; }
+}
+static napi_value SystemBootIdentityCall(napi_env env, napi_callback_info) {
+  try { return String(env, SystemBootIdentity()); }
   catch (const std::exception& error) { napi_throw_error(env, "CRABOT_PROCESS_IDENTITY", error.what()); return nullptr; }
 }
 static napi_value PidsCall(napi_env env, napi_callback_info) {
@@ -632,15 +779,40 @@ static napi_value TryLock(napi_env env, napi_callback_info info) {
       busy = GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_LOCK_VIOLATION;
       if (!busy) throw std::runtime_error("Cannot open lifecycle lock");
     } else {
-      DWORD written;
-      if (!SetFilePointerEx(lock->handle, {}, nullptr, FILE_BEGIN) || !SetEndOfFile(lock->handle)
-        || !WriteFile(lock->handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) || written != text.size()) throw std::runtime_error("Cannot write lifecycle lock");
+      OVERLAPPED ov{};
+      ov.Offset = kSentinelLockOffset;
+      BOOL locked = FALSE;
+      DWORD lockError = ERROR_SUCCESS;
+      for (int attempt = 0; attempt < 10; attempt++) {
+        locked = LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov);
+        if (locked) break;
+        lockError = GetLastError();
+        if (lockError != ERROR_LOCK_VIOLATION) break;
+        if (attempt < 9) Sleep(1);
+      }
+      if (!locked) {
+        if (lockError == ERROR_LOCK_VIOLATION) busy = true;
+        else throw std::runtime_error("Cannot acquire lifecycle lock");
+      } else {
+        DWORD written;
+        if (!SetFilePointerEx(lock->handle, {}, nullptr, FILE_BEGIN) || !SetEndOfFile(lock->handle)
+          || !WriteFile(lock->handle, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) || written != text.size()) throw std::runtime_error("Cannot write lifecycle lock");
+      }
     }
 #else
     lock->handle = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (lock->handle < 0) throw std::runtime_error("Cannot open lifecycle lock");
-    if (flock(lock->handle, LOCK_EX | LOCK_NB)) {
-      busy = errno == EWOULDBLOCK || errno == EAGAIN;
+    int locked = -1;
+    int lockError = 0;
+    for (int attempt = 0; attempt < 5; attempt++) {
+      locked = flock(lock->handle, LOCK_EX | LOCK_NB);
+      if (locked == 0) break;
+      lockError = errno;
+      if (lockError != EWOULDBLOCK && lockError != EAGAIN) break;
+      if (attempt < 4) { struct timespec delay{0, 1000000}; nanosleep(&delay, nullptr); }
+    }
+    if (locked != 0) {
+      busy = lockError == EWOULDBLOCK || lockError == EAGAIN;
       if (!busy) throw std::runtime_error("Cannot acquire lifecycle lock");
     } else if (ftruncate(lock->handle, 0) || write(lock->handle, text.data(), text.size()) != static_cast<ssize_t>(text.size())) throw std::runtime_error("Cannot write lifecycle lock");
 #endif
@@ -661,6 +833,55 @@ static napi_value ReleaseLock(napi_env env, napi_callback_info info) {
   }
   static_cast<FileLock*>(data)->Close();
   napi_value result; napi_get_undefined(env, &result); return result;
+}
+static napi_value IsFileLockHeld(napi_env env, napi_callback_info info) {
+  try {
+    size_t argc = 1; napi_value args[1]; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc != 1) throw std::runtime_error("Expected lock path");
+    auto path = Text(env, args[0]);
+    if (path.empty() || path.find('\0') != std::string::npos) throw std::runtime_error("Invalid file lock arguments");
+    bool held = false;
+#ifdef _WIN32
+    int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, nullptr, 0);
+    std::vector<wchar_t> wide(count);
+    if (!count || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.c_str(), -1, wide.data(), count)) throw std::runtime_error("Invalid file path");
+    HANDLE handle = CreateFileW(wide.data(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+      const DWORD error = GetLastError();
+      if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) held = false;
+      else if (error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION) held = true;
+      else throw std::runtime_error("Cannot inspect lifecycle lock");
+    } else {
+      OVERLAPPED ov{};
+      ov.Offset = kSentinelLockOffset;
+      if (LockFileEx(handle, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+        OVERLAPPED unlockOv{};
+        unlockOv.Offset = kSentinelLockOffset;
+        UnlockFileEx(handle, 0, 1, 0, &unlockOv);
+        held = false;
+      } else {
+        const DWORD error = GetLastError();
+        if (error == ERROR_LOCK_VIOLATION) held = true;
+        else { CloseHandle(handle); throw std::runtime_error("Cannot inspect lifecycle lock"); }
+      }
+      CloseHandle(handle);
+    }
+#else
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) {
+      if (errno == ENOENT) held = false;
+      else throw std::runtime_error("Cannot inspect lifecycle lock");
+    } else {
+      if (flock(fd, LOCK_SH | LOCK_NB) == 0) held = false;
+      else if (errno == EWOULDBLOCK || errno == EAGAIN) held = true;
+      else { close(fd); throw std::runtime_error("Cannot inspect lifecycle lock"); }
+      close(fd);
+    }
+#endif
+    napi_value result; napi_get_boolean(env, held, &result); return result;
+  } catch (const std::exception& error) {
+    napi_throw_error(env, "CRABOT_CLI_LOCK", error.what()); return nullptr;
+  }
 }
 #include "local-pipe.h"
 #include "private-file.h"
@@ -719,12 +940,15 @@ static napi_value Initialize(napi_env env, napi_value exports) {
     {"inspectInstallFilesystem", nullptr, InstallFilesystemCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"inspectProgramReferences", nullptr, ProgramReferencesCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"inspectProcess", nullptr, InspectCall, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"inspectProcessBirth", nullptr, InspectBirthCall, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"getSystemBootIdentity", nullptr, SystemBootIdentityCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"listProcessIds", nullptr, PidsCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"listChildProcessIds", nullptr, ChildrenCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"isProcessExited", nullptr, ExitedCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"terminateProcessGeneration", nullptr, TerminateGenerationCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"tryFileLock", nullptr, TryLock, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"releaseFileLock", nullptr, ReleaseLock, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"isFileLockHeld", nullptr, IsFileLockHeld, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"inspectProcessArguments", nullptr, ArgumentsCall, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"listListeningTcpPorts", nullptr, ListeningPortsCall, nullptr, nullptr, nullptr, napi_default, nullptr},
 #ifndef _WIN32

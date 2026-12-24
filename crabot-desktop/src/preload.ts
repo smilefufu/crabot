@@ -17,6 +17,7 @@ const bridge: DesktopBridge = {
   startService: () => stateCall('desktop:start'),
   stopService: () => stateCall('desktop:stop'),
   reconnect: () => stateCall('desktop:reconnect'),
+  recoverStaleRuntime: () => stateCall('desktop:recover-stale-runtime'),
   quit: () => booleanCall('desktop:quit'),
   openUpdateDialog: () => booleanCall('desktop:open-update'),
   openExternal: value => booleanCall('desktop:open-external', z.string().max(4096).parse(value)),

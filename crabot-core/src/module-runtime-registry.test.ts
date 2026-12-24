@@ -164,6 +164,39 @@ describe('ModuleRuntimeRegistry', () => {
     expect(terminateTree).not.toHaveBeenCalled()
   })
 
+  it('settles a pre-reboot Windows record even when probing the reused root PID throws access denied', async () => {
+    const identities = new Map<number, string | null>([[4944, 'win32:2026-11-12T03:17:34.2398230Z']])
+    const probeWindowsBootTime = vi.fn(async () => '2026-11-12T04:39:42.9165700Z')
+    const probeErrorPids = new Set<number>()
+    const { registry, terminateTree } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      probeWindowsBootTime,
+      probeErrorPids,
+    })
+    await registry.recordSpawn({ runtimeId: 'before-reboot-denied', moduleId: 'crabot-agent', rootPid: 4944, modulePort: 19003, rpcTransport: 'pipe' })
+    probeErrorPids.add(4944)
+    await registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 })
+    expect(await registry.listRecords()).toEqual([])
+    expect(probeWindowsBootTime).toHaveBeenCalledOnce()
+    expect(terminateTree).not.toHaveBeenCalled()
+  })
+
+  it('retains a same-boot Windows record when probing root PID throws and boot time does not prove reboot', async () => {
+    const identities = new Map<number, string | null>([[4944, 'win32:2026-11-12T05:00:00.0000000Z']])
+    const probeWindowsBootTime = vi.fn(async () => '2026-11-12T04:39:42.9165700Z')
+    const probeErrorPids = new Set<number>()
+    const { registry } = makeRegistry(identities, new Set(), {
+      platform: 'win32',
+      probeWindowsBootTime,
+      probeErrorPids,
+    })
+    await registry.recordSpawn({ runtimeId: 'same-boot-denied', moduleId: 'crabot-agent', rootPid: 4944, modulePort: 19003, rpcTransport: 'pipe' })
+    probeErrorPids.add(4944)
+    await expect(registry.recoverOrphans({ currentRuntimeIds: new Set(), gracefulTimeoutMs: 30_000 }))
+      .rejects.toThrow('Process identity probe failed for PID 4944')
+    expect(await registry.listRecords()).toHaveLength(1)
+  })
+
   it.each(['original-start', 'win32:invalid', 'win32:2026-02-30T03:17:34.2398230Z'])('retains an invalid Windows start identity %s without using boot time', async start => {
     const identities = new Map<number, string | null>([[71000, start]])
     const probeWindowsBootTime = vi.fn(async () => '2026-11-12T04:39:42.9165700Z')

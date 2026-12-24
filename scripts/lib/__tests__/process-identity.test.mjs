@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { once } from 'node:events'
 import { spawn } from 'node:child_process'
 import { Worker } from 'node:worker_threads'
+import { fileURLToPath } from 'node:url'
 import identity from '../process-identity.cjs'
 
 test('native identity includes OS owner, precise creation identity and executable; invalid PIDs fail closed', () => {
@@ -216,4 +217,112 @@ test('Windows creator reuse across threads retains fresh process identity and ke
   const exited = once(child, 'exit'); child.kill(); await exited
   assert.equal(identity.isProcessExited(child.pid), true)
   assert.equal(identity.inspectProcess(child.pid), null)
+})
+
+test('isFileLockHeld probes exclusive locks non-destructively and is not inherited by children', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'crabot-live-lock-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'instance-controller.lock')
+  assert.equal(identity.isFileLockHeld(file), false)
+  writeFileSync(file, '{"generation":"g1"}\n')
+  assert.equal(identity.isFileLockHeld(file), false)
+
+  const lock = identity.tryFileLock(file, '{"generation":"g1"}\n')
+  assert.ok(lock)
+  assert.equal(identity.isFileLockHeld(file), true)
+  assert.equal(readFileSync(file, 'utf8'), '{"generation":"g1"}\n')
+  assert.deepEqual(await Promise.all([
+    Promise.resolve().then(() => identity.isFileLockHeld(file)),
+    Promise.resolve().then(() => identity.isFileLockHeld(file)),
+  ]), [true, true])
+
+  // Spawn a child while the parent holds the lock; releasing in the parent must free it.
+  const child = spawn(process.execPath, ['-e', 'process.send("ready");setInterval(()=>{},1000)'], {
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+  })
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) { const done = once(child, 'exit'); child.kill('SIGKILL'); await done }
+  })
+  await once(child, 'message')
+  identity.releaseFileLock(lock)
+  assert.equal(identity.isFileLockHeld(file), false)
+
+  const childLock = spawn(process.execPath, [
+    '-e',
+    `const id=require(${JSON.stringify(fileURLToPath(new URL('../process-identity.cjs', import.meta.url)))});const h=id.tryFileLock(process.argv[1],'{"generation":"g2"}');process.send(Boolean(h));setInterval(()=>{},1000)`,
+    file,
+  ], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  t.after(async () => {
+    if (childLock.exitCode === null && childLock.signalCode === null) { const done = once(childLock, 'exit'); childLock.kill('SIGKILL'); await done }
+  })
+  const [acquired] = await Promise.race([
+    once(childLock, 'message'),
+    once(childLock, 'exit').then(([code]) => { throw new Error(`childLock exited early with ${code}`) }),
+  ])
+  assert.equal(acquired, true)
+  assert.equal(identity.isFileLockHeld(file), true)
+  const ended = once(childLock, 'exit'); childLock.kill('SIGKILL'); await ended
+  assert.equal(identity.isFileLockHeld(file), false)
+})
+
+test('getSystemBootIdentity and inspectProcessBirth match live processes and survive cross-user permission boundaries', () => {
+  const self = identity.inspectProcess(process.pid)
+  const birth = identity.inspectProcessBirth(process.pid)
+  const boot = identity.getSystemBootIdentity()
+  assert.ok(boot && typeof boot === 'string')
+  assert.equal(identity.isStartedBeforeBoot(self.started, boot), false)
+  assert.deepEqual(birth, {
+    pid: process.pid,
+    ...(process.platform === 'win32' ? {} : { owner: self.owner }),
+    started: self.started,
+  })
+  assert.equal(identity.inspectProcessBirth(2_147_483_647), null)
+  for (const invalid of [-1, 0, NaN, Infinity, '1', 1.5]) {
+    assert.throws(() => identity.inspectProcessBirth(invalid), { code: 'CRABOT_PROCESS_IDENTITY' })
+  }
+  if (process.platform === 'darwin') {
+    const pid1 = identity.inspectProcessBirth(1)
+    assert.equal(pid1.pid, 1)
+    assert.equal(pid1.owner, '0')
+    assert.ok(pid1.started)
+  }
+})
+
+test('classifyUnreadableRecordedProcess separates rebooted, reused, elevated, and unknown PIDs', () => {
+  assert.equal(identity.isStartedBeforeBoot('100', '200', 'win32'), true)
+  assert.equal(identity.isStartedBeforeBoot('200', '200', 'win32'), false)
+  assert.equal(identity.isStartedBeforeBoot('100:500', '100:600', 'darwin'), true)
+  assert.equal(identity.isStartedBeforeBoot('100:600', '100:500', 'darwin'), false)
+  assert.equal(identity.isStartedBeforeBoot('11111111-1111-1111-1111-111111111111\n:42', '22222222-2222-2222-2222-222222222222', 'linux'), true)
+  assert.equal(identity.isStartedBeforeBoot('invalid', '200', 'win32'), false)
+
+  const denied = Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 4944)'), { code: 'CRABOT_PROCESS_IDENTITY' })
+  const expected = { pid: 4944, parent: 1, owner: 'S-1-5-21-1', started: '134100000000000000', executable: 'C:\\node.exe' }
+  assert.deepEqual(identity.classifyUnreadableRecordedProcess(expected, denied, {
+    inspectProcessBirth: () => null,
+    getSystemBootIdentity: () => '134200000000000000',
+  }), { status: 'gone' })
+  assert.deepEqual(identity.classifyUnreadableRecordedProcess(expected, denied, {
+    inspectProcessBirth: () => ({ pid: 4944, started: '134199999999999999' }),
+    getSystemBootIdentity: () => '134000000000000000',
+  }), { status: 'gone' })
+  const elevated = identity.classifyUnreadableRecordedProcess(expected, denied, {
+    inspectProcessBirth: () => ({ pid: 4944, started: expected.started }),
+    getSystemBootIdentity: () => '134000000000000000',
+  })
+  assert.equal(elevated.status, 'same_generation')
+  assert.equal(elevated.elevated, true)
+
+  const nonDenied = Object.assign(new Error('Transient probe error'), { code: 'CRABOT_PROCESS_IDENTITY' })
+  const transient = identity.classifyUnreadableRecordedProcess(expected, nonDenied, {
+    inspectProcessBirth: () => ({ pid: 4944, started: expected.started }),
+    getSystemBootIdentity: () => '134000000000000000',
+  })
+  assert.equal(transient.status, 'same_generation')
+  assert.equal(transient.elevated, false)
+
+  assert.equal(identity.classifyUnreadableRecordedProcess(expected, denied, {
+    inspectProcessBirth: () => { throw new Error('blocked') },
+    getSystemBootIdentity: () => { throw new Error('blocked') },
+  }).status, 'unknown')
 })

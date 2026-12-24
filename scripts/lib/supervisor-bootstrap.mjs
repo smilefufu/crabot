@@ -1,7 +1,7 @@
 // The inherited IPC authorizes only adoption of this exact pre-registered
 // controller generation. It grants no human session or business capability.
 // Failed claims preserve their exact runtime evidence.
-import { readOwnStartingRuntime } from './instance-runtime.mjs'
+import { readOwnStartingRuntime, acquireInstanceLock, releaseInstanceLock } from './instance-runtime.mjs'
 
 export async function claimSupervisorStart({ root, dataDir, mmPort }) {
   if (!process.connected || !process.send) throw new Error('Supervisor requires its launching parent connection')
@@ -21,6 +21,8 @@ export async function claimSupervisorStart({ root, dataDir, mmPort }) {
   if (!frame || frame.type !== 'crabot-supervisor-start' || typeof frame.generation !== 'string'
     || Object.keys(frame).some(key => !['type', 'generation'].includes(key))) throw new Error('Invalid supervisor startup claim')
   const record = readOwnStartingRuntime({ root, dataDir, mmPort, generation: frame.generation })
+  const lockFile = acquireInstanceLock(dataDir, 'controller', record.generation)
+  process.once('exit', () => releaseInstanceLock(lockFile))
   await new Promise((resolve, reject) => process.send({ type: 'crabot-supervisor-claimed', generation: record.generation }, error => error ? reject(error) : resolve()))
   return record
 }

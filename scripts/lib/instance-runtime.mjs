@@ -4,11 +4,17 @@ import { createHash, randomUUID } from 'node:crypto'
 import identity from './process-identity.cjs'
 import { readPid, writePid, clearPid, isPidAlive } from './pid.mjs'
 import runtimeRecord from './instance-runtime-record.cjs'
+import { cliLockToken, hasInheritedCliLock } from './cli-lock.mjs'
 
 const filename = 'instance-runtime.json'
 const fail = message => { throw Object.assign(new Error(message), { code: 'CRABOT_INSTANCE_UNVERIFIED' }) }
 
 export const readInstanceRuntime = runtimeRecord.readInstanceRuntime
+export const INSTANCE_CONTROLLER_LOCK = runtimeRecord.INSTANCE_CONTROLLER_LOCK
+export const INSTANCE_MM_LOCK = runtimeRecord.INSTANCE_MM_LOCK
+export const acquireInstanceLock = runtimeRecord.acquireInstanceLock
+export const releaseInstanceLock = runtimeRecord.releaseInstanceLock
+export const probeInstanceLock = runtimeRecord.probeInstanceLock
 
 function save(dataDir, record) {
   const file = join(dataDir, filename), pending = file + '.tmp-' + randomUUID()
@@ -83,6 +89,36 @@ export function clearInstanceRuntime(dataDir, generation) {
   return true
 }
 
+function checkRecordedProcess(dataDir, generation, role, expected) {
+  if (!expected) return false
+  const lockState = probeInstanceLock(dataDir, role, generation, identity)
+  if (lockState === 'released') return false
+  let actual
+  try {
+    actual = identity.inspectProcess(expected.pid)
+  } catch (error) {
+    const classified = lockState === 'held'
+      ? { status: 'same_generation', elevated: identity.isAccessDeniedIdentityError(error) }
+      : identity.classifyUnreadableRecordedProcess(expected, error, identity)
+    if (classified.status === 'gone') return false
+    if (classified.status === 'same_generation' && classified.elevated) {
+      throw Object.assign(
+        new Error(`同代际高权限进程 PID ${expected.pid} 仍在运行；请先以原权限停止该实例后再重试。`),
+        { code: 'CRABOT_INSTANCE_ELEVATED', pid: expected.pid },
+      )
+    }
+    throw Object.assign(
+      new Error(`系统无法查询进程 PID ${expected.pid}：${error.message}`),
+      { code: error.code || 'CRABOT_PROCESS_IDENTITY', pid: expected.pid },
+    )
+  }
+  // PID reuse proves that the recorded process exited; the replacement is never ours.
+  if (actual && expected.started === actual.started && !identity.sameProcess(expected, actual)) {
+    fail(`进程 PID ${expected.pid} 的身份已改变；未将仍存活的原进程报告为停止。`)
+  }
+  return identity.sameProcess(expected, actual)
+}
+
 export function inspectInstance(dataDir) {
   const record = readInstanceRuntime(dataDir)
   if (!record) {
@@ -91,21 +127,42 @@ export function inspectInstance(dataDir) {
   }
   const self = identity.inspectProcess(process.pid)
   if (self.owner !== record.controller.owner) fail('实例属于其他系统用户。')
-  const inspect = pid => {
-    try { return identity.inspectProcess(pid) }
-    catch (error) { throw Object.assign(new Error(`系统无法查询进程 PID ${pid}：${error.message}`), { code: error.code || 'CRABOT_PROCESS_IDENTITY' }) }
+  const controllerAlive = checkRecordedProcess(dataDir, record.generation, 'controller', record.controller)
+  const mmAlive = checkRecordedProcess(dataDir, record.generation, 'mm', record.mm)
+  return { state: controllerAlive || mmAlive ? (record.mm ? 'running' : 'starting') : 'stopped', record, controllerAlive, mmAlive }
+}
+
+export function archiveUnverifiedInstanceRuntime(dataDir) {
+  dataDir = realpathSync(dataDir)
+  if (!cliLockToken(join(dataDir, 'cli.lock')) && !hasInheritedCliLock(dataDir)) {
+    fail('归档失效运行记录需要持有实例操作锁。')
   }
-  const controller = inspect(record.controller.pid)
-  const mm = record.mm ? inspect(record.mm.pid) : null
-  // PID reuse proves that the recorded process exited; the replacement is never ours.
-  for (const [expected, actual] of [[record.controller, controller], [record.mm, mm]]) {
-    if (expected && actual && expected.started === actual.started && !identity.sameProcess(expected, actual)) {
-      fail(`进程 PID ${expected.pid} 的身份已改变；未将仍存活的原进程报告为停止。`)
-    }
+  let current
+  try {
+    current = inspectInstance(dataDir)
+  } catch (error) {
+    if (error?.code !== 'CRABOT_PROCESS_IDENTITY') throw error
   }
-  const controllerAlive = identity.sameProcess(record.controller, controller)
-  const mmAlive = identity.sameProcess(record.mm, mm)
-  return { state: controllerAlive || mmAlive ? (record.mm ? 'running' : 'starting') : 'stopped', record }
+  if (current) {
+    if (current.state === 'stopped') return { archived: false, state: 'stopped' }
+    fail('实例仍在运行或需要显式接管；未归档运行记录。')
+  }
+  const record = readInstanceRuntime(dataDir)
+  if (!record) return { archived: false, state: 'stopped' }
+  if (probeInstanceLock(dataDir, 'controller', record.generation) === 'held'
+    || probeInstanceLock(dataDir, 'mm', record.generation) === 'held') {
+    throw Object.assign(new Error('检测到同代际实例活锁仍被占用；未归档运行记录。'), { code: 'CRABOT_INSTANCE_ELEVATED' })
+  }
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')
+  const archivePath = join(dataDir, `instance-runtime.archived-${stamp}-${randomUUID().slice(0, 8)}.json`)
+  renameSync(join(dataDir, filename), archivePath)
+  try {
+    const pid = readPid(dataDir)
+    if (pid === record.controller.pid || (record.mm && pid === record.mm.pid)) clearPid(dataDir)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return { archived: true, archivePath, previousGeneration: record.generation }
 }
 
 export { identity }

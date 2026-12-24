@@ -30,6 +30,9 @@ export function DesktopGate({ children }: { children: ReactNode }) {
           : state?.phase !== 'ready' && state?.message || t('gate.defaultMessage')}</p>
         {!busy && desktopBridge && <div className="desktop-status-actions">
           {phase !== 'migration_required' && <button onClick={() => { void desktopBridge!.startService() }}>{t('gate.startService')}</button>}
+          {phase === 'error' && state?.phase === 'error' && state.code === 'CRABOT_PROCESS_IDENTITY' && (
+            <button className="secondary" onClick={() => { void desktopBridge!.recoverStaleRuntime() }}>{t('gate.recoverStaleRuntime')}</button>
+          )}
           <button className="secondary" onClick={() => { void desktopBridge!.reconnect() }}>{t('gate.recheckConnection')}</button>
           <button className="secondary" onClick={() => { void desktopBridge!.revealDataFolder() }}>{t('gate.openDataFolder')}</button>
           <button className="secondary" onClick={() => setDiagnostics(value => !value)}>{t('gate.diagnostics')}</button>

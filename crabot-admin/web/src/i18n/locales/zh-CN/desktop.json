@@ -18,6 +18,7 @@
     "stateUnreadable": "无法读取本机状态。可重新检查连接，或从应用菜单重新启动。",
     "defaultMessage": "请稍候，正在检查当前用户的本机实例。",
     "startService": "启动服务",
+    "recoverStaleRuntime": "忽略旧运行记录并启动",
     "recheckConnection": "重新检查连接",
     "openDataFolder": "打开数据与日志目录",
     "diagnostics": "本地诊断",

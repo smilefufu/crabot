@@ -37,3 +37,37 @@ test('malformed selected-directory results never pass the host IPC schema', asyn
   const f = fixture(async () => null)
   assert.equal(await f.invoke(f.event), null); f.remove()
 })
+
+test('desktop:recover-stale-runtime enforces sender/argument boundaries and revalidates frame after async confirmation', async () => {
+  const handlers = new Map(), frame = { parent: null, origin: 'app://crabot', url: 'app://crabot/', processId: 1, routingId: 2 }
+  const contents = { id: 1, mainFrame: frame, isDestroyed: () => false }, event = { sender: { id: 1 }, senderFrame: frame }
+  let releaseDialog, calls = 0
+  const remove = registerDesktopIpc({
+    ipc: { handle: (name, run) => handlers.set(name, run), removeHandler: name => handlers.delete(name) },
+    contents: () => contents,
+    controller: { host: { snapshot: () => ({ phase: 'error', code: 'CRABOT_PROCESS_IDENTITY' }) } },
+    recoverStaleRuntime: async verify => {
+      calls++
+      await new Promise(resolve => { releaseDialog = resolve })
+      verify()
+      return { phase: 'ready' }
+    },
+  })
+  try {
+    const invoke = handlers.get('desktop:recover-stale-runtime')
+    assert.throws(() => invoke({ ...event, sender: { id: 2 } }))
+    assert.throws(() => invoke(event, { force: true }))
+    assert.equal(calls, 0)
+
+    const pending = invoke(event)
+    contents.mainFrame = { ...frame, routingId: 9 }
+    releaseDialog()
+    await assert.rejects(pending, /Desktop request rejected/)
+
+    contents.mainFrame = frame
+    const readyPromise = invoke(event)
+    releaseDialog()
+    assert.deepEqual(await readyPromise, { phase: 'ready' })
+    assert.equal(calls, 2)
+  } finally { remove() }
+})

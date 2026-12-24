@@ -18,6 +18,7 @@
     "stateUnreadable": "Unable to read local status. Recheck the connection or restart from the app menu.",
     "defaultMessage": "Please wait while checking the local instance for the current user.",
     "startService": "Start Service",
+    "recoverStaleRuntime": "Ignore Stale Record & Start",
     "recheckConnection": "Recheck Connection",
     "openDataFolder": "Open Data & Logs Folder",
     "diagnostics": "Diagnostics",
