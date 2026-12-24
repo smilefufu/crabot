@@ -4,6 +4,10 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import vm from 'node:vm'
+import { tDesktop } from '../dist/i18n.js'
+
+const currentLocale = () => 'zh-CN'
+const t = (key, params) => tDesktop(currentLocale(), key, params)
 
 const require = createRequire(import.meta.url), ts = require('typescript')
 const source = readFileSync(new URL('../src/main.ts', import.meta.url), 'utf8')
@@ -13,7 +17,7 @@ for (const code of ['CRABOT_DESKTOP_INSTALLATION', 'CRABOT_CORE_INTEGRITY', 'CRA
     const error = Object.assign(new Error('specific failed operation'), { code }), messages = []
     let quit = false
     await vm.runInNewContext(handler, {
-      Error, path, quitting: false, boot: async () => { throw error }, bootstrapStage() {}, console: { error() {} },
+      Error, path, quitting: false, t, boot: async () => { throw error }, bootstrapStage() {}, console: { error() {} },
       app: { isPackaged: false, whenReady: async () => {}, getPath: () => '/fixture/profile', quit: () => { quit = true } },
       dialog: { showMessageBox: async value => messages.push(value) },
     })
@@ -32,7 +36,7 @@ test('Windows boot checks installation root before creating data profile and rec
   const calls = [], stages = [], retries = []
   const error = Object.assign(new Error('安装目录（D:\\Crabot）访问权限未通过检查'), { code: 'CRABOT_DATA_NOT_PRIVATE' })
   await vm.runInNewContext(`(async () => {${compiled}})()`, {
-    Error, windowsFirstUse: true, fixedWindows: true, windowsRoot: 'D:\\Crabot', path,
+    Error, windowsFirstUse: true, fixedWindows: true, windowsRoot: 'D:\\Crabot', path, t, currentLocale,
     process: { argv: [] }, quitting: false,
     existsSync: () => false,
     configureProfile: value => calls.push(['configureProfile', value]),
