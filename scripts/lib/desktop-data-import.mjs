@@ -103,7 +103,7 @@ export async function copyDesktopData(source, target, { signal, progress = () =>
   }
   try {
     for (const entry of await fs.readdir(source)) {
-      if (!['cli.lock', 'desktop-managed.json', 'desktop-profile'].includes(entry)) await copy(path.join(source, entry), path.join(target, entry))
+      if (!['cli.lock', 'desktop-managed.json', 'desktop-profile', 'instance-controller.lock', 'instance-mm.lock'].includes(entry)) await copy(path.join(source, entry), path.join(target, entry))
     }
   } catch (error) { failure ??= error }
   // Drain every write before the caller can release locks, retry, or migrate.

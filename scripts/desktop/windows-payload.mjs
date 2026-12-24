@@ -34,7 +34,7 @@ export async function verifyWindowsExecutionPrograms(root, output) {
 
 // A JS wrapper alone cannot prove the packaged addon has the underlying operation.
 export function verifyWindowsExecutionBindings(native, binding) {
-  for (const method of ['inspectProcess', 'isProcessExited', 'tryFileLock', 'releaseFileLock',
+  for (const method of ['inspectProcess', 'inspectProcessBirth', 'getSystemBootIdentity', 'isProcessExited', 'tryFileLock', 'releaseFileLock', 'isFileLockHeld',
     'pinDirectory', 'releaseDirectoryPin', 'inspectDirectoryFileId', 'createPrivateDirectory',
     'isPrivateDirectory', 'isPrivateFile', 'isOwnerOnlyFile', 'writePrivateFile',
     'createProcessJob', 'assignProcessToJob', 'terminateProcessJob', 'inspectProcessJob', 'closeProcessJob',

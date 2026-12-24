@@ -19,11 +19,15 @@ async function fixture(t) {
 }
 test('copy preserves original bytes and counts data without a second scan or copying the source lock', async t => {
   const f = await fixture(t); await fs.writeFile(path.join(f.source, 'cli.lock'), 'source lock')
+  await fs.writeFile(path.join(f.source, 'instance-controller.lock'), 'controller lock')
+  await fs.writeFile(path.join(f.source, 'instance-mm.lock'), 'mm lock')
   const value = await copyDesktopData(f.source, f.target)
   assert.equal(value.files, 1)
   assert.equal(await fs.readFile(path.join(f.target, 'agent/history.json'), 'utf8'), '{"original":true}')
   assert.equal(await fs.readFile(path.join(f.source, 'agent/history.json'), 'utf8'), '{"original":true}')
   await assert.rejects(fs.stat(path.join(f.target, 'cli.lock')), { code: 'ENOENT' })
+  await assert.rejects(fs.stat(path.join(f.target, 'instance-controller.lock')), { code: 'ENOENT' })
+  await assert.rejects(fs.stat(path.join(f.target, 'instance-mm.lock')), { code: 'ENOENT' })
 })
 test('overlap and existing target data are rejected without overwriting either copy', async t => {
   const f = await fixture(t)

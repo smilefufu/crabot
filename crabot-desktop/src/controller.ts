@@ -39,7 +39,7 @@ export class DesktopController {
     await this.host.reconnect()
   }
   private report(error: unknown) {
-    const value = error as { code?: string; port?: number; reason?: string; message?: string; detail?: string }
+    const value = error as { code?: string; port?: number; reason?: string; message?: string; detail?: string; pid?: number }
     const code = typeof value?.code === 'string' && /^[A-Z0-9_]{1,128}$/.test(value.code) ? value.code : 'DESKTOP_UNAVAILABLE'
     const migration = ['CRABOT_DESKTOP_TAKEOVER_REQUIRED', 'CRABOT_LEGACY_INSTANCE'].includes(code)
     let message = this.t('ctrl.defaultError')
@@ -68,6 +68,7 @@ export class DesktopController {
       }))
     }
     else if (['CRABOT_STOP_INCOMPLETE', 'CRABOT_STOP_UNKNOWN', 'CRABOT_PROCESS_IDENTITY', 'CRABOT_PROCESS_SIGNAL'].includes(code)) message = typeof value.message === 'string' ? value.message.slice(0, 512) : this.t('ctrl.stopFallback')
+    else if (code === 'CRABOT_INSTANCE_ELEVATED') message = this.t('ctrl.instanceElevated', { pid: Number.isInteger(value.pid) && value.pid! > 0 ? value.pid! : '?' })
     else if (code === 'CRABOT_INSTANCE_STARTING') message = this.t('ctrl.instanceStarting')
     else if (code === 'CRABOT_LOGIN_STARTUP_UPDATE') message = this.t('ctrl.loginStartupUpdate')
     else if (code === 'CRABOT_MAINTENANCE_PENDING') message = this.t('ctrl.maintenancePending')
@@ -339,7 +340,12 @@ export class DesktopController {
         throw Object.assign(new Error('An existing installation requires explicit takeover'), { code: 'CRABOT_DESKTOP_TAKEOVER_REQUIRED' })
       }
     }
-    return { ...current, mmAlive: current.record?.mm && identity.sameProcess(current.record.mm, identity.inspectProcess(current.record.mm.pid)) }
+    return {
+      ...current,
+      mmAlive: typeof current.mmAlive === 'boolean'
+        ? current.mmAlive
+        : Boolean(current.record?.mm && identity.sameProcess(current.record.mm, identity.inspectProcess(current.record.mm.pid))),
+    }
   }
   private async startCore(): Promise<void> {
     this.retries = 0
@@ -379,6 +385,20 @@ export class DesktopController {
       const current = await this.current()
       if (current.state === 'running' && current.mmAlive) await this.host.reconnect()
       else this.host.status('stopped', this.t('ctrl.stoppedNoAutoStart'))
+    })
+  }
+  recoverStaleRuntime(confirm?: () => Promise<boolean>): Promise<DesktopHostState> {
+    return this.run(async () => {
+      const currentState = this.host.snapshot()
+      if (currentState.phase !== 'error' || currentState.code !== 'CRABOT_PROCESS_IDENTITY') return
+      if (confirm && !(await confirm())) return
+      await this.verifyInstallation()
+      const { acquireCliLock, releaseCliLock } = await this.load('scripts/lib/cli-lock.mjs')
+      const { archiveUnverifiedInstanceRuntime } = await this.load('scripts/lib/instance-runtime.mjs')
+      const lock = await acquireCliLock(this.options.dataRoot, 'desktop-recover-stale-runtime')
+      try { archiveUnverifiedInstanceRuntime(this.options.dataRoot) }
+      finally { releaseCliLock(lock) }
+      await this.startCore()
     })
   }
   watch() {

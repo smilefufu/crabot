@@ -3,12 +3,15 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, copyFileSync, existsSync, realpathSync, cpSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawn } from 'node:child_process'
+import { spawn, execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { createRequire } from 'node:module'
 import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { readInstanceRuntime, inspectInstance, clearInstanceRuntime, identity } from '../instance-runtime.mjs'
+import { readInstanceRuntime, inspectInstance, clearInstanceRuntime, archiveUnverifiedInstanceRuntime, acquireInstanceLock, releaseInstanceLock, INSTANCE_CONTROLLER_LOCK, INSTANCE_MM_LOCK, identity } from '../instance-runtime.mjs'
+import { acquireCliLock, releaseCliLock } from '../cli-lock.mjs'
+import management from '../desktop-management.cjs'
 import { stopInstance } from '../instance-controller.mjs'
 
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -350,4 +353,258 @@ test('a changed image in the same launch generation is not misreported as an exi
   assert.throws(() => inspectInstance(f.data), { code: 'CRABOT_INSTANCE_UNVERIFIED' })
   writeFileSync(file, JSON.stringify(f.record))
   await stopInstance(f.data)
+})
+
+test('live instance locks prove stopped after exit even when OS process inspection is denied', async t => {
+  const f = await fixture(t)
+  assert.equal(identity.isFileLockHeld(join(f.data, INSTANCE_CONTROLLER_LOCK)), true)
+  assert.equal(identity.isFileLockHeld(join(f.data, INSTANCE_MM_LOCK)), true)
+  identity.terminateKnownProcess(f.record.mm)
+  identity.terminateKnownProcess(f.record.controller)
+  await f.exited
+  const deadline = Date.now() + 5000
+  while ((identity.isFileLockHeld(join(f.data, INSTANCE_CONTROLLER_LOCK)) || identity.isFileLockHeld(join(f.data, INSTANCE_MM_LOCK))) && Date.now() < deadline) {
+    await pause(25)
+  }
+  assert.equal(identity.isFileLockHeld(join(f.data, INSTANCE_CONTROLLER_LOCK)), false)
+  assert.equal(identity.isFileLockHeld(join(f.data, INSTANCE_MM_LOCK)), false)
+
+  const self = identity.inspectProcess(process.pid)
+  const inspect = identity.inspectProcess, birth = identity.inspectProcessBirth
+  identity.inspectProcess = pid => pid === process.pid ? self : (() => { throw Object.assign(new Error('denied'), { code: 'CRABOT_PROCESS_IDENTITY' }) })()
+  identity.inspectProcessBirth = () => { throw Object.assign(new Error('denied'), { code: 'CRABOT_PROCESS_IDENTITY' }) }
+  try {
+    assert.equal(inspectInstance(f.data).state, 'stopped')
+  } finally {
+    identity.inspectProcess = inspect
+    identity.inspectProcessBirth = birth
+  }
+})
+
+test('legacy runtime record distinguishes reused, pre-boot, elevated, and double-probe-failed PIDs', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'crabot-legacy-unreadable-')))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const self = identity.inspectProcess(process.pid)
+  const record = {
+    schema_version: 2,
+    instance_id: 'a'.repeat(64),
+    generation: '11111111-1111-4111-8111-111111111111',
+    data_dir: dir,
+    install_root: dir,
+    controller: { pid: 4944, parent: 1, owner: self.owner, started: '134100000000000000', executable: self.executable },
+    mm: null,
+    mm_port: 19000,
+    control_transport: 'pipe',
+  }
+  writeFileSync(join(dir, 'instance-runtime.json'), JSON.stringify(record))
+
+  const inspect = identity.inspectProcess, birth = identity.inspectProcessBirth, boot = identity.getSystemBootIdentity
+  t.after(() => {
+    identity.inspectProcess = inspect
+    identity.inspectProcessBirth = birth
+    identity.getSystemBootIdentity = boot
+    releaseInstanceLock(join(dir, INSTANCE_CONTROLLER_LOCK))
+  })
+  const denied = Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 4944)'), { code: 'CRABOT_PROCESS_IDENTITY' })
+  identity.inspectProcess = pid => pid === process.pid ? self : (() => { throw denied })()
+
+  // 1. Reused PID (birth mismatch) -> stopped
+  identity.inspectProcessBirth = () => ({ pid: 4944, owner: self.owner, started: '134199999999999999' })
+  assert.equal(inspectInstance(dir).state, 'stopped')
+
+  // 2. Both inspectProcess and inspectProcessBirth fail, but boot identity proves pre-boot -> stopped
+  identity.inspectProcessBirth = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) }
+  if (process.platform === 'linux') {
+    writeFileSync(join(dir, 'instance-runtime.json'), JSON.stringify({
+      ...record,
+      controller: { ...record.controller, started: '00000000-0000-0000-0000-000000000000\n:42' },
+    }))
+    identity.getSystemBootIdentity = () => '11111111-1111-1111-1111-111111111111'
+  } else if (process.platform === 'darwin') {
+    writeFileSync(join(dir, 'instance-runtime.json'), JSON.stringify({
+      ...record,
+      controller: { ...record.controller, started: '100:0' },
+    }))
+    identity.getSystemBootIdentity = () => '200:0'
+  } else {
+    identity.getSystemBootIdentity = () => '134200000000000000'
+  }
+  assert.equal(inspectInstance(dir).state, 'stopped')
+
+  // Restore original started for same-boot checks.
+  writeFileSync(join(dir, 'instance-runtime.json'), JSON.stringify(record))
+  identity.getSystemBootIdentity = () => process.platform === 'darwin' ? '100:0' : process.platform === 'linux' ? '11111111-1111-1111-1111-111111111111' : '134000000000000000'
+
+  // 3. Same-generation elevated process via birth -> CRABOT_INSTANCE_ELEVATED
+  identity.inspectProcessBirth = () => ({ pid: 4944, owner: self.owner, started: record.controller.started })
+  assert.throws(() => inspectInstance(dir), { code: 'CRABOT_INSTANCE_ELEVATED', pid: 4944 })
+
+  // 4. Both probes fail -> CRABOT_PROCESS_IDENTITY
+  identity.inspectProcessBirth = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) }
+  assert.throws(() => inspectInstance(dir), { code: 'CRABOT_PROCESS_IDENTITY', pid: 4944 })
+
+  // 5. Held live lock + access-denied inspect -> CRABOT_INSTANCE_ELEVATED even if birth probe fails
+  const lock = acquireInstanceLock(dir, 'controller', record.generation)
+  assert.throws(() => inspectInstance(dir), { code: 'CRABOT_INSTANCE_ELEVATED', pid: 4944 })
+  releaseInstanceLock(lock)
+})
+
+test('archiveUnverifiedInstanceRuntime enforces cli.lock, rejects active/elevated instances, and archives only runtime metadata', async t => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'crabot-archive-stale-')))
+  t.after(() => {
+    releaseInstanceLock(join(dir, INSTANCE_CONTROLLER_LOCK))
+    releaseCliLock(join(dir, 'cli.lock'))
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const self = identity.inspectProcess(process.pid)
+  const record = {
+    schema_version: 2,
+    instance_id: 'b'.repeat(64),
+    generation: '22222222-2222-4222-8222-222222222222',
+    data_dir: dir,
+    install_root: dir,
+    controller: { pid: 4944, parent: 1, owner: self.owner, started: '134100000000000000', executable: self.executable },
+    mm: null,
+    mm_port: 19000,
+    control_transport: 'pipe',
+  }
+  writeFileSync(join(dir, 'instance-runtime.json'), JSON.stringify(record))
+  writeFileSync(join(dir, 'mm.pid'), '4944')
+  writeFileSync(join(dir, 'business-data.json'), '{"keep":true}')
+
+  assert.throws(() => archiveUnverifiedInstanceRuntime(dir), { code: 'CRABOT_INSTANCE_UNVERIFIED' })
+  const cliLock = await acquireCliLock(dir, 'test-archive')
+
+  const inspect = identity.inspectProcess, birth = identity.inspectProcessBirth, boot = identity.getSystemBootIdentity
+  t.after(() => {
+    identity.inspectProcess = inspect
+    identity.inspectProcessBirth = birth
+    identity.getSystemBootIdentity = boot
+  })
+  const denied = Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 4944)'), { code: 'CRABOT_PROCESS_IDENTITY' })
+  identity.inspectProcess = pid => pid === process.pid ? self : (() => { throw denied })()
+  identity.inspectProcessBirth = () => ({ pid: 4944, owner: self.owner, started: record.controller.started })
+  identity.getSystemBootIdentity = () => process.platform === 'darwin' ? '100:0' : '134000000000000000'
+  assert.throws(() => archiveUnverifiedInstanceRuntime(dir), { code: 'CRABOT_INSTANCE_ELEVATED' })
+  assert.equal(existsSync(join(dir, 'instance-runtime.json')), true)
+
+  identity.inspectProcessBirth = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) }
+  identity.getSystemBootIdentity = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) }
+  const held = acquireInstanceLock(dir, 'controller', record.generation)
+  assert.throws(() => archiveUnverifiedInstanceRuntime(dir), { code: 'CRABOT_INSTANCE_ELEVATED' })
+  releaseInstanceLock(held)
+  rmSync(join(dir, INSTANCE_CONTROLLER_LOCK))
+
+  const result = archiveUnverifiedInstanceRuntime(dir)
+  assert.equal(result.archived, true)
+  assert.equal(existsSync(result.archivePath), true)
+  assert.equal(existsSync(join(dir, 'instance-runtime.json')), false)
+  assert.equal(existsSync(join(dir, 'mm.pid')), false)
+  assert.equal(readFileSync(join(dir, 'business-data.json'), 'utf8'), '{"keep":true}')
+  releaseCliLock(cliLock)
+})
+
+test('crabot start handles stale mm.pid reuse, CRABOT_INSTANCE_ELEVATED, and --ignore-stale-runtime', { timeout: 20_000 }, async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'crabot-start-recovery-')))
+  const data = join(root, 'data')
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  mkdirSync(data, { recursive: true })
+  management.initializeDesktopManagement(data)
+  mkdirSync(join(data, 'admin'), { recursive: true })
+  writeFileSync(join(data, 'admin', 'mcp-servers.json'), JSON.stringify([
+    { name: 'scrapling', is_builtin: true, transport: 'stdio', command: 'scrapling', args: ['mcp'], enabled: false },
+  ]))
+  const startScript = fileURLToPath(new URL('../../start.mjs', import.meta.url))
+  const self = identity.inspectProcess(process.pid)
+  const runStart = (scriptArgs, nodeArgs = []) => promisify(execFile)(
+    process.execPath,
+    [...nodeArgs, startScript, ...scriptArgs],
+    {
+      env: { ...process.env, HOME: root, USERPROFILE: root, DATA_DIR: data, CRABOT_PORT_OFFSET: '0', CRABOT_ADMIN_WEB_PORT: 'invalid' },
+      timeout: 15_000,
+    },
+  ).then(
+    out => ({ code: 0, stdout: out.stdout, stderr: out.stderr }),
+    error => ({ code: error.code ?? 1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' }),
+  )
+
+  if (process.platform === 'darwin') {
+    // Stale runtime + stale mm.pid pointing at PID 1 (kill(1,0) => EPERM, inspectProcess(1) => EPERM, birth != record)
+    const staleRecord = {
+      schema_version: 2,
+      instance_id: 'c'.repeat(64),
+      generation: '33333333-3333-4333-8333-333333333333',
+      data_dir: data,
+      install_root: root,
+      controller: { pid: 1, parent: 0, owner: self.owner, started: '0:0', executable: self.executable },
+      mm: null,
+      mm_port: 19000,
+      control_transport: 'pipe',
+    }
+    writeFileSync(join(data, 'instance-runtime.json'), JSON.stringify(staleRecord))
+    writeFileSync(join(data, 'mm.pid'), '1')
+    const pastSingleInstance = await runStart([])
+    assert.notEqual(pastSingleInstance.code, 0)
+    assert.doesNotMatch(pastSingleInstance.stderr, /already running/)
+    assert.match(pastSingleInstance.stderr, /CRABOT_ADMIN_WEB_PORT|Invalid web port|port/i)
+  }
+
+  // Same-generation elevated PID 4944 -> CRABOT_INSTANCE_ELEVATED without ignore hint even with --ignore-stale-runtime
+  const elevatedRecord = {
+    schema_version: 2,
+    instance_id: 'e'.repeat(64),
+    generation: '55555555-5555-4555-8555-555555555555',
+    data_dir: data,
+    install_root: root,
+    controller: { pid: 4944, parent: 1, owner: self.owner, started: 'elevated-gen-1', executable: self.executable },
+    mm: null,
+    mm_port: 19000,
+    control_transport: 'pipe',
+  }
+  writeFileSync(join(data, 'instance-runtime.json'), JSON.stringify(elevatedRecord))
+  const elevatedPreload = join(root, 'mock-elevated.cjs')
+  writeFileSync(elevatedPreload, `
+    const id = require(${JSON.stringify(fileURLToPath(new URL('../process-identity.cjs', import.meta.url)))});
+    const orig = id.inspectProcess, origBirth = id.inspectProcessBirth;
+    id.inspectProcess = pid => pid === 4944 ? (() => { throw Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 4944)'), { code: 'CRABOT_PROCESS_IDENTITY' }) })() : orig(pid);
+    id.inspectProcessBirth = pid => pid === 4944 ? { pid: 4944, owner: ${JSON.stringify(self.owner)}, started: 'elevated-gen-1' } : origBirth(pid);
+  `)
+  const elevated = await runStart(['--ignore-stale-runtime'], ['--import', pathToFileURL(elevatedPreload).href])
+  assert.notEqual(elevated.code, 0)
+  assert.match(elevated.stderr, /高权限/)
+  assert.doesNotMatch(elevated.stderr, /--ignore-stale-runtime/)
+  assert.equal(existsSync(join(data, 'instance-runtime.json')), true)
+
+  // Unreadable PID with double-probe failure -> hints --ignore-stale-runtime, and --ignore-stale-runtime archives it
+  const unverifiedRecord = {
+    schema_version: 2,
+    instance_id: 'd'.repeat(64),
+    generation: '44444444-4444-4444-8444-444444444444',
+    data_dir: data,
+    install_root: root,
+    controller: { pid: 4944, parent: 1, owner: self.owner, started: 'unverifiable', executable: self.executable },
+    mm: null,
+    mm_port: 19000,
+    control_transport: 'pipe',
+  }
+  writeFileSync(join(data, 'instance-runtime.json'), JSON.stringify(unverifiedRecord))
+  writeFileSync(join(data, 'mm.pid'), '4944')
+  const preload = join(root, 'mock-unreadable.cjs')
+  writeFileSync(preload, `
+    const id = require(${JSON.stringify(fileURLToPath(new URL('../process-identity.cjs', import.meta.url)))});
+    const orig = id.inspectProcess;
+    id.inspectProcess = pid => pid === 4944 ? (() => { throw Object.assign(new Error('denied'), { code: 'CRABOT_PROCESS_IDENTITY' }) })() : orig(pid);
+    id.inspectProcessBirth = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) };
+    id.getSystemBootIdentity = () => { throw Object.assign(new Error('blocked'), { code: 'CRABOT_PROCESS_IDENTITY' }) };
+  `)
+  const blocked = await runStart([], ['--import', pathToFileURL(preload).href])
+  assert.notEqual(blocked.code, 0)
+  assert.match(blocked.stderr, /--ignore-stale-runtime/)
+  assert.equal(existsSync(join(data, 'instance-runtime.json')), true)
+
+  const recovered = await runStart(['--ignore-stale-runtime'], ['--import', pathToFileURL(preload).href])
+  assert.notEqual(recovered.code, 0) // stops at invalid CRABOT_ADMIN_WEB_PORT after recovery
+  assert.match(recovered.stdout, /Archived unverified runtime record/)
+  assert.equal(existsSync(join(data, 'instance-runtime.json')), false)
+  assert.equal(existsSync(join(data, 'mm.pid')), false)
 })

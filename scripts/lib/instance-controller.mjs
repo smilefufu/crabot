@@ -5,9 +5,42 @@ import { randomUUID } from 'node:crypto'
 import { inspectInstance, clearInstanceRuntime, identity } from './instance-runtime.mjs'
 import { SUPERVISOR_FORCE_TIMEOUT_MS } from './supervisor-shutdown.mjs'
 import { processBirthAtLeast } from './owned-process-tree.cjs'
-import { probeProcessStartIdentity } from './module-process-start.cjs'
+import { probeProcessStartIdentity, windowsStartIdentityFromFiletime } from './module-process-start.cjs'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+async function isDepartedModuleRecord(record, owner, error) {
+  if (error?.code !== 'CRABOT_PROCESS_IDENTITY') return false
+  const startId = record.process_start_identity
+  if (process.platform === 'linux' && typeof startId === 'string' && typeof identity.getSystemBootIdentity === 'function') {
+    const match = /^linux:([^:]+):(\d+)$/.exec(startId)
+    try {
+      if (match && match[1].toLowerCase() !== identity.getSystemBootIdentity().trim().toLowerCase()) return true
+    } catch { /* Fall through to lightweight birth probe. */ }
+  }
+  if (typeof identity.inspectProcessBirth === 'function') {
+    try {
+      const birth = identity.inspectProcessBirth(record.root_pid)
+      if (!birth) return true
+      if (birth.owner && birth.owner !== owner) return true
+      if (process.platform === 'win32') return windowsStartIdentityFromFiletime(birth.started) !== startId
+      if (process.platform === 'linux') {
+        const parts = String(birth.started).trim().split(':')
+        if (parts.length === 2) return `linux:${parts[0].trim()}:${parts[1]}` !== startId
+      }
+      return await probeProcessStartIdentity(record.root_pid) !== startId
+    } catch { /* Fall through to boot identity fallback. */ }
+  }
+  if (typeof identity.getSystemBootIdentity === 'function' && typeof startId === 'string') {
+    try {
+      const boot = identity.getSystemBootIdentity()
+      if (process.platform === 'win32' && /^win32:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{7}Z$/.test(startId)) {
+        return startId < windowsStartIdentityFromFiletime(boot)
+      }
+    } catch { /* Preserve failure when boot identity also cannot prove departure. */ }
+  }
+  return false
+}
 
 async function moduleProcesses(dataDir, owner) {
   const directory = join(dataDir, 'module-runtime-registry')
@@ -20,7 +53,12 @@ async function moduleProcesses(dataDir, owner) {
   for (const file of files.filter(file => file.endsWith('.json'))) {
     const record = JSON.parse(await fs.readFile(join(directory, 'records', file), 'utf8'))
     if (record.instance_id !== instanceId || !Number.isInteger(record.root_pid) || record.root_pid <= 0) continue
-    const process = identity.inspectProcess(record.root_pid)
+    let process
+    try { process = identity.inspectProcess(record.root_pid) }
+    catch (error) {
+      if (await isDepartedModuleRecord(record, owner, error)) continue
+      throw error
+    }
     // Module runtime records additionally carry the MM's original start identity.
     // The caller validates this with the same producer before adopting a tree.
     if (process?.owner === owner) result.push({ record, process })
@@ -130,7 +168,12 @@ function processState(process) {
     // exec replaces an image, not the process generation or its ability to write data.
     return actual.owner === process.owner ? 'alive' : 'unknown'
   }
-  catch (error) { if (error.code === 'CRABOT_PROCESS_IDENTITY') return 'unknown'; throw error }
+  catch (error) {
+    if (error.code === 'CRABOT_PROCESS_IDENTITY') {
+      return identity.classifyUnreadableRecordedProcess(process, error, identity).status === 'gone' ? 'gone' : 'unknown'
+    }
+    throw error
+  }
 }
 function alive(process) { return processState(process) === 'alive' }
 const unsettled = process => processState(process) !== 'gone'

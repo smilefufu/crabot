@@ -96,5 +96,11 @@ test('UpdateDialog and DesktopController emit English messages when locale is en
   const state = controller.host.snapshot()
   assert.equal(state.phase, 'error')
   assert.match(state.message, /Local port 3000/)
+
+  controller.fail(Object.assign(new Error('elevated'), { code: 'CRABOT_INSTANCE_ELEVATED', pid: 4944 }))
+  const elevated = controller.host.snapshot()
+  assert.equal(elevated.phase, 'error')
+  assert.equal(elevated.code, 'CRABOT_INSTANCE_ELEVATED')
+  assert.match(elevated.message, /PID 4944/)
   controller.close()
 })

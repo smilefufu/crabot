@@ -243,3 +243,30 @@ test('win32 replacement retains previous receipt across transient rename EPERM',
     }
   }
 })
+
+test('unreadable reused preflight child PID settles without blocking recovery lock', async t => {
+  const f = await fixture(t, '')
+  const lock = await acquireCliLock(f.data, 'reused-unknown-child')
+  const record = {
+    schema_version: 1,
+    kind: 'orphan_preflight',
+    id: randomUUID(),
+    lock_token: cliLockToken(lock),
+    owner: identity.inspectProcess(process.pid),
+    child: { pid: 4944, parent: process.pid, owner: identity.inspectProcess(process.pid).owner, started: 'old-birth', executable: process.execPath },
+  }
+  try { state.publish(f.data, record) } finally { releaseCliLock(lock) }
+  const inspect = identity.inspectProcess, inspectBirth = identity.inspectProcessBirth
+  t.mock.method(identity, 'inspectProcess', pid => {
+    if (pid === 4944) throw Object.assign(new Error('Cannot inspect process identity (Windows error 5, pid 4944)'), { code: 'CRABOT_PROCESS_IDENTITY' })
+    return inspect(pid)
+  })
+  t.mock.method(identity, 'inspectProcessBirth', pid => {
+    if (pid === 4944) return { pid: 4944, started: 'reused-birth' }
+    return inspectBirth(pid)
+  })
+  t.after(() => t.mock.restoreAll())
+  await assert.rejects(acquireCliLock(f.data, 'ordinary-after-exit', 0), { code: 'CRABOT_PREFLIGHT_INTERRUPTED' })
+  const recovery = await acquireStartupLock(f.data, 'explicit-recovery', 0)
+  releaseCliLock(recovery)
+})

@@ -3,8 +3,12 @@ import { createServer } from 'node:http'
 import { writeFileSync, existsSync } from 'node:fs'
 // A failed fixture setup must not leave its fake HTTP server holding test pipes.
 process.once('disconnect', () => { void finish() })
-let privateControl
-async function finish() { await privateControl?.close(); process.exit(0) }
+let privateControl, mmLockFile, releaseMmLock
+async function finish() {
+  await privateControl?.close()
+  if (mmLockFile) releaseMmLock?.(mmLockFile)
+  process.exit(0)
+}
 let stopping = false
 function stop() {
   if (stopping) return
@@ -42,6 +46,12 @@ createServer((request, response) => {
 if (process.env.TEST_RUNTIME_CONTROL) {
   const { verifyManagedMmStartup } = await import(new URL('./mm-startup.cjs', process.env.TEST_RUNTIME_CONTROL))
   verifyManagedMmStartup({root:process.env.TEST_CORE_ROOT,dataDir:process.env.TEST_DATA_DIR,generation:process.env.CRABOT_INSTANCE_GENERATION})
+  if (process.env.TEST_DATA_DIR && process.env.CRABOT_INSTANCE_GENERATION) {
+    const runtimeRecord = (await import(new URL('./instance-runtime-record.cjs', process.env.TEST_RUNTIME_CONTROL))).default
+    releaseMmLock = runtimeRecord.releaseInstanceLock
+    mmLockFile = runtimeRecord.acquireInstanceLock(process.env.TEST_DATA_DIR, 'mm', process.env.CRABOT_INSTANCE_GENERATION)
+    process.once('exit', () => releaseMmLock(mmLockFile))
+  }
   const { startRuntimeControl } = await import(process.env.TEST_RUNTIME_CONTROL)
   privateControl = await startRuntimeControl({ dataDir: process.env.TEST_DATA_DIR, root: process.env.TEST_CORE_ROOT, target: Number(process.env.TEST_PORT), dispatch(call) {
     if (call.method === 'health') return { status: process.env.TEST_HEALTH_STATUS || 'healthy' }

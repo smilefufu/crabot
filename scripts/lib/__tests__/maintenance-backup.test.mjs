@@ -40,6 +40,8 @@ test('a verified snapshot preserves binary data and references without copying w
   for (const name of ['workspaces', 'agent-venv', 'agent-environments', 'agent-tools', 'runtime-bases', 'mcp-envs', 'runtime-cache', 'logs', 'desktop-profile', 'system-control']) {
     await fs.mkdir(path.join(f.data, name)); await fs.writeFile(path.join(f.data, name, 'keep'), 'preserve-in-place')
   }
+  await fs.writeFile(path.join(f.data, 'instance-controller.lock'), '{"generation":"g"}\n')
+  await fs.writeFile(path.join(f.data, 'instance-mm.lock'), '{"generation":"g"}\n')
   if (process.platform !== 'win32') {
     await fs.writeFile(path.join(f.root, 'external'), 'not part of data rollback')
     await fs.symlink('../../external', path.join(f.data, 'admin/external-reference'))
@@ -50,10 +52,10 @@ test('a verified snapshot preserves binary data and references without copying w
   assert.equal(manifest.source, f.data)
   assert.deepEqual(await fs.readFile(path.join(result.directory, 'data/memory/db.sqlite')), Buffer.from([0, 71, 255, 0, 13, 10]))
   assert.equal(await fs.readFile(path.join(result.directory, 'data/admin/provider.json'), 'utf8'), '{"provider_id":"preserved"}')
-  for (const name of ['workspaces', 'agent-venv', 'agent-environments', 'agent-tools', 'runtime-bases', 'mcp-envs', 'runtime-cache', 'logs', 'desktop-profile', 'system-control']) {
+  for (const name of ['workspaces', 'agent-venv', 'agent-environments', 'agent-tools', 'runtime-bases', 'mcp-envs', 'runtime-cache', 'logs', 'desktop-profile', 'system-control', 'instance-controller.lock', 'instance-mm.lock']) {
     assert.ok(result.excluded.includes(name))
     await assert.rejects(fs.lstat(path.join(result.directory, 'data', name)), { code: 'ENOENT' })
-    assert.equal(await fs.readFile(path.join(f.data, name, 'keep'), 'utf8'), 'preserve-in-place')
+    if (!name.endsWith('.lock')) assert.equal(await fs.readFile(path.join(f.data, name, 'keep'), 'utf8'), 'preserve-in-place')
   }
   if (process.platform !== 'win32') {
     assert.deepEqual(result.references, ['admin/external-reference'])

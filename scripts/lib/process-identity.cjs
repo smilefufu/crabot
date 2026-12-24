@@ -22,11 +22,66 @@ function terminateKnownProcess(expected) {
   return native.terminateProcessGeneration(expected.pid, expected.started, expected.owner)
 }
 
+function isAccessDeniedIdentityError(error) {
+  if (!error || error.code !== 'CRABOT_PROCESS_IDENTITY') return false
+  if (error.accessDenied === true) return true
+  const message = String(error.message || '')
+  return /\bWindows error 5\b|\bmacOS errno (?:1|13)\b|\bLinux errno (?:1|13)\b|Cannot inspect process executable\b|ACCESS_DENIED|EACCES|EPERM/i.test(message)
+}
+
+function isStartedBeforeBoot(started, bootIdentity, platform = process.platform) {
+  if (typeof started !== 'string' || typeof bootIdentity !== 'string') return false
+  if (platform === 'linux') {
+    const match = /^([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\n?:([0-9]+)$/i.exec(started)
+    const boot = bootIdentity.trim()
+    return Boolean(match && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(boot)
+      && match[1].toLowerCase() !== boot.toLowerCase())
+  }
+  if (platform === 'win32') {
+    if (!/^\d+$/.test(started) || !/^\d+$/.test(bootIdentity)) return false
+    return BigInt(started) < BigInt(bootIdentity)
+  }
+  if (platform === 'darwin') {
+    const actual = /^(\d+):(\d+)$/.exec(started), boot = /^(\d+):(\d+)$/.exec(bootIdentity)
+    if (!actual || !boot) return false
+    const actualSec = BigInt(actual[1]), bootSec = BigInt(boot[1])
+    if (actualSec !== bootSec) return actualSec < bootSec
+    return BigInt(actual[2]) < BigInt(boot[2])
+  }
+  return false
+}
+
+// Classify a failed inspectProcess(expected.pid) using boot identity and lightweight
+// kernel birth metadata without weakening inspectProcess's strict five-tuple contract.
+function classifyUnreadableRecordedProcess(expected, error, api = module.exports) {
+  if (!error || error.code !== 'CRABOT_PROCESS_IDENTITY') return { status: 'unknown', error }
+  if (process.platform === 'linux' && typeof api.getSystemBootIdentity === 'function') {
+    try {
+      if (isStartedBeforeBoot(expected?.started, api.getSystemBootIdentity(), 'linux')) return { status: 'gone' }
+    } catch { /* Fall through to lightweight birth probe. */ }
+  }
+  if (typeof api.inspectProcessBirth === 'function') {
+    try {
+      const birth = api.inspectProcessBirth(expected.pid)
+      if (!birth || birth.started !== expected.started) return { status: 'gone' }
+      if (expected.owner && birth.owner && birth.owner !== expected.owner) return { status: 'gone' }
+      return { status: 'same_generation', elevated: isAccessDeniedIdentityError(error), error }
+    } catch { /* Fall through to system boot identity fallback. */ }
+  }
+  if (typeof api.getSystemBootIdentity === 'function') {
+    try {
+      if (isStartedBeforeBoot(expected?.started, api.getSystemBootIdentity())) return { status: 'gone' }
+    } catch { /* Keep failure unknown when OS boot proof is also unavailable. */ }
+  }
+  return { status: 'unknown', error }
+}
+
 // Native Win32 private ACL APIs need extended paths; retain the exact text/body arguments.
 const filesystemPath = method => process.platform === 'win32'
   ? (file, ...args) => method(path.toNamespacedPath(file), ...args) : method
 
 module.exports = { ...native, sameProcess, terminateKnownProcess,
+  isAccessDeniedIdentityError, isStartedBeforeBoot, classifyUnreadableRecordedProcess,
   renameDirectoryNoReplace: native.renameDirectoryNoReplace,
   renameFileNoReplace: native.renameFileNoReplace,
   inspectFileMetadata: native.inspectFileMetadata,
@@ -53,6 +108,8 @@ module.exports = { ...native, sameProcess, terminateKnownProcess,
   syncPinnedWorkspaceTree: native.syncPinnedWorkspaceTree,
   copyPinnedWorkspaceMetadata: native.copyPinnedWorkspaceMetadata,
   inspectProcess: native.inspectProcess,
+  inspectProcessBirth: native.inspectProcessBirth,
+  getSystemBootIdentity: native.getSystemBootIdentity,
   inspectInstallFilesystem: native.inspectInstallFilesystem,
   inspectProgramReferences: native.inspectProgramReferences,
   listProcessIds: native.listProcessIds,
@@ -61,6 +118,7 @@ module.exports = { ...native, sameProcess, terminateKnownProcess,
   isProcessExited: native.isProcessExited,
   tryFileLock: native.tryFileLock,
   releaseFileLock: native.releaseFileLock,
+  isFileLockHeld: native.isFileLockHeld,
   inspectProcessArguments: native.inspectProcessArguments,
   listListeningTcpPorts: native.listListeningTcpPorts,
   isOwnedDirectory: native.isOwnedDirectory ? filesystemPath(native.isOwnedDirectory) : (directory => {

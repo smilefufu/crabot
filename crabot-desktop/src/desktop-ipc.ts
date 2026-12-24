@@ -1,11 +1,12 @@
 import type { IpcMain, WebContents } from 'electron'
 import { externalUrl, isTrustedFrame } from './window-security.js'
 import type { DesktopController } from './controller.js'
-import { DesktopDirectorySelectionSchema, LocalePreferenceSchema, WorkspaceIdSchema, z, type DesktopDiagnostics, type LocalePreference } from 'crabot-client'
+import { DesktopDirectorySelectionSchema, LocalePreferenceSchema, WorkspaceIdSchema, z, type DesktopDiagnostics, type DesktopHostState, type LocalePreference } from 'crabot-client'
 
 export function registerDesktopIpc(options: { ipc: IpcMain; contents: () => WebContents | undefined; controller: DesktopController;
   quit: () => Promise<boolean>; openUpdateDialog: () => Promise<boolean>; openExternal: (url: string) => Promise<void>; revealData: () => Promise<boolean>;
   revealWorkspace: (workspaceId: string) => Promise<boolean>; selectWorkspace: () => Promise<string | null>;
+  recoverStaleRuntime?: (verify: () => void) => Promise<DesktopHostState>;
   diagnostics: () => Promise<DesktopDiagnostics>; exportDiagnostics: (id: string) => Promise<boolean>;
   getLocale?: () => LocalePreference; setLocale?: (locale: LocalePreference) => LocalePreference }) {
   const channels: string[] = []
@@ -22,6 +23,7 @@ export function registerDesktopIpc(options: { ipc: IpcMain; contents: () => WebC
   handle('desktop:start', () => options.controller.start())
   handle('desktop:stop', () => options.controller.stop())
   handle('desktop:reconnect', () => options.controller.reconnect())
+  handle('desktop:recover-stale-runtime', (_value, verify) => options.recoverStaleRuntime ? options.recoverStaleRuntime(verify) : options.controller.host.snapshot())
   handle('desktop:quit', options.quit)
   handle('desktop:open-update', options.openUpdateDialog)
   handle('desktop:open-external', async value => { const url = externalUrl(value); if (!url) return false; await options.openExternal(url); return true }, true)

@@ -30,6 +30,7 @@ export interface DesktopBridge {
   startService(): Promise<DesktopHostState>
   stopService(): Promise<DesktopHostState>
   reconnect(): Promise<DesktopHostState>
+  recoverStaleRuntime(): Promise<DesktopHostState>
   quit(): Promise<boolean>
   openUpdateDialog(): Promise<boolean>
   openExternal(url: string): Promise<boolean>

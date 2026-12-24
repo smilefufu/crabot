@@ -20,7 +20,7 @@ import { hasInstance, resolveCliDataDir } from './lib/instance.mjs'
 import { acquireStartupLock, releaseCliLock, hasInheritedCliLock } from './lib/cli-lock.mjs'
 import { runCorePreflight } from './lib/core-preflight.mjs'
 import { runManagedCore } from './lib/managed-core.mjs'
-import { inspectInstance } from './lib/instance-runtime.mjs'
+import { inspectInstance, archiveUnverifiedInstanceRuntime } from './lib/instance-runtime.mjs'
 import { launchBackgroundCore } from './lib/background-core.mjs'
 import scraplingRuntime from './lib/scrapling-runtime.cjs'
 import { runBounded } from './lib/scrapling-prepare.mjs'
@@ -52,6 +52,7 @@ if (!isDevelopmentTree(ROOT) && !hasInstance(HOME_CRABOT) && !management.readDes
 //   - DATA_DIR 走 env > ~/.crabot/data{-OFFSET}（不读 instance.data_dir）
 // "不读 instance.data_dir" 的契约 + 历史教训见 lib/instance.mjs:resolveCliDataDir。
 const DAEMON_MODE = process.argv.includes('-d') || process.argv.includes('--daemon')
+const IGNORE_STALE_RUNTIME = process.argv.includes('--ignore-stale-runtime')
 process.env.CRABOT_ORPHAN_RECOVERY_INTERACTIVE = !DAEMON_MODE
   && process.stdin.isTTY === true
   && process.stdout.isTTY === true
@@ -132,15 +133,32 @@ if (!existsSync(mmEntry) || !existsSync(orphanRecoveryEntry)) {
 }
 
 // 单实例预检
-const currentInstance = inspectInstance(DATA_DIR)
+let currentInstance
+try {
+  currentInstance = inspectInstance(DATA_DIR)
+} catch (error) {
+  if (error?.code === 'CRABOT_PROCESS_IDENTITY' && IGNORE_STALE_RUNTIME) {
+    const result = archiveUnverifiedInstanceRuntime(DATA_DIR)
+    if (result.archived) console.log(`[crabot] Archived unverified runtime record to ${result.archivePath}`)
+    currentInstance = inspectInstance(DATA_DIR)
+  } else {
+    console.error(`[crabot] ${error?.message ?? error}`)
+    if (error?.code === 'CRABOT_PROCESS_IDENTITY') {
+      console.error('[crabot] If no Crabot process is running, retry with: crabot start --ignore-stale-runtime')
+    }
+    process.exit(1)
+  }
+}
 if (currentInstance.state === 'running' || currentInstance.state === 'starting') {
   console.error(`[crabot] already running (pid=${currentInstance.record.mm?.pid ?? currentInstance.record.controller.pid}). Run 'crabot stop' first.`)
   process.exit(1)
 }
-const single = checkSingleInstance(DATA_DIR)
-if (!single.ok) {
-  console.error(`[crabot] already running (pid=${single.runningPid}). Run 'crabot stop' first.`)
-  process.exit(1)
+if (!currentInstance.record) {
+  const single = checkSingleInstance(DATA_DIR)
+  if (!single.ok) {
+    console.error(`[crabot] already running (pid=${single.runningPid}). Run 'crabot stop' first.`)
+    process.exit(1)
+  }
 }
 
 const MM_PORT = 19000 + OFFSET

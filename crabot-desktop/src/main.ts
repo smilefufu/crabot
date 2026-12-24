@@ -572,6 +572,23 @@ async function boot() {
   registerDesktopIpc({ ipc: ipcMain, contents: () => window?.webContents, controller, quit, diagnostics,
     openUpdateDialog: () => updates!.open(),
     openExternal: url => shell.openExternal(url), revealData: async () => !(await shell.openPath(dataRoot)),
+    recoverStaleRuntime: verify => controller!.recoverStaleRuntime(async () => {
+      const owner = window
+      const messageOptions = {
+        type: 'warning' as const,
+        title: t('dialog.recoverStaleTitle'),
+        message: t('dialog.recoverStaleMessage'),
+        detail: t('dialog.recoverStaleDetail'),
+        buttons: [t('dialog.recoverStaleConfirm'), t('common.cancel')],
+        defaultId: 1,
+        cancelId: 1,
+      }
+      const answer = owner && !owner.isDestroyed()
+        ? await dialog.showMessageBox(owner, messageOptions)
+        : await dialog.showMessageBox(messageOptions)
+      verify()
+      return answer.response === 0
+    }),
     revealWorkspace: id => revealWorkspaceFolder(controller!.host, id, value => shell.openPath(value)),
     selectWorkspace: () => selectWorkspaceDirectory(controller!.host, async () => {
       const owner = window

@@ -410,9 +410,15 @@ export class ModuleRuntimeRegistry {
       if (runtimeIds !== undefined && !runtimeIds.has(record.runtime_id)) continue
       if (currentRuntimeIds.has(record.runtime_id)) continue
 
-      const currentIdentity = await guardedOrphanStep(verify, () => this.probeStartIdentity(record.root_pid))
+      let currentIdentity: string | null = null
+      let probeError: unknown = undefined
+      try {
+        currentIdentity = await guardedOrphanStep(verify, () => this.probeStartIdentity(record.root_pid))
+      } catch (error) {
+        probeError = error
+      }
       if (this.platform === 'win32'
-        && currentIdentity !== record.process_start_identity) {
+        && (probeError !== undefined || currentIdentity !== record.process_start_identity)) {
         if (record.rpc_transport) {
           const startedAt = record.process_start_identity.startsWith('win32:') ? windowsTimestamp(record.process_start_identity.slice(6)) : NaN
           if (Number.isFinite(startedAt)) {
@@ -425,6 +431,7 @@ export class ModuleRuntimeRegistry {
               continue
             }
           }
+          if (probeError !== undefined) throw probeError
           if (record.windows_job_bound === true
             && record.owner_pid !== undefined
             && record.owner_process_start_identity !== undefined) {
@@ -458,9 +465,11 @@ export class ModuleRuntimeRegistry {
           }
           throw new Error(`Cannot prove detached managed runtime exit for ${record.module_id}/${record.runtime_id}; retained runtime record: ${this.recordPath(record.runtime_id)}`)
         }
+        if (probeError !== undefined) throw probeError
         await this.recoverDetachedWindowsRuntime(record, gracefulTimeoutMs, verify)
         continue
       }
+      if (probeError !== undefined) throw probeError
       if (!currentIdentity) {
         if (!await guardedOrphanStep(verify, () => this.isTreeAlive(record.root_pid, record.module_port, true))) {
           await guardedOrphanStep(verify, () => this.removeRuntime(record.runtime_id))
