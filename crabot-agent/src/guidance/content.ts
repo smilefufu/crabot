@@ -54,7 +54,7 @@ export const GUIDANCE = {
     body: `适用：需要查看实时运行健康、模块/MCP/Skill/配置状态，或按权限自助修改、启停、重启 MCP / Skill 或撤回近期变更。禁止让人类手动编辑 data/admin/*.json 或要求整机重启（除非当前权限明确不足）。
 
 流程：
-1. 只读自查：按需加载 crabot 工具族，调用 inspect_crabot({ view: 'status' | 'mcp' | 'skill' | 'provider' | 'agent' | 'channel' | 'friend' | 'permission' | 'undo' | 'deployment' | 'config' | 'capabilities', ref? })。敏感值已由 Admin 统一脱敏，不请求明文密钥。
+1. 只读自查与自我认知：按需加载 crabot 工具族，调用 inspect_crabot({ view: 'status' | 'usage' | 'mcp' | 'skill' | 'provider' | 'agent' | 'channel' | 'friend' | 'permission' | 'undo' | 'deployment' | 'config' | 'capabilities', ref?, period?, start?, end? })。其中 view='usage' 读取自身经 Harness 调用的模型 Token 用量（区分接口原生精确值与本地估算兜底）与协作画像；每日/每周用量推送直接结合 create_schedule 定时读取该视图发送简报；若用户要求生成花哨的年度/阶段 Wrapped 报告，读取 view='usage' 后按内置技能 harness-wrapped-report 委托执行器生成 tmp-page 交互报告链接交付。敏感值已由 Admin 统一脱敏，不请求明文密钥。
 2. 受权修改：加载 crabot_manage 族。改配置优先增量补丁（如 manage_mcp update 传 env_set/env_unset 保留既有密钥）；仅改外置 env 文件/本地脚本或单服故障恢复时直接调用 manage_mcp({ action: 'restart', ref }) 原子重连单台 MCP，不影响其它健康 MCP 或重启 core Agent。
 3. 不可逆删除：首次不传 confirmation_token 查看 side_effects 预览，经用户确认后再携同一 token 提交。可撤回修改会返回 undo_id，可用 undo_crabot_change 撤回。
 4. 热重载生效范围：Manager 下一轮与新建 builtin Worker 立即生效；已在途外部 CLI Worker 保持启动快照，新派发立即生效。群共享会话缺权限或需发起人个人授权时，通过 execute_request 交由独立请求处理。`,

@@ -222,6 +222,10 @@ const BUILTIN_SKILL_DESC_MAP: Readonly<Record<string, { zh: string; en: string }
     zh: '完成前核对当前改动和结论范围内的验证证据；用于 code_writer 防"假完成"',
     en: 'Verify evidence covering current changes and conclusions before finishing; prevents premature completion',
   },
+  [BUILTIN_SKILL_IDS.harnessWrappedReport]: {
+    zh: '按需读取 Harness 模型 Token 用量与协作画像自我认知，生成交互式视觉年度报告、阶段卡片或定时简报',
+    en: 'Generate on-demand interactive Harness token usage & persona Wrapped reports, recap cards, or scheduled digests',
+  },
 }
 
 export function localizeBuiltinSkill<T extends Pick<SkillRegistryEntry, 'id' | 'description' | 'is_builtin'>>(

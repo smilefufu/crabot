@@ -35,6 +35,7 @@ import type { CancelPendingDelegationResult } from '../delegation-review.js'
 import {
   buildCrabotInfoTools,
   INSPECT_CRABOT_DOMAIN_VIEWS,
+  type InspectCrabotUsageParams,
   type ManagerScheduleToolsContext,
   type ManagerSelfManagementContext,
 } from './crabot-info.js'
@@ -86,6 +87,7 @@ export interface ToolFaceDeps {
   readonly memoryServer: McpServer
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
+  readonly getUsageSummary?: (params: InspectCrabotUsageParams) => Promise<unknown>
   readonly schedule?: ManagerScheduleToolsContext
   readonly selfManagement?: ManagerSelfManagementContext
   /** 该 manager 是否为保留的"系统任务"线程（决定 send_master_private / send_private_message 可见性）。 */
@@ -650,6 +652,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
   const infoTools = buildCrabotInfoTools({
     callAdmin: deps.callAdmin,
     getRuntimeConfigSummary: deps.getRuntimeConfigSummary,
+    ...(deps.getUsageSummary ? { getUsageSummary: deps.getUsageSummary } : {}),
     ...(deps.workerImplSnapshot ? { workerImplSnapshot: deps.workerImplSnapshot } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
     ...(deps.selfManagement ? { selfManagement: deps.selfManagement } : {}),

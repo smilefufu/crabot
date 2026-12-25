@@ -312,6 +312,135 @@ export interface TraceCleanupResult {
   deleted_trace_ids: string[]
 }
 
+// ── Harness 用量与协作画像 ─────────────────────────────────────
+
+export type UsagePeriodPreset = 'today' | '7d' | '30d' | 'year' | 'all' | 'custom'
+
+export type HarnessActorKind =
+  | 'manager'
+  | 'builtin_worker'
+  | 'subagent'
+  | 'claude_code_worker'
+  | 'codex_worker'
+  | 'system'
+
+export type PersonaArchetypeId =
+  | 'commander'
+  | 'architect'
+  | 'night_owl'
+  | 'sprinter'
+  | 'deep_thinker'
+  | 'explorer'
+
+export type RhythmSlotId = 'late_night' | 'morning' | 'afternoon' | 'evening'
+
+export interface HarnessModelUsageRow {
+  model_id: string
+  provider_id?: string
+  provider_name?: string
+  format?: string
+  total_tokens: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+  call_count: number
+  exact_calls: number
+  estimated_calls: number
+  tool_call_count: number
+  share_ratio: number
+}
+
+export interface HarnessActorUsageRow {
+  actor_kind: HarnessActorKind
+  total_tokens: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+  call_count: number
+  tool_call_count: number
+  share_ratio: number
+}
+
+export interface HarnessChannelUsageRow {
+  channel_platform: string
+  total_tokens: number
+  call_count: number
+  share_ratio: number
+}
+
+export interface HarnessDailyUsagePoint {
+  date: string
+  total_tokens: number
+  exact_tokens: number
+  estimated_tokens: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  call_count: number
+  tool_call_count: number
+}
+
+export interface HarnessHourlyRhythmPoint {
+  hour: number
+  total_tokens: number
+  call_count: number
+}
+
+export interface HarnessCollaborationPersona {
+  archetype: PersonaArchetypeId
+  rhythm_slot: RhythmSlotId
+  peak_hour: number | null
+  peak_window: string | null
+  delegation_ratio: number
+  cache_reuse_ratio: number
+  tool_density: number
+  avg_tokens_per_call: number
+  primary_model: string | null
+  primary_actor: HarnessActorKind | null
+  active_model_count: number
+}
+
+export interface HarnessUsageSummary {
+  window: {
+    period: UsagePeriodPreset
+    start_date: string | null
+    end_date: string | null
+    timezone: string
+    generated_at: string
+  }
+  totals: {
+    total_tokens: number
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_creation_tokens: number
+    cache_hit_rate: number
+    call_count: number
+    tool_call_count: number
+    active_days: number
+    longest_streak_days: number
+    current_streak_days: number
+    total_duration_ms: number
+    precision: {
+      exact_tokens: number
+      estimated_tokens: number
+      exact_calls: number
+      estimated_calls: number
+      exact_token_ratio: number
+      exact_call_ratio: number
+      has_estimated: boolean
+    }
+  }
+  by_model: HarnessModelUsageRow[]
+  by_actor: HarnessActorUsageRow[]
+  by_channel: HarnessChannelUsageRow[]
+  daily_series: HarnessDailyUsagePoint[]
+  hourly_rhythm: HarnessHourlyRhythmPoint[]
+  persona: HarnessCollaborationPersona
+}
+
 // ── 任务板（§8.4）──────────────────────────────────────────────
 
 export type WorkboardItemStatus = 'ready' | 'in_progress' | 'blocked'
@@ -515,5 +644,14 @@ export const agentObservabilityService = {
 
   cleanupOldTraces(days: number, dryRun: boolean): Promise<TraceCleanupResult> {
     return api.delete(`/agent/traces/old?days=${days}&dry_run=${dryRun}`)
+  },
+
+  getHarnessUsage(params: { period?: UsagePeriodPreset; start?: string; end?: string } = {}): Promise<HarnessUsageSummary> {
+    const search = new URLSearchParams()
+    if (params.period) search.set('period', params.period)
+    if (params.start) search.set('start', params.start)
+    if (params.end) search.set('end', params.end)
+    const suffix = search.toString()
+    return api.get(`/agent/usage${suffix ? `?${suffix}` : ''}`)
   },
 }

@@ -13,7 +13,8 @@ import { createAdapter } from '../../engine/llm-adapter.js'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveImageFromPaths } from '../../agent/media-resolver.js'
-import { thinkingParam } from '../../engine/llm-adapter-types.js'
+import { thinkingParam, wrapAdapterWithUsageScope } from '../../engine/llm-adapter-types.js'
+import type { UsageRecorder } from '../../core/usage-context.js'
 import { spawnPersistentAgent } from '../../engine/bg-entities/bg-agent.js'
 import type { BgEntityRegistry } from '../../engine/bg-entities/registry.js'
 import type { BgAgentRegistryRecord, BgShellRegistryRecord } from '../../engine/bg-entities/types.js'
@@ -87,6 +88,7 @@ export class BuiltinSubagentRunner {
     cwd: string,
   ) => Promise<(() => Promise<void>) | undefined>
   private registry?: BgEntityRegistry
+  private usageRecorder?: UsageRecorder
   private readonly redactText: (text: string) => string
 
   constructor(
@@ -119,6 +121,10 @@ export class BuiltinSubagentRunner {
 
   setRegistry(registry: BgEntityRegistry): void {
     this.registry = registry
+  }
+
+  setUsageRecorder(recorder: UsageRecorder | undefined): void {
+    this.usageRecorder = recorder
   }
 
   /**
@@ -266,14 +272,31 @@ export class BuiltinSubagentRunner {
       ...(thinkingParam(subagent.model.thinking_level, subagent.model.thinking_custom) !== undefined
         ? { thinking: thinkingParam(subagent.model.thinking_level, subagent.model.thinking_custom) }
         : {}),
-      adapter: createAdapter({
-        endpoint: subagent.model.endpoint,
-        apikey: subagent.model.apikey,
-        format: subagent.model.format,
-        ...(subagent.model.account_id ? { accountId: subagent.model.account_id } : {}),
-        ...(subagent.model.provider_id ? { providerId: subagent.model.provider_id } : {}),
-        ...(subagent.model.max_concurrency !== undefined ? { maxConcurrency: subagent.model.max_concurrency } : {}),
-      }),
+      adapter: (() => {
+        const rawAdapter = createAdapter({
+          endpoint: subagent.model.endpoint,
+          apikey: subagent.model.apikey,
+          format: subagent.model.format,
+          ...(subagent.model.account_id ? { accountId: subagent.model.account_id } : {}),
+          ...(subagent.model.provider_id ? { providerId: subagent.model.provider_id } : {}),
+          ...(subagent.model.max_concurrency !== undefined ? { maxConcurrency: subagent.model.max_concurrency } : {}),
+        })
+        return this.usageRecorder
+          ? wrapAdapterWithUsageScope(
+              rawAdapter,
+              {
+                recorder: this.usageRecorder,
+                actorKind: 'subagent',
+                purpose: 'inference',
+                workerId: worker.worker_id,
+              },
+              {
+                providerId: subagent.model.provider_id,
+                format: subagent.model.format,
+              },
+            )
+          : rawAdapter
+      })(),
       owner: { friend_id: WORKER_OWNER, worker_id: worker.worker_id, ...(worker.incarnation_id ? { incarnation_id: worker.incarnation_id } : {}) },
       spawned_by_task_id: worker.worker_id,
       registry,
