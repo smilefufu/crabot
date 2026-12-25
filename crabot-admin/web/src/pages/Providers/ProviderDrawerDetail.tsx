@@ -10,6 +10,11 @@ import { useToast } from '../../contexts/ToastContext'
 import type { ModelProvider, ModelInfo } from '../../types'
 import { ProviderTestBadge, type ProviderTestState } from './ProviderTestBadge'
 import { formatModelContext } from '../../components/Common/ModelCapabilities'
+import {
+  DEFAULT_PROVIDER_CONCURRENCY,
+  PROVIDER_CONCURRENCY_PRESETS,
+  parseMaxConcurrencyInput,
+} from '../../utils/provider-concurrency'
 
 interface ProviderDrawerDetailProps {
   provider: ModelProvider
@@ -57,6 +62,8 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
   const [modelTestResults, setModelTestResults] = useState<Record<string, ProviderTestState>>({})
   // 上下文 chip 编辑器：ctxEditor 记录正在编辑的 model_id 与自定义输入草稿
   const [ctxEditor, setCtxEditor] = useState<{ modelId: string; draft: string } | null>(null)
+  const [concurrencyEditor, setConcurrencyEditor] = useState<{ draft: string } | null>(null)
+  const [savingConcurrency, setSavingConcurrency] = useState(false)
   const [keyVisible, setKeyVisible] = useState(false)
   const [editingCapabilities, setEditingCapabilities] = useState(false)
 
@@ -173,6 +180,96 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
     await patchContext(model.model_id, undefined)
     toast.success(t('detail.contextCleared', { modelId: model.model_id }))
     setCtxEditor(null)
+  }
+
+  const patchMaxConcurrency = async (value: number | null): Promise<boolean> => {
+    try {
+      setSavingConcurrency(true)
+      await providerService.updateProvider(provider.id, { max_concurrency: value })
+      onRefresh()
+      return true
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('detail.updateFailed'))
+      return false
+    } finally {
+      setSavingConcurrency(false)
+    }
+  }
+
+  const handlePresetConcurrency = async (value: number) => {
+    if (await patchMaxConcurrency(value)) {
+      toast.success(t('detail.concurrencySet', { count: value }))
+      setConcurrencyEditor(null)
+    }
+  }
+
+  const handleSaveCustomConcurrency = async () => {
+    if (!concurrencyEditor) return
+    const parsed = parseMaxConcurrencyInput(concurrencyEditor.draft)
+    if (!parsed.valid || parsed.value === undefined) return
+    if (await patchMaxConcurrency(parsed.value)) {
+      toast.success(t('detail.concurrencySet', { count: parsed.value }))
+      setConcurrencyEditor(null)
+    }
+  }
+
+  const handleClearConcurrency = async () => {
+    if (await patchMaxConcurrency(null)) {
+      toast.success(t('detail.concurrencyCleared'))
+      setConcurrencyEditor(null)
+    }
+  }
+
+  const concurrencyEditorPanel = () => {
+    const parsed = concurrencyEditor ? parseMaxConcurrencyInput(concurrencyEditor.draft) : { valid: true as const, value: undefined }
+    const invalid = !parsed.valid
+    return (
+      <div className="ctx-editor">
+        <div className="ctx-editor__title">{t('detail.concurrencyTitle')}</div>
+        <div className="ctx-editor__presets">
+          {PROVIDER_CONCURRENCY_PRESETS.map(preset => (
+            <button
+              key={preset}
+              type="button"
+              disabled={savingConcurrency}
+              className={`ctx-editor__preset${provider.max_concurrency === preset ? ' ctx-editor__preset--active' : ''}`}
+              onClick={() => void handlePresetConcurrency(preset)}
+            >
+              {preset}
+            </button>
+          ))}
+        </div>
+        <input
+          className={`input ctx-editor__input${invalid ? ' ctx-editor__input--invalid' : ''}`}
+          inputMode="numeric"
+          value={concurrencyEditor?.draft ?? ''}
+          placeholder={t('detail.concurrencyPlaceholder')}
+          onChange={(e) => setConcurrencyEditor({ draft: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && parsed.valid && parsed.value !== undefined) {
+              void handleSaveCustomConcurrency()
+            }
+          }}
+        />
+        {invalid && <div className="ctx-editor__err">{t('detail.concurrencyInvalid')}</div>}
+        <div className="ctx-editor__actions">
+          {provider.max_concurrency !== undefined && (
+            <Button size="sm" variant="secondary" disabled={savingConcurrency} onClick={() => void handleClearConcurrency()}>
+              {t('detail.clear')}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={savingConcurrency || !parsed.valid || parsed.value === undefined}
+            onClick={() => void handleSaveCustomConcurrency()}
+          >
+            {t('detail.save')}
+          </Button>
+        </div>
+        <div className="ctx-editor__hint">{t('detail.concurrencyHint')}</div>
+      </div>
+    )
   }
 
   const editorOpen = (modelId: string) => ctxEditor?.modelId === modelId
@@ -293,6 +390,29 @@ export const ProviderDrawerDetail: React.FC<ProviderDrawerDetailProps> = ({
             </span>
           </div>
         )}
+        <div className="provider-head__meta">
+          <span className="provider-head__meta-label">{t('detail.concurrencyLabel')}</span>
+          <span className="provider-head__meta-value">
+            <Popover
+              placement="bottom"
+              open={concurrencyEditor !== null}
+              onOpenChange={(open) =>
+                setConcurrencyEditor(open ? {
+                  draft: provider.max_concurrency !== undefined ? String(provider.max_concurrency) : '',
+                } : null)}
+              content={concurrencyEditor !== null ? concurrencyEditorPanel() : null}
+            >
+              <button
+                type="button"
+                className={`ctx-chip${provider.max_concurrency !== undefined ? ' ctx-chip--set' : ' ctx-chip--unset'}`}
+              >
+                {provider.max_concurrency !== undefined
+                  ? t('detail.concurrencyValue', { count: provider.max_concurrency })
+                  : t('detail.concurrencyDefaultValue', { count: DEFAULT_PROVIDER_CONCURRENCY })}
+              </button>
+            </Popover>
+          </span>
+        </div>
         <div className="provider-head__meta">
           <span className="provider-head__meta-label">{t('detail.validationLabel')}</span>
           <span className="provider-head__meta-value">

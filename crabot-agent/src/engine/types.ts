@@ -533,6 +533,8 @@ export interface EngineOptions {
    */
   readonly configChangedSignal?: AbortSignal
   readonly subscribeConfigChanged?: (listener: () => void) => () => void
+  /** Provider concurrency priority selector for main inference calls (defaults to `'high'`). */
+  readonly llmPriority?: () => import('./provider-concurrency.js').LLMPriority
   readonly configGeneration?: () => number
   readonly initialConfigGeneration?: number
   readonly onConfigChanged?: () => Promise<LLMConfigSwap | void>

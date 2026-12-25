@@ -716,6 +716,8 @@ export interface LLMConnectionInfo {
   thinking_custom?: string | number
   /** ChatGPT OAuth 账号 ID（仅 openai-responses + ChatGPT 订阅需要） */
   account_id?: string
+  /** 该供应商允许的最大并发 LLM 请求数（可选，正整数 1..64；缺省时 Agent 默认按 3 控制） */
+  max_concurrency?: number
 }
 
 export interface MCPServerConfig {

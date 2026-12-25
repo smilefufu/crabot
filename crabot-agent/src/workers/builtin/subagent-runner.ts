@@ -271,6 +271,8 @@ export class BuiltinSubagentRunner {
         apikey: subagent.model.apikey,
         format: subagent.model.format,
         ...(subagent.model.account_id ? { accountId: subagent.model.account_id } : {}),
+        ...(subagent.model.provider_id ? { providerId: subagent.model.provider_id } : {}),
+        ...(subagent.model.max_concurrency !== undefined ? { maxConcurrency: subagent.model.max_concurrency } : {}),
       }),
       owner: { friend_id: WORKER_OWNER, worker_id: worker.worker_id, ...(worker.incarnation_id ? { incarnation_id: worker.incarnation_id } : {}) },
       spawned_by_task_id: worker.worker_id,

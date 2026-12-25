@@ -1,11 +1,20 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { ModelProvider } from '../../types'
 import { ProviderDrawerDetail } from './ProviderDrawerDetail'
+import { providerService } from '../../services/provider'
 
 vi.mock('../../contexts/ToastContext', () => ({
   useToast: () => ({ success: vi.fn(), error: vi.fn() }),
 }))
+
+vi.mock('../../services/provider', () => ({
+  providerService: {
+    updateProvider: vi.fn().mockResolvedValue({}),
+  },
+}))
+
+const updateProvider = providerService.updateProvider as ReturnType<typeof vi.fn>
 
 const provider: ModelProvider = {
   id: 'provider-1',
@@ -41,5 +50,42 @@ describe('ProviderDrawerDetail', () => {
     expect(imageRow).not.toBeNull()
     expect(within(llmRow!).getByRole('button', { name: '测速' })).toBeInTheDocument()
     expect(within(imageRow!).queryByRole('button', { name: '测速' })).toBeNull()
+  })
+
+  it('displays default concurrency and supports editing presets and clearing to null', async () => {
+    updateProvider.mockClear()
+    const onRefresh = vi.fn()
+    const { rerender } = render(
+      <ProviderDrawerDetail
+        provider={provider}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    )
+
+    const trigger = screen.getByRole('button', { name: '默认 3' })
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('button', { name: '5' }))
+
+    await waitFor(() => {
+      expect(updateProvider).toHaveBeenCalledWith('provider-1', { max_concurrency: 5 })
+    })
+    expect(onRefresh).toHaveBeenCalled()
+
+    rerender(
+      <ProviderDrawerDetail
+        provider={{ ...provider, max_concurrency: 5 }}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onRefresh={onRefresh}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '5' }))
+    fireEvent.click(screen.getByRole('button', { name: '清除' }))
+
+    await waitFor(() => {
+      expect(updateProvider).toHaveBeenCalledWith('provider-1', { max_concurrency: null })
+    })
   })
 })

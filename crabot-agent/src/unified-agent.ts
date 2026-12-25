@@ -67,6 +67,7 @@ import { AttentionScheduler, type AttentionConfig, type BufferedMessage } from '
 import { SessionLaneRegistry } from './orchestration/session-lane.js'
 import { AgentHandler, type SdkEnvConfig, adapterFromSdkEnv } from './agent/agent-handler.js'
 import { thinkingParam } from './engine/llm-adapter-types.js'
+import { defaultProviderConcurrencyGate } from './engine/provider-concurrency.js'
 import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn } from './engine/sub-agent-trace.js'
 import type { PermissionDecision, ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
 import { filterToolsByPermission } from './engine/index.js'
@@ -881,7 +882,7 @@ export class UnifiedAgent extends ModuleBase {
 
   private isKnownOutboundMessage(channelId: string, sessionId: string, platformMessageId: string): boolean {
     if (!platformMessageId) return false
-    return this.recentOutboundMessageIds.has(`${channelId}\0${sessionId}\0${platformMessageId}`)
+    return this.recentOutboundMessageIds?.has(`${channelId}\0${sessionId}\0${platformMessageId}`) ?? false
   }
 
   private async isDirectReplyToCrab(
@@ -943,7 +944,8 @@ export class UnifiedAgent extends ModuleBase {
 
   /** fail-loud 兜底回复的按 key 冷却台账：`channel::session` → 上一条兜底回复发出的时刻。 */
   private readonly failLoudSentAt: Map<string, number> = new Map()
-  private readonly llmRecoverySentAt = new Map<string, number>()
+  private llmRecoveryNotifiedEpoch?: Map<ManagerKey, number>
+  private groupFailLoudNotifiedEpoch?: Map<ManagerKey, number>
   /** F3 计数：`channel::session` → 连续"跑完但没跟人说话"的 episode 数（只用于 warn）。 */
   private readonly silentEpisodeStreak: Map<string, number> = new Map()
 
@@ -1133,7 +1135,10 @@ export class UnifiedAgent extends ModuleBase {
         // 大多数情况下 attention scheduler 已经控了节奏，lane 不会积压
         // Spec: 2026-05-20-session-lane-dispatcher-design.md §3.4
         const channelId = messages[0]?.message.session.channel_id
-        if (!channelId) return
+        if (!channelId) {
+          this.attentionScheduler.reportResult(sessionId, false, 1)
+          return
+        }
         const key = `${channelId}::${sessionId}`
         this.groupLaneRegistry.getOrCreate(key).enqueue({ messages, sessionId })
       },
@@ -1333,7 +1338,16 @@ export class UnifiedAgent extends ModuleBase {
 
    * 初始化智能体层
    */
+  private syncProviderConcurrency(config?: AgentLayerConfig): void {
+    const connections: Array<LLMConnectionInfo | undefined> = [
+      ...Object.values(config?.model_config ?? {}),
+      ...(config?.subagents ?? []).map((subagent) => subagent.model),
+    ]
+    defaultProviderConcurrencyGate.syncFromConnections(connections)
+  }
+
   private initializeAgentLayer(config: AgentLayerConfig): void {
+    this.syncProviderConcurrency(config)
     // 设置角色（legacy 内部门控；wire 不下发，pull 路径已由 ConfigLoader 补齐）
     for (const role of config.roles ?? ['front', 'worker']) {
       this.roles.add(role)
@@ -2154,6 +2168,8 @@ export class UnifiedAgent extends ModuleBase {
    */
   private buildSdkEnv(connInfo: LLMConnectionInfo): SdkEnvConfig {
     return {
+      ...(connInfo.provider_id ? { providerId: connInfo.provider_id } : {}),
+      ...(connInfo.max_concurrency !== undefined ? { maxConcurrency: connInfo.max_concurrency } : {}),
       modelId: connInfo.model_id,
       format: connInfo.format,
       supportsVision: connInfo.supports_vision,
@@ -2702,6 +2718,7 @@ export class UnifiedAgent extends ModuleBase {
     this.digestSdkEnv = nextDigestSdk
     this.imageConnInfo = nextImageConn
     this.imageCapability = nextImageCapability
+    this.syncProviderConcurrency(candidate)
 
     // worker implementation desired config 在 agentConfig 等 live 字段就位后、任何分支
     // return 前应用（R3：early-return 分支曾让这里在热路径上永远走不到）。registry 失败
@@ -2943,18 +2960,30 @@ export class UnifiedAgent extends ModuleBase {
     release?: () => void,
   ): Promise<void> {
     if (batch.length === 0) return
+    const settledFlushes = batch.length
     const buffered: BufferedMessage[] = batch.flatMap(b => b.messages)
     const sessionId = batch[0].sessionId
     // dev-assert: lane key 保证同 lane 内 sessionId 一致；不一致是 lane 误用
     if (batch.some(b => b.sessionId !== sessionId)) {
       console.error(`[${this.config.moduleId}] processGroupLaneBatch sessionId mismatch: ${batch.map(b => b.sessionId).join(',')}`)
     }
-    if (buffered.length === 0) return
+    if (buffered.length === 0) {
+      this.attentionScheduler.reportResult(sessionId, false, settledFlushes)
+      return
+    }
 
     // 使用最后一条消息的 friend 信息作为代表
     const lastEntry = buffered[buffered.length - 1]
     const messages = buffered.map((b) => b.message)
     const session = messages[0].session
+    let batchHasDirectInput = false
+    for (const msg of messages) {
+      const urgency = this.channelMessageNeedsImmediateAttention(msg)
+      if (typeof urgency === 'boolean' ? urgency : await urgency) {
+        batchHasDirectInput = true
+        break
+      }
+    }
 
     let repliedToHuman = false
     // flush 消息被注入在跑 episode 时(PR #131):结算委托给该 episode 的真实收尾
@@ -2977,15 +3006,15 @@ export class UnifiedAgent extends ModuleBase {
         },
         (settled) => {
           settleDelegated = true
-          this.attentionScheduler.reportResult(sessionId, settled.repliedToHuman)
+          this.attentionScheduler.reportResult(sessionId, settled.repliedToHuman, settledFlushes)
           // 注入场景占位 result 的 outcome 恒为 completed(六审):被注入 episode 真实
           // 收尾 failed/aborted 时在此补发兜底回复,与 processDirectBatch 对称;
-          // 多条注入同 episode 失败的刷屏由 sendFailLoudReply 的按 key 冷却收口。
+          // 群聊外显仅在含直接人类输入或仍有未清待回复义务时发送，纯后台巡检失败静默收口。
           if (settled.outcome === 'failed' || settled.outcome === 'aborted') {
             console.error(
               `[${this.config.moduleId}] processGroupLaneBatch injected episode outcome=${settled.outcome}`,
             )
-            void this.sendFailLoudReply(session.channel_id, sessionId, {
+            void this.maybeSendGroupFailLoudReply(session.channel_id, sessionId, batchHasDirectInput, {
               kind: 'outcome',
               outcome: settled.outcome,
               llmFailure: settled.llmFailure,
@@ -2995,12 +3024,12 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
       repliedToHuman = result.repliedToHuman
-      settleDelegated = result.episodeId === ''
+      settleDelegated ||= result.episodeId === ''
       if (result.outcome === 'failed' || result.outcome === 'aborted') {
         console.error(
           `[${this.config.moduleId}] processGroupLaneBatch manager episode outcome=${result.outcome}`,
         )
-        await this.sendFailLoudReply(session.channel_id, sessionId, {
+        await this.maybeSendGroupFailLoudReply(session.channel_id, sessionId, batchHasDirectInput, {
           kind: 'outcome',
           outcome: result.outcome,
           llmFailure: result.llmFailure,
@@ -3012,14 +3041,14 @@ export class UnifiedAgent extends ModuleBase {
         `[${this.config.moduleId}] processGroupLaneBatch manager episode failed:`,
         err instanceof Error ? err.message : String(err),
       )
-      await this.sendFailLoudReply(session.channel_id, sessionId, { kind: 'threw', error: err })
+      await this.maybeSendGroupFailLoudReply(session.channel_id, sessionId, batchHasDirectInput, { kind: 'threw', error: err })
     }
 
     // 兜底回复不是 manager 在说话：退避档位仍按"这一轮没出声"上报，
     // 否则故障期间群聊巡检间隔会被冻结在当前值。
     // 注入委托场景(settleDelegated)已由被注入 episode 收尾以真实结果结算,此处跳过。
     if (!settleDelegated) {
-      this.attentionScheduler.reportResult(sessionId, repliedToHuman)
+      this.attentionScheduler.reportResult(sessionId, repliedToHuman, settledFlushes)
     }
   }
 
@@ -3084,16 +3113,17 @@ export class UnifiedAgent extends ModuleBase {
     }
   }
 
-  /** 连接恢复前 30 秒静默，后续进度独立冷却；通知不占用人类回复或失败告知的结算责任。 */
+  /** 连接恢复前 30 秒静默，仅当存在未清 PendingReplyObligation 且每个 epoch 最多提示一次。 */
   private async sendManagerLlmRetry(
     key: ManagerKey,
     event: Extract<import('./engine/types.js').LiveProgressEvent, { type: 'llm_retry' }>,
   ): Promise<void> {
     if (event.retryMode !== 'connection_recovery' || (event.elapsedMs ?? 0) < LLM_RECOVERY_NOTICE_DELAY_MS) return
-    const now = Date.now()
-    const lastAt = this.llmRecoverySentAt.get(key)
-    if (lastAt !== undefined && now - lastAt < FAIL_LOUD_COOLDOWN_MS) return
-    this.llmRecoverySentAt.set(key, now)
+    const pending = this.managerStack?.registry.getPendingReply?.(key)
+    if (!pending) return
+    const notified = (this.llmRecoveryNotifiedEpoch ??= new Map())
+    if (notified.get(key) === pending.epoch) return
+    notified.set(key, pending.epoch)
     try {
       const { channelId, sessionId } = splitManagerKey(key)
       const text = '模型连接暂时不稳定，正在自动重试。'
@@ -3108,6 +3138,28 @@ export class UnifiedAgent extends ModuleBase {
     } catch (error) {
       console.warn(`[${this.config.moduleId}] LLM 恢复进度投递失败:`, error instanceof Error ? error.message : String(error))
     }
+  }
+
+  private async maybeSendGroupFailLoudReply(
+    channelId: string,
+    sessionId: string,
+    batchHasDirectInput: boolean,
+    failure: ManagerEpisodeFailure,
+  ): Promise<boolean> {
+    if (!UnifiedAgent.isFailLoudWorthyFailure(failure)) return false
+    const key = `${channelId}::${sessionId}` as ManagerKey
+    const pending = this.managerStack?.registry.getPendingReply?.(key)
+    if (!batchHasDirectInput && !pending) {
+      return false
+    }
+    if (pending) {
+      const notified = (this.groupFailLoudNotifiedEpoch ??= new Map())
+      if (notified.get(key) === pending.epoch) {
+        return false
+      }
+      notified.set(key, pending.epoch)
+    }
+    return this.sendFailLoudReply(channelId, sessionId, failure)
   }
 
   /**
@@ -3143,6 +3195,15 @@ export class UnifiedAgent extends ModuleBase {
     return resolveLocale(this.agentConfig?.locale, detectSystemLocale())
   }
 
+  private static isFailLoudWorthyFailure(failure: ManagerEpisodeFailure): boolean {
+    const modelNotConfigured = failure.kind === 'threw'
+      && failure.error instanceof Error && failure.error.message.includes('model_config 缺少')
+    const llmFailure = failure.kind === 'outcome'
+      ? failure.outcome === 'failed' && failure.llmFailure === true
+      : isLlmRequestFailure(failure.error)
+    return llmFailure || modelNotConfigured
+  }
+
   private async sendFailLoudReply(
     channelId: string,
     sessionId: string,
@@ -3150,12 +3211,7 @@ export class UnifiedAgent extends ModuleBase {
     adminChatRequestId?: string,
     subject?: string,
   ): Promise<boolean> {
-    const modelNotConfigured = failure.kind === 'threw'
-      && failure.error instanceof Error && failure.error.message.includes('model_config 缺少')
-    const llmFailure = failure.kind === 'outcome'
-      ? failure.outcome === 'failed' && failure.llmFailure === true
-      : isLlmRequestFailure(failure.error)
-    if (!llmFailure && !modelNotConfigured) return false
+    if (!UnifiedAgent.isFailLoudWorthyFailure(failure)) return false
 
     const key = `${channelId}::${sessionId}`
     const now = Date.now()

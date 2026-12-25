@@ -14,6 +14,12 @@ import { AnthropicAdapter } from './anthropic-adapter.js'
 import { OpenAIAdapter } from './openai-adapter.js'
 import { OpenAIResponsesAdapter } from './openai-responses-adapter.js'
 import type { LLMAdapter } from './llm-adapter-types.js'
+import {
+  defaultProviderConcurrencyGate,
+  DEFAULT_PROVIDER_MAX_CONCURRENCY,
+  ProviderConcurrencyGate,
+  type LLMPriority,
+} from './provider-concurrency.js'
 
 // Re-export types and helpers
 export type {
@@ -22,6 +28,13 @@ export type {
   LLMStreamParams,
   LLMCallResponse,
 } from './llm-adapter-types.js'
+
+export {
+  ProviderConcurrencyGate,
+  defaultProviderConcurrencyGate,
+  DEFAULT_PROVIDER_MAX_CONCURRENCY,
+  type LLMPriority,
+}
 
 export {
   callNonStreaming,
@@ -47,25 +60,43 @@ export interface CreateAdapterConfig {
   readonly apikey: string
   readonly format: LLMFormat
   readonly accountId?: string
+  readonly providerId?: string
+  readonly maxConcurrency?: number
 }
 
 export function createAdapter(config: CreateAdapterConfig): LLMAdapter {
+  if (config.providerId) {
+    defaultProviderConcurrencyGate.configureProvider(config.providerId, config.maxConcurrency)
+  }
+
+  let adapter: LLMAdapter
   switch (config.format) {
     case 'anthropic':
-      return new AnthropicAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      adapter = new AnthropicAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      break
     case 'openai':
-      return new OpenAIAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      adapter = new OpenAIAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      break
     case 'gemini':
-      return new GeminiAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      adapter = new GeminiAdapter({ endpoint: config.endpoint, apikey: config.apikey })
+      break
     case 'openai-responses':
-      return new OpenAIResponsesAdapter({
+      adapter = new OpenAIResponsesAdapter({
         endpoint: config.endpoint,
         apikey: config.apikey,
         ...(config.accountId ? { accountId: config.accountId } : {}),
       })
+      break
     default: {
       const exhaustiveCheck: never = config.format
       throw new Error(`Unsupported LLM format: ${exhaustiveCheck}`)
     }
   }
+
+  const mutableAdapter = adapter as { traceIdentity?: { readonly providerId?: string; readonly format?: string } }
+  mutableAdapter.traceIdentity = {
+    ...(config.providerId ? { providerId: config.providerId } : {}),
+    format: config.format,
+  }
+  return adapter
 }

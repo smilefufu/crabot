@@ -27,6 +27,8 @@ export interface BufferedMessage {
   friend: Friend
 }
 
+export const OVERDUE_COALESCE_MS = 300
+
 interface SessionAttentionState {
   /** 当前巡检间隔（ms） */
   currentIntervalMs: number
@@ -36,6 +38,8 @@ interface SessionAttentionState {
   timer: ReturnType<typeof setTimeout> | undefined
   /** 上次 Agent 发言或巡检的时间戳（ms） */
   lastActionTime: number
+  /** 尚未通过 reportResult 结算的在飞 flush 次数 */
+  inFlightFlushes: number
 }
 
 export type FlushCallback = (sessionId: SessionId, messages: BufferedMessage[]) => Promise<void>
@@ -52,7 +56,7 @@ export class AttentionScheduler {
 
   /**
    * 接收一条群聊消息，加入缓冲队列。
-   * 不重置定时器——只在没有 pending timer 时按需调度。
+   * 不重置定时器——只在没有 pending timer 且无在飞 flush 时按需调度。
    */
   enqueue(
     sessionId: SessionId,
@@ -63,9 +67,14 @@ export class AttentionScheduler {
     const state = this.getOrCreateState(sessionId)
     state.buffer.push({ message, friend })
 
-    // @mention 或直接回复/引用 Crabot 自身发言 → 立即触发巡检
+    // @mention 或直接回复/引用 Crabot 自身发言 → 立即触发巡检（不受 inFlightFlushes 阻塞）
     if (message.features.is_mention_crab || options?.immediate) {
       this.flushNow(sessionId, state)
+      return
+    }
+
+    // 已有在飞巡检 → 保留在 buffer，等待 reportResult 结算后再调度下一轮
+    if (state.inFlightFlushes > 0) {
       return
     }
 
@@ -82,10 +91,14 @@ export class AttentionScheduler {
    * 报告本批处理结果，调整下次巡检间隔
    *
    * @param replied - Agent 是否产生了回复（direct_reply 或 create_task）
+   * @param settledFlushes - 本批结算对应的 flush 次数（默认为 1；SessionLane 合批时传入 batch.length）
    */
-  reportResult(sessionId: SessionId, replied: boolean): void {
+  reportResult(sessionId: SessionId, replied: boolean, settledFlushes = 1): void {
     const state = this.states.get(sessionId)
     if (!state) return
+
+    const decrement = Math.max(1, Math.trunc(settledFlushes))
+    state.inFlightFlushes = Math.max(0, state.inFlightFlushes - decrement)
 
     if (replied) {
       // Agent 回复了 → 注意力拉回，间隔重置到最小值
@@ -101,8 +114,8 @@ export class AttentionScheduler {
     // 更新 lastActionTime（巡检完成时刻）
     state.lastActionTime = Date.now()
 
-    // 如果 buffer 中还有消息（巡检期间又来了新消息），调度下一次巡检
-    if (state.buffer.length > 0) {
+    // 所有在飞巡检结算完且 buffer 中仍有消息时，调度下一次巡检
+    if (state.buffer.length > 0 && state.inFlightFlushes === 0) {
       this.scheduleCheck(sessionId, state)
     }
   }
@@ -147,6 +160,7 @@ export class AttentionScheduler {
         buffer: [],
         timer: undefined,
         lastActionTime: Date.now(),
+        inFlightFlushes: 0,
       }
       this.states.set(sessionId, state)
     }
@@ -154,15 +168,25 @@ export class AttentionScheduler {
   }
 
   /**
-   * 根据距上次 action 的时间差，决定立即巡检还是延迟巡检
+   * 根据距上次 action 的时间差，决定微批聚拢或延迟巡检
    */
   private scheduleCheck(sessionId: SessionId, state: SessionAttentionState): void {
+    if (state.timer !== undefined || state.buffer.length === 0 || state.inFlightFlushes > 0) {
+      return
+    }
     const elapsed = Date.now() - state.lastActionTime
     const remaining = state.currentIntervalMs - elapsed
 
     if (remaining <= 0) {
-      // 已超过巡检间隔 → 立即触发
-      this.flushNow(sessionId, state)
+      const coalesceMs = Math.min(OVERDUE_COALESCE_MS, Math.max(0, this.config.group_attention_min_ms))
+      if (coalesceMs <= 0) {
+        this.flushNow(sessionId, state)
+      } else {
+        // 已超过巡检间隔（如断线重连瞬间回放）：用微批聚拢定时器接住突发同步消息
+        state.timer = setTimeout(() => {
+          this.flush(sessionId)
+        }, coalesceMs)
+      }
     } else {
       // 未到巡检时间 → 设定定时器等待剩余时间
       state.timer = setTimeout(() => {
@@ -172,7 +196,7 @@ export class AttentionScheduler {
   }
 
   /**
-   * 立即触发巡检（@mention 或已超时）
+   * 立即触发巡检（@mention 或定时器到期）
    */
   private flushNow(sessionId: SessionId, state: SessionAttentionState): void {
     if (state.timer) {
@@ -195,11 +219,13 @@ export class AttentionScheduler {
     const messages = [...state.buffer]
     state.buffer = []
     state.timer = undefined
+    state.inFlightFlushes += 1
 
     // 异步调用回调，不阻塞
     this.flushCallback(sessionId, messages).catch((error) => {
       const msg = error instanceof Error ? error.message : String(error)
       console.error(`[AttentionScheduler] Flush error for session ${sessionId}: ${msg}`)
+      this.reportResult(sessionId, false, 1)
     })
   }
 }

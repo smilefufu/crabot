@@ -7947,9 +7947,24 @@ export class AdminModule extends ModuleBase {
     }))
   }
 
+  private writeProviderValidationError(res: ServerResponse, error: unknown): boolean {
+    if ((error as { code?: string } | null)?.code !== 'INVALID_MAX_CONCURRENCY') return false
+    sendJson(res, 400, {
+      code: 'INVALID_MAX_CONCURRENCY',
+      error: error instanceof Error ? error.message : 'Invalid max_concurrency',
+    })
+    return true
+  }
+
   private async handleCreateProviderApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await this.readJsonBody<CreateModelProviderParams>(req)
-    const provider = await this.modelProviderManager.createProvider(body)
+    let provider: ModelProvider
+    try {
+      provider = await this.modelProviderManager.createProvider(body)
+    } catch (error) {
+      if (this.writeProviderValidationError(res, error)) return
+      throw error
+    }
 
     this.publishAdminEvent('admin.model_provider_created', { provider })
 
@@ -7970,7 +7985,13 @@ export class AdminModule extends ModuleBase {
 
   private async handleUpdateProviderApi(req: IncomingMessage, res: ServerResponse, id: string): Promise<void> {
     const body = await this.readJsonBody<UpdateModelProviderParams>(req)
-    const provider = await this.modelProviderManager.updateProvider(id, body)
+    let provider: ModelProvider
+    try {
+      provider = await this.modelProviderManager.updateProvider(id, body)
+    } catch (error) {
+      if (this.writeProviderValidationError(res, error)) return
+      throw error
+    }
 
     this.publishAdminEvent('admin.model_provider_updated', { provider })
 
@@ -7999,7 +8020,13 @@ export class AdminModule extends ModuleBase {
 
   private async handleImportFromVendorApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await this.readJsonBody<ImportFromVendorParams>(req)
-    const result = await this.modelProviderManager.importFromVendor(body)
+    let result: Awaited<ReturnType<ModelProviderManager['importFromVendor']>>
+    try {
+      result = await this.modelProviderManager.importFromVendor(body)
+    } catch (error) {
+      if (this.writeProviderValidationError(res, error)) return
+      throw error
+    }
 
     // OAuth vendor：自动关联最近一次 OAuth 登录的 credential
     if (result.provider.auth_type === 'oauth' && this.lastOAuthResult) {
@@ -8042,7 +8069,13 @@ export class AdminModule extends ModuleBase {
 
   private async handleValidateDraftProviderApi(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await this.readJsonBody<CreateModelProviderParams>(req)
-    const result = await this.modelProviderManager.validateDraftProvider(body)
+    let result: Awaited<ReturnType<ModelProviderManager['validateDraftProvider']>>
+    try {
+      result = await this.modelProviderManager.validateDraftProvider(body)
+    } catch (error) {
+      if (this.writeProviderValidationError(res, error)) return
+      throw error
+    }
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify(result))
   }
@@ -10540,6 +10573,7 @@ export class AdminModule extends ModuleBase {
         auth_type: provider.auth_type ?? null,
         api_key: provider.api_key,
         oauth_credential: provider.oauth_credential ?? null,
+        max_concurrency: provider.max_concurrency ?? null,
         models: provider.models,
       }))
       .sort((left, right) => left.id.localeCompare(right.id))

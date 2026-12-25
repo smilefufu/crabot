@@ -126,13 +126,14 @@ interface Internals {
     registry: {
       routeHumanMessages: (...args: unknown[]) => Promise<unknown>
       routeAttentionFlush: (...args: unknown[]) => Promise<unknown>
+      getPendingReply: ManagerRegistry['getPendingReply']
       snapshotHumanInbound: ManagerRegistry['snapshotHumanInbound']
       dispose: ManagerRegistry['dispose']
     }
     harness: { spawnWorker: (p: Record<string, unknown>) => Promise<unknown> }
   }
   failLoudSentAt: Map<string, number>
-  llmRecoverySentAt: Map<string, number>
+  llmRecoveryNotifiedEpoch?: Map<string, number>
   knownSecrets: Set<string>
   sendManagerLlmRetry(key: string, event: Extract<import('../../src/engine/types.js').LiveProgressEvent, { type: 'llm_retry' }>): Promise<void>
   rpcClient: {
@@ -394,7 +395,7 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
         expect(results.filter((result) => result.episodeId !== '')).toHaveLength(1)
         expect(results[0]).toMatchObject({ outcome: 'completed', repliedToHuman: true })
         if (type === 'group') {
-          expect(report).toHaveBeenCalledWith('sess-1', true)
+          expect(report).toHaveBeenCalledWith('sess-1', true, expect.any(Number))
           expect(report.mock.calls.every(([, replied]) => replied)).toBe(true)
         }
       } finally {
@@ -418,18 +419,24 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
   // ==========================================================================
 
   describe('整批递给 manager（变异靶 M2）', () => {
-    it('连接恢复前30秒静默且不占用通知冷却，30秒后才简短提示', async () => {
+    it('无 PendingReplyObligation 时静默；存在时前30秒静默，30秒后发送简短提示', async () => {
       boot()
       const event = {
         type: 'llm_retry' as const, retryMode: 'connection_recovery' as const,
         turn: 1, attempt: 1, maxAttempts: Number.MAX_SAFE_INTEGER, source: 'stream' as const,
         elapsedMs: 5_000, error: 'TypeError: fetch failed → ECONNRESET',
       }
+      // 无待回复义务（例如普通后台群巡检/自省/定时任务）：即使 >30s 也绝不外发
+      await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, elapsedMs: 185_000 })
+      expect(rpcCalls.filter((call) => call.method === 'send_message')).toHaveLength(0)
+
+      ;(internals.managerStack.registry as unknown as { markPendingReply: (k: string) => void })
+        .markPendingReply('wechat::sess-1')
       for (const elapsedMs of [undefined, 0, 5_000, 29_999]) {
         await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, elapsedMs })
       }
       expect(rpcCalls.filter((call) => call.method === 'send_message')).toHaveLength(0)
-      expect(internals.llmRecoverySentAt.size).toBe(0)
+      expect(internals.llmRecoveryNotifiedEpoch?.size ?? 0).toBe(0)
       await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, elapsedMs: 30_000 })
       const sends = rpcCalls.filter((call) => call.method === 'send_message')
       expect(sends).toHaveLength(1)
@@ -439,9 +446,12 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       expect(internals.failLoudSentAt.size).toBe(0)
     })
 
-    it('连接恢复通知按当前会话投递、脱敏和冷却，投递失败不影响后续失败告知', async () => {
+    it('连接恢复通知按 pendingReply.epoch 单次封顶，新人类输入推进 epoch 后可再提示一次', async () => {
       boot()
       internals.knownSecrets.add('private-test-credential')
+      const registryInternal = internals.managerStack.registry as unknown as { markPendingReply: (k: string) => void }
+      registryInternal.markPendingReply('wechat::sess-1')
+      registryInternal.markPendingReply('wechat::other-session')
       const event = {
         type: 'llm_retry' as const, retryMode: 'connection_recovery' as const,
         turn: 1, attempt: 2, maxAttempts: Number.MAX_SAFE_INTEGER, source: 'stream' as const,
@@ -450,7 +460,7 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, retryMode: 'bounded_retry' })
       expect(rpcCalls.filter((call) => call.method === 'send_message')).toHaveLength(0)
       await internals.sendManagerLlmRetry('wechat::sess-1', event)
-      await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, attempt: 3 })
+      await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, attempt: 3, elapsedMs: 950_000 })
       let sends = rpcCalls.filter((call) => call.method === 'send_message')
       expect(sends).toHaveLength(1)
       expect(sends[0].params).toMatchObject({ session_id: 'sess-1', content: { text: '模型连接暂时不稳定，正在自动重试。' } })
@@ -458,7 +468,9 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
       expect(JSON.stringify(sends)).not.toContain('private-test-credential')
       expect(JSON.stringify(sends)).not.toContain(String(Number.MAX_SAFE_INTEGER))
       expect(internals.failLoudSentAt.size).toBe(0)
-      internals.llmRecoverySentAt.set('wechat::sess-1', Date.now() - 301_000)
+
+      // 同一 epoch 内超过 15 分钟也不再重复提醒；新直接人类输入推进 epoch 后才允许再提醒 1 次
+      registryInternal.markPendingReply('wechat::sess-1')
       await internals.sendManagerLlmRetry('wechat::sess-1', { ...event, attempt: 4 })
       sends = rpcCalls.filter((call) => call.method === 'send_message')
       expect(sends).toHaveLength(2)
@@ -842,6 +854,8 @@ describe('processDirectBatch —— 私聊 lane handler（cutover 后下游是 m
 
     it.each([5_000, 30_000])('连接恢复已用%s毫秒后最终失败，仍立即明确告知', async (elapsedMs) => {
       boot()
+      ;(internals.managerStack.registry as unknown as { markPendingReply: (k: string) => void })
+        .markPendingReply(MANAGER_KEY)
       await internals.sendManagerLlmRetry(MANAGER_KEY, {
         type: 'llm_retry', retryMode: 'connection_recovery', turn: 1,
         attempt: 1, maxAttempts: Number.MAX_SAFE_INTEGER, source: 'stream',

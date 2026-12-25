@@ -1312,6 +1312,8 @@ export interface ModelProvider {
   auth_type?: 'apikey' | 'oauth'
   /** OAuth 凭证（仅 auth_type=oauth 时存在） */
   oauth_credential?: OAuthCredential
+  /** 可选最大并发 LLM 请求数（正整数 1..64；缺省时 Agent 默认按 3 控制） */
+  max_concurrency?: number
   models: ModelInfo[]
   status: ProviderStatus
   last_validated_at?: string
@@ -1445,6 +1447,8 @@ export interface LLMConnectionInfo extends ModelConnectionInfo {
   thinking_level?: 'off' | 'low' | 'medium' | 'high'
   /** 自定义思考参数原样透传值；字符串 → 枚举型参数，数字 → budget 型参数。与 thinking_level 互斥 */
   thinking_custom?: string | number
+  /** 该供应商允许的最大并发 LLM 请求数（可选，正整数 1..64；缺省时 Agent 默认按 3 控制） */
+  max_concurrency?: number
 }
 
 // Model Provider API 参数类型
@@ -1457,6 +1461,7 @@ export interface CreateModelProviderParams {
   api_key: string
   preset_vendor?: string
   auth_type?: 'apikey' | 'oauth'
+  max_concurrency?: number
   models: ModelInfo[]
 }
 
@@ -1464,6 +1469,7 @@ export interface UpdateModelProviderParams {
   name?: string
   endpoint?: string
   api_key?: string
+  max_concurrency?: number | null
   models?: ModelInfo[]
   status?: ProviderStatus
 }
@@ -1473,6 +1479,8 @@ export interface ImportFromVendorParams {
   api_key: string
   /** 覆盖预置 vendor 的 endpoint（用于非本地部署，如远程 Ollama） */
   endpoint?: string
+  /** 可选最大并发 LLM 请求数（正整数 1..64） */
+  max_concurrency?: number
 }
 
 export interface ImportFromVendorResult {

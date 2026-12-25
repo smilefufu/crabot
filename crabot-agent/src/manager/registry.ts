@@ -1087,6 +1087,10 @@ export class ManagerRegistry {
     await this.delegationReviews.waitForPending(key)
   }
 
+  getPendingReply(key: ManagerKey): PendingReplyObligation | undefined {
+    return this.pendingReplies.get(key)
+  }
+
   private markPendingReply(key: ManagerKey, inputs?: ReadonlyArray<PendingReplyInputSummary>): void {
     const existing = this.pendingReplies.get(key)
     const epoch = ++this.nextPendingReplyEpoch
