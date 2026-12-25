@@ -256,6 +256,7 @@ export interface BootstrapDeps {
   readonly memoryServerFor: (ctx: MemoryTaskContext) => McpServer
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
+  readonly getUsageSummary?: import('./tools/crabot-info.js').CrabotInfoToolsDeps['getUsageSummary']
   readonly getMcpLiveStatuses?: () => ReadonlyArray<import('crabot-shared').McpServerLiveStatus>
   readonly syncRuntimeConfig?: () => Promise<void>
   /** 返回当前已连接、供 Manager 按 episode 权限过滤的外部 MCP 工具定义。 */
@@ -1252,6 +1253,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
         memoryServer: deps.memoryServerFor(memoryContext),
         callAdmin: deps.callAdmin,
         getRuntimeConfigSummary: deps.getRuntimeConfigSummary,
+        ...(deps.getUsageSummary ? { getUsageSummary: deps.getUsageSummary } : {}),
         profile,
         faceState,
         candidatePermissions: managerPermissions ?? undefined,

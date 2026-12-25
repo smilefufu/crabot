@@ -27,7 +27,8 @@
     "title": "Activity & Runs",
     "tabsAria": "Activity & Runs views",
     "tabManagers": "Sessions",
-    "tabWorkers": "Workers"
+    "tabWorkers": "Workers",
+    "tabUsage": "Usage & Persona"
   },
   "managers": {
     "unavailable": "Session list is temporarily unavailable. Please try again later.",
@@ -752,6 +753,103 @@
       "deleteFailed": "Failed to delete",
       "triggered": "Triggered; CRABOT is processing it",
       "triggerFailed": "Failed to trigger"
+    }
+  },
+  "usage": {
+    "sectionAria": "Harness Model Usage & Persona",
+    "presetsAria": "Time range presets",
+    "startDateAria": "Custom start date",
+    "endDateAria": "Custom end date",
+    "unavailable": "Usage & persona data is unavailable: {{error}}",
+    "empty": "No model calls through the Harness in the selected time window.",
+    "badgeExact": "100% Provider Exact",
+    "badgeDualTrack": "Dual-Track (Exact + Local Est.)",
+    "precisionExactNote": "All tokens come from native usage metrics reported directly by model providers.",
+    "precisionDualTrackNote": "Provider exact {{exact}} · Local estimated {{estimated}} for calls without usage ({{ratio}} exact coverage). Call counts, tool calls, and active days are 100% exact.",
+    "selfCognitionHint": "Connected to CRABOT self-cognition (inspect_crabot view=usage): ask in Chat to schedule daily/weekly usage digests or generate an interactive Wrapped report anytime.",
+    "presets": {
+      "today": "Today",
+      "7d": "Last 7d",
+      "30d": "Last 30d",
+      "year": "This Year",
+      "all": "All Time"
+    },
+    "kpi": {
+      "totalTokens": "Total Harness Tokens",
+      "tokenBreakdown": "Uncached in {{input}} · Cache hit {{cached}} · Out {{output}}",
+      "cacheHitRate": "Cache Hit Rate",
+      "cacheSub": "Cache read {{read}} · Cache write {{write}}",
+      "calls": "Model Calls",
+      "callsSub": "{{tools}} tool invocations",
+      "activeDays": "Active Days",
+      "streakSub": "Longest streak {{longest}}d · Current {{current}}d"
+    },
+    "persona": {
+      "cardTitle": "Harness Collaboration Persona",
+      "cardSubtitle": "Derived from active rhythm, worker delegation, and prompt cache efficiency",
+      "peakWindow": "Peak Active Window",
+      "delegation": "Worker Delegation Share",
+      "avgPerCall": "Context & Tool Density",
+      "avgPerCallValue": "{{tokens}} / call · {{density}} tools",
+      "primaryModel": "Primary Model",
+      "rhythmSlots": {
+        "late_night": "Late-Night Deep Focus",
+        "morning": "Morning Builder",
+        "afternoon": "Afternoon Powerhouse",
+        "evening": "Evening Immersion"
+      },
+      "archetypes": {
+        "commander": {
+          "title": "Orchestrator Commander",
+          "desc": "Delegates heavy execution across Harness workers while keeping high-level planning and review crisp."
+        },
+        "architect": {
+          "title": "Systems Architect",
+          "desc": "Combines high prompt-cache reuse with multi-model and tool-driven engineering workflows."
+        },
+        "night_owl": {
+          "title": "Midnight Hacker",
+          "desc": "Concentrates deep reasoning and intensive tool runs during quiet late-night hours."
+        },
+        "sprinter": {
+          "title": "Rapid-Loop Sprinter",
+          "desc": "Drives fast iterative turns with dense tool execution and tight verification loops."
+        },
+        "deep_thinker": {
+          "title": "Deep-Context Strategist",
+          "desc": "Packs rich context into each turn, prioritizing thorough synthesis before execution."
+        },
+        "explorer": {
+          "title": "Versatile Explorer",
+          "desc": "Balances direct conversation and delegated execution across diverse workflows."
+        }
+      }
+    },
+    "charts": {
+      "dailyTitle": "Daily Token Trend",
+      "dailySubtitle": "Showing up to {{count}} days (amber indicates estimated fallback)",
+      "hourlyTitle": "24-Hour Active Rhythm"
+    },
+    "tables": {
+      "modelsTitle": "Model Token Breakdown",
+      "actorsTitle": "Harness Role Division",
+      "colModel": "Model / Provider",
+      "colActor": "Harness Role",
+      "colCalls": "Calls",
+      "colTools": "Tool Calls",
+      "colTokens": "Tokens (Share)",
+      "colPrecision": "Accounting",
+      "exactTag": "Exact",
+      "estimatedTag": "Est.",
+      "mixedTag": "Exact+Est."
+    },
+    "actors": {
+      "manager": "Manager Session",
+      "builtin_worker": "Built-in Worker",
+      "subagent": "Subagent",
+      "claude_code_worker": "Claude Code Worker",
+      "codex_worker": "Codex Worker",
+      "system": "System Helper"
     }
   }
 }

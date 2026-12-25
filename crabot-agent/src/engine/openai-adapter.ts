@@ -236,6 +236,7 @@ function flushTaggedThinking(state: TaggedThinkingState): TaggedThinkingOutput {
 
 export class OpenAIAdapter implements LLMAdapter {
   private config: LLMAdapterConfig
+  private omitStreamOptions = false
 
   constructor(config: LLMAdapterConfig, private readonly format: 'openai' | 'gemini' = 'openai') {
     this.config = config
@@ -262,7 +263,7 @@ export class OpenAIAdapter implements LLMAdapter {
       ...(params.maxTokens !== undefined ? { max_tokens: params.maxTokens } : {}),
       messages: [{ role: 'system', content: params.systemPrompt }, ...messages],
       stream: true,
-      stream_options: { include_usage: true },
+      ...(!this.omitStreamOptions ? { stream_options: { include_usage: true } } : {}),
     }
 
     if (this.format === 'openai') {
@@ -278,7 +279,7 @@ export class OpenAIAdapter implements LLMAdapter {
       body.tools = tools
     }
 
-    const response = await fetchLlm(`${this.config.endpoint}/chat/completions`, {
+    let response = await fetchLlm(`${this.config.endpoint}/chat/completions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -290,8 +291,31 @@ export class OpenAIAdapter implements LLMAdapter {
 
     if (!response.ok) {
       const errorText = await response.text()
-      const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-      throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
+      if (
+        response.status === 400 &&
+        !this.omitStreamOptions &&
+        /stream_options|include_usage/i.test(errorText)
+      ) {
+        this.omitStreamOptions = true
+        delete body.stream_options
+        response = await fetchLlm(`${this.config.endpoint}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${this.config.apikey}`,
+          },
+          body: JSON.stringify(body),
+          signal: params.signal,
+        })
+        if (!response.ok) {
+          const retryErrorText = await response.text()
+          const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
+          throw new HttpResponseError(response.status, retryErrorText, 'openai-adapter', retryAfter)
+        }
+      } else {
+        const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
+        throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
+      }
     }
 
     if (!response.body) {

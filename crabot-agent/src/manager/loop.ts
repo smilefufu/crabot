@@ -2275,11 +2275,31 @@ export class ManagerLoop {
 
   private observeAdapter(episodeId: string, adapter: LLMAdapter, purpose: 'inference' | 'compaction' | 'delegation_review'): LLMAdapter {
     const writer = this.deps.traceWriter
-    if (!writer) return adapter
-    const mode = this.currentToolFaceState?.mode ?? 'progressive'
     const profile = managerToolProfileForWake(this.effectiveWakeForCurrentEpisode())
+    const effectivePurpose: import('../core/usage-context.js').HarnessCallPurpose =
+      purpose === 'inference' && profile === 'daily_reflection' ? 'daily_reflection' : purpose
+    const usageScope: import('../core/usage-context.js').UsageExecutionScope | undefined = adapter.usageScope
+      ? {
+          ...adapter.usageScope,
+          actorKind: 'manager',
+          purpose: effectivePurpose,
+          managerKey: this.deps.key,
+        }
+      : undefined
+    if (!writer) {
+      return usageScope
+        ? {
+            traceIdentity: adapter.traceIdentity,
+            usageScope,
+            stream: (params) => adapter.stream(params),
+            updateConfig: (config) => adapter.updateConfig(config),
+          }
+        : adapter
+    }
+    const mode = this.currentToolFaceState?.mode ?? 'progressive'
     return {
       traceIdentity: adapter.traceIdentity,
+      ...(usageScope ? { usageScope } : {}),
       stream: (params) => adapter.stream(params),
       updateConfig: (config) => adapter.updateConfig(config),
       onRequestLifecycle: (event: LLMRequestEvent) => {

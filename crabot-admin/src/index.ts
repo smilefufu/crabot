@@ -3262,6 +3262,10 @@ export class AdminModule extends ModuleBase {
       }
 
       // Manager 只读代理（protocol-agent-v3 §8.4/§10.3，P6-A）。子路径先于 :managerKey 匹配。
+      if (pathname === '/api/agent/usage' && req.method === 'GET') {
+        await this.handleGetHarnessUsageApi(req, res, url)
+        return
+      }
       if (pathname === '/api/agent/managers' && req.method === 'GET') {
         await this.handleListManagersApi(req, res, url)
         return
@@ -12328,6 +12332,48 @@ export class AdminModule extends ModuleBase {
   // ============================================================================
 
   /** §10.3 `GET /api/agent/workers` → `list_workers_admin`（§8.3）。 */
+  private async handleGetHarnessUsageApi(
+    _req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+  ): Promise<void> {
+    const rawPeriod = url.searchParams.get('period') ?? undefined
+    const validPeriods = new Set(['today', '7d', '30d', 'year', 'all', 'custom'])
+    const period = rawPeriod && validPeriods.has(rawPeriod) ? rawPeriod : undefined
+    const start = url.searchParams.get('start')?.trim() || undefined
+    const end = url.searchParams.get('end')?.trim() || undefined
+
+    await this.proxyAgentRpc<
+      { period?: string; start?: string; end?: string },
+      {
+        by_model?: Array<{ provider_id?: string; [key: string]: unknown }>
+        [key: string]: unknown
+      }
+    >(
+      res,
+      'get_harness_usage_admin',
+      {
+        ...(period ? { period } : {}),
+        ...(start ? { start } : {}),
+        ...(end ? { end } : {}),
+      },
+      undefined,
+      (result) => ({
+        ...result,
+        ...(Array.isArray(result.by_model)
+          ? {
+              by_model: result.by_model.map((row) => {
+                const providerName = row.provider_id
+                  ? this.modelProviderManager.getProvider(row.provider_id)?.name
+                  : undefined
+                return providerName ? { ...row, provider_name: providerName } : row
+              }),
+            }
+          : {}),
+      }),
+    )
+  }
+
   /** §8.4/§10.3：GET /api/agent/managers —— exact Agent `list_managers_admin` 透传。 */
   private async handleListManagersApi(
     req: IncomingMessage,

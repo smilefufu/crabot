@@ -26,6 +26,10 @@ export function getAgentTraceDir(): string {
   return path.join(getAgentDataDir(), 'traces')
 }
 
+export function getAgentUsageLedgerDir(): string {
+  return path.join(getAgentDataDir(), 'usage-ledger')
+}
+
 export function getAdminDataDir(): string {
   return path.resolve(getAgentDataDir(), '..', 'admin')
 }

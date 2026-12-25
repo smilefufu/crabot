@@ -27,7 +27,8 @@
     "title": "运行记录",
     "tabsAria": "运行记录视图",
     "tabManagers": "会话",
-    "tabWorkers": "执行器"
+    "tabWorkers": "执行器",
+    "tabUsage": "用量与画像"
   },
   "managers": {
     "unavailable": "会话列表暂不可用，请稍后重试。",
@@ -752,6 +753,103 @@
       "deleteFailed": "删除失败",
       "triggered": "已触发，CRABOT 正在处理",
       "triggerFailed": "触发失败"
+    }
+  },
+  "usage": {
+    "sectionAria": "Harness 模型用量与协作画像",
+    "presetsAria": "时间范围预设",
+    "startDateAria": "自定义起始日期",
+    "endDateAria": "自定义结束日期",
+    "unavailable": "用量与画像数据暂不可用：{{error}}",
+    "empty": "当前选定时间段内暂无通过 Harness 调用的模型记录。",
+    "badgeExact": "100% 原生精确计量",
+    "badgeDualTrack": "双轨计量（精确 + 本地估算）",
+    "precisionExactNote": "全部 Token 均来自模型服务商 API 原生返回的精确 usage 字段。",
+    "precisionDualTrackNote": "接口精确返回 {{exact}} · 未返回 usage 本地估算 {{estimated}}（精确覆盖率 {{ratio}}）。调用轮次、工具数与活跃天数均为 100% 精确。",
+    "selfCognitionHint": "此统计已接入 CRABOT 自我认知（inspect_crabot view=usage）：可在聊天中要求每天/每周定时推送简报，或随时让它生成交互式年度/阶段 Wrapped 视觉报告。",
+    "presets": {
+      "today": "今日",
+      "7d": "近 7 天",
+      "30d": "近 30 天",
+      "year": "今年",
+      "all": "全部"
+    },
+    "kpi": {
+      "totalTokens": "Harness 总 Token",
+      "tokenBreakdown": "未缓存输入 {{input}} · 缓存命中 {{cached}} · 输出 {{output}}",
+      "cacheHitRate": "缓存命中率",
+      "cacheSub": "命中读取 {{read}} · 缓存写入 {{write}}",
+      "calls": "模型调用轮次",
+      "callsSub": "驱动工具调用 {{tools}} 次",
+      "activeDays": "活跃协作天数",
+      "streakSub": "最长连续 {{longest}} 天 · 当前连续 {{current}} 天"
+    },
+    "persona": {
+      "cardTitle": "Harness 协作画像",
+      "cardSubtitle": "基于实际调用节律、执行器委托与上下文复用推导",
+      "peakWindow": "峰值协作时段",
+      "delegation": "执行器委托占比",
+      "avgPerCall": "单轮上下文与工具密度",
+      "avgPerCallValue": "{{tokens}} / 轮 · {{density}} 工具",
+      "primaryModel": "主力模型",
+      "rhythmSlots": {
+        "late_night": "深夜极客时段",
+        "morning": "晨间专注时段",
+        "afternoon": "午后主力时段",
+        "evening": "晚间沉浸时段"
+      },
+      "archetypes": {
+        "commander": {
+          "title": "指挥官型协作者",
+          "desc": "善用主控拆解目标并将重头工作委托给执行器并行推进，主控聚焦决策与验收。"
+        },
+        "architect": {
+          "title": "系统架构师型",
+          "desc": "高上下文缓存复用与多模型/多工具协同并重，节奏稳健且注重工程连续性。"
+        },
+        "night_owl": {
+          "title": "深夜沉浸极客",
+          "desc": "大量高密度推理与工具执行集中在深夜静谧时段，擅长长链路深度攻坚。"
+        },
+        "sprinter": {
+          "title": "高频敏捷冲刺者",
+          "desc": "单日高频交互与密集工具调用交替推进，反馈闭环极快。"
+        },
+        "deep_thinker": {
+          "title": "长上下文推演者",
+          "desc": "单次调用承载深厚上下文与复杂背景，偏好深思熟虑后再落子执行。"
+        },
+        "explorer": {
+          "title": "全能探索协作者",
+          "desc": "对话沟通与工具执行均衡分布，灵活切换不同场景与能力模块。"
+        }
+      }
+    },
+    "charts": {
+      "dailyTitle": "按天 Token 趋势",
+      "dailySubtitle": "展示最近 {{count}} 天（橙色段为估算补齐）",
+      "hourlyTitle": "24 小时活跃节律"
+    },
+    "tables": {
+      "modelsTitle": "模型消耗排行",
+      "actorsTitle": "Harness 角色分工",
+      "colModel": "模型 / 服务商",
+      "colActor": "Harness 角色",
+      "colCalls": "调用数",
+      "colTools": "工具调用",
+      "colTokens": "Token（占比）",
+      "colPrecision": "计量口径",
+      "exactTag": "精确",
+      "estimatedTag": "估算",
+      "mixedTag": "精确+估算"
+    },
+    "actors": {
+      "manager": "主控会话（Manager）",
+      "builtin_worker": "内置执行器（Builtin Worker）",
+      "subagent": "专长子助手（Subagent）",
+      "claude_code_worker": "Claude Code 执行器",
+      "codex_worker": "Codex 执行器",
+      "system": "系统辅助调用"
     }
   }
 }
