@@ -42,12 +42,22 @@ class WechatConfigStub {
         throw new RpcError('INVALID_PARAMS', 'only_respond_to_mentions must be boolean')
       }
     }
+    let requiresRestart = false
     if (next.credentials && typeof next.credentials === 'object') {
-      if (typeof next.credentials.connector_url === 'string') {
-        this.connectorUrl = next.credentials.connector_url
+      if (typeof next.credentials.connector_url === 'string' && next.credentials.connector_url.length > 0) {
+        const cleaned = next.credentials.connector_url.replace(/\/puppet-events\/?$/, '').replace(/\/+$/, '')
+        if (cleaned !== this.connectorUrl) {
+          this.connectorUrl = cleaned
+          requiresRestart = true
+        }
       }
-      if (typeof next.credentials.api_key === 'string' && next.credentials.api_key !== '***') {
+      if (
+        typeof next.credentials.api_key === 'string' &&
+        next.credentials.api_key.length > 0 &&
+        next.credentials.api_key !== '***'
+      ) {
         this.apiKey = next.credentials.api_key
+        requiresRestart = true
       }
     }
     return {
@@ -55,7 +65,7 @@ class WechatConfigStub {
       env_updates: {
         WECHAT_ONLY_RESPOND_TO_MENTIONS: String(this.onlyRespondToMentions),
       },
-      requires_restart: false,
+      requires_restart: requiresRestart,
     }
   }
 }
@@ -156,5 +166,75 @@ describe('WeChat runtime configuration survives module restart', () => {
     expect(write).toHaveBeenCalledTimes(2)
     await boot()
     expect((await manager.getConfig('wechat-test')).config.group.only_respond_to_mentions).toBe(true)
+  })
+
+  it('persists updated connector_url and api_key across restart for both full-form and credentials-only updates', async () => {
+    const current = (await manager.getConfig('wechat-test')).config
+    const fullFormResult = await manager.updateConfig({
+      instance_id: 'wechat-test',
+      config: {
+        ...current,
+        credentials: { ...current.credentials, connector_url: 'http://127.0.0.1:3001/' },
+      },
+    })
+    expect(fullFormResult.requires_restart).toBe(true)
+    expect(await manager.loadLocalConfig('wechat-test')).toEqual({
+      WECHAT_CONNECTOR_URL: 'http://127.0.0.1:3001',
+      WECHAT_API_KEY: 'wct-test',
+      UNRELATED: 'keep',
+      WECHAT_ONLY_RESPOND_TO_MENTIONS: 'false',
+    })
+    await boot()
+    expect((await manager.getConfig('wechat-test')).config.credentials.connector_url).toBe('http://127.0.0.1:3001')
+    expect(channel.apiKey).toBe('wct-test')
+
+    await manager.updateConfig({
+      instance_id: 'wechat-test',
+      config: {
+        credentials: { connector_url: 'http://127.0.0.1:3002', api_key: 'wct-rotated' },
+      },
+    })
+    expect(await manager.loadLocalConfig('wechat-test')).toEqual({
+      WECHAT_CONNECTOR_URL: 'http://127.0.0.1:3002',
+      WECHAT_API_KEY: 'wct-rotated',
+      UNRELATED: 'keep',
+      WECHAT_ONLY_RESPOND_TO_MENTIONS: 'false',
+    })
+    await boot()
+    expect(channel.connectorUrl).toBe('http://127.0.0.1:3002')
+    expect(channel.apiKey).toBe('wct-rotated')
+  })
+
+  it('preserves existing api_key when runtime update sends an empty password string', async () => {
+    await manager.updateConfig({
+      instance_id: 'wechat-test',
+      config: {
+        credentials: { connector_url: 'http://127.0.0.1:3001', api_key: '' },
+      },
+    })
+    expect(await manager.loadLocalConfig('wechat-test')).toEqual({
+      WECHAT_CONNECTOR_URL: 'http://127.0.0.1:3001',
+      WECHAT_API_KEY: 'wct-test',
+      WECHAT_ONLY_RESPOND_TO_MENTIONS: 'false',
+      UNRELATED: 'keep',
+    })
+  })
+
+  it('rejects malformed non-boolean group response from WeChat without persisting partial changes', async () => {
+    vi.spyOn((manager as any).rpcClient, 'call').mockResolvedValueOnce({
+      config: {
+        credentials: { connector_url: 'http://127.0.0.1:3001', api_key: '***' },
+        group: { only_respond_to_mentions: 'invalid' },
+      },
+      requires_restart: true,
+    })
+    await expect(manager.updateConfig({
+      instance_id: 'wechat-test',
+      config: {
+        credentials: { connector_url: 'http://127.0.0.1:3001' },
+        group: { only_respond_to_mentions: true },
+      },
+    })).rejects.toThrow('WeChat returned an invalid group configuration')
+    expect((await manager.loadLocalConfig('wechat-test'))?.WECHAT_CONNECTOR_URL).toBe('http://127.0.0.1:1')
   })
 })

@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { signRegistryPayload } from '../tests/helpers/signed-registry.js'
+import { installTestChannel } from '../tests/helpers/installed-channel.js'
 import { RpcCallError, RpcError } from 'crabot-shared'
 import { ChannelManager, DEFAULT_STOP_TIMEOUT_MS, type ChannelManagerOptions } from './channel-manager.js'
 import { CHANNEL_NPM_REGISTRY, ChannelPackageStore } from './channel-package.js'
@@ -740,6 +741,76 @@ config_schema:
       config: { credentials: { as_token: 'rotated-secret' } },
     })
     expect((await manager.loadLocalConfig('tg-1'))?.TELEGRAM_BOT_TOKEN).toBe('rotated-secret')
+
+    await manager.updateConfig({
+      instance_id: 'tg-1',
+      config: { credentials: { as_token: '' } },
+    })
+    expect((await manager.loadLocalConfig('tg-1'))?.TELEGRAM_BOT_TOKEN).toBe('rotated-secret')
+  })
+
+  it('persists runtime updates for legacy channel-telegram manifest without x-runtime-path', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'channel-legacy-telegram-config-'))
+    roots.push(root)
+    let botToken = 'tg-initial-secret'
+    let markdownFormat = 'auto'
+    const mm = createSimulatedMm()
+    mm.rpc.resolve = vi.fn(async (query: any) => [{ module_id: query.module_id, port: 19902 }])
+    mm.rpc.call = vi.fn(async (_port: number, method: string, params: any) => {
+      if (method === 'update_config') {
+        let requiresRestart = false
+        const incoming = params.config ?? {}
+        if (typeof incoming.credentials?.bot_token === 'string' && incoming.credentials.bot_token.length > 0 && incoming.credentials.bot_token !== '***') {
+          botToken = incoming.credentials.bot_token
+          requiresRestart = true
+        }
+        if (typeof incoming.markdown_format === 'string' && incoming.markdown_format) {
+          markdownFormat = incoming.markdown_format
+        }
+        return {
+          config: { platform: 'telegram', credentials: { bot_token: '***' }, markdown_format: markdownFormat },
+          requires_restart: requiresRestart,
+        }
+      }
+      return {}
+    })
+
+    await installTestChannel(root, 'telegram')
+    const manager = new ChannelManager(root, mm.rpc as any)
+    await manager.initialize()
+    await manager.createInstance({
+      implementation_id: 'channel-telegram',
+      name: 'tg-legacy',
+      auto_start: false,
+      env: { TELEGRAM_BOT_TOKEN: botToken, TELEGRAM_MARKDOWN_FORMAT: markdownFormat },
+    })
+
+    await manager.updateConfig({
+      instance_id: 'tg-legacy',
+      config: { credentials: { bot_token: '***' }, markdown_format: 'on' },
+    })
+    expect(await manager.loadLocalConfig('tg-legacy')).toEqual({
+      TELEGRAM_BOT_TOKEN: 'tg-initial-secret',
+      TELEGRAM_MARKDOWN_FORMAT: 'on',
+    })
+
+    await manager.updateConfig({
+      instance_id: 'tg-legacy',
+      config: { credentials: { bot_token: '' }, markdown_format: 'off' },
+    })
+    expect(await manager.loadLocalConfig('tg-legacy')).toEqual({
+      TELEGRAM_BOT_TOKEN: 'tg-initial-secret',
+      TELEGRAM_MARKDOWN_FORMAT: 'off',
+    })
+
+    await manager.updateConfig({
+      instance_id: 'tg-legacy',
+      config: { credentials: { bot_token: 'tg-rotated-secret' }, markdown_format: 'off' },
+    })
+    expect(await manager.loadLocalConfig('tg-legacy')).toEqual({
+      TELEGRAM_BOT_TOKEN: 'tg-rotated-secret',
+      TELEGRAM_MARKDOWN_FORMAT: 'off',
+    })
   })
 
   it('respects cooldown caching for force=false catalog refresh and update checks, invalidates on mutation, and never caches total offline errors', async () => {

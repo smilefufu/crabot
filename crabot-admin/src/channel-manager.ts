@@ -1050,6 +1050,13 @@ export class ChannelManager {
     return update
   }
 
+  private static readonly LEGACY_RUNTIME_PATH_FALLBACKS: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+    'channel-telegram': {
+      TELEGRAM_BOT_TOKEN: 'credentials.bot_token',
+      TELEGRAM_MARKDOWN_FORMAT: 'markdown_format',
+    },
+  }
+
   private async syncRuntimeConfigToLocal(
     instance: ChannelInstance,
     params: UpdateChannelConfigParams,
@@ -1066,12 +1073,15 @@ export class ChannelManager {
     for (const [envKey, rawProp] of Object.entries(properties)) {
       if (!rawProp || typeof rawProp !== 'object') continue
       const prop = rawProp as { 'x-runtime-path'?: unknown; format?: unknown }
-      const runtimePath = prop['x-runtime-path']
-      if (typeof runtimePath !== 'string' || !runtimePath.trim()) continue
+      const rawRuntimePath = prop['x-runtime-path']
+      const runtimePath = typeof rawRuntimePath === 'string' && rawRuntimePath.trim()
+        ? rawRuntimePath.trim()
+        : ChannelManager.LEGACY_RUNTIME_PATH_FALLBACKS[instance.implementation_id]?.[envKey]
+      if (!runtimePath) continue
 
       if (prop.format === 'password') {
         const raw = getNestedProperty(params.config, runtimePath)
-        if (typeof raw === 'string' && raw !== '***' && local[envKey] !== raw) {
+        if (typeof raw === 'string' && raw.length > 0 && raw !== '***' && local[envKey] !== raw) {
           local[envKey] = raw
           changed = true
         }
@@ -1109,13 +1119,14 @@ export class ChannelManager {
       { config: params.config },
       'admin'
     )
-    if (instance.implementation_id === 'channel-wechat' && params.config.group?.only_respond_to_mentions !== undefined) {
-      const value = result.config.group?.only_respond_to_mentions
-      if (typeof value !== 'boolean') throw new Error('WeChat returned an invalid group configuration')
-      const local = (await this.loadLocalConfig(params.instance_id)) ?? {}
-      local.WECHAT_ONLY_RESPOND_TO_MENTIONS = String(value)
-      await this.saveLocalConfig(params.instance_id, local)
-    } else if (instance.implementation_id === 'channel-slack') {
+    if (
+      instance.implementation_id === 'channel-wechat' &&
+      params.config.group?.only_respond_to_mentions !== undefined &&
+      typeof result.config.group?.only_respond_to_mentions !== 'boolean'
+    ) {
+      throw new Error('WeChat returned an invalid group configuration')
+    }
+    if (instance.implementation_id === 'channel-slack') {
       // Slack persists before applying; keep Admin's stopped-instance form and restart env in sync.
       const local = (await this.loadLocalConfig(params.instance_id)) ?? {}
       if (!result.config.group || !result.config.cache) throw new Error('Slack returned incomplete persisted config')
@@ -1127,7 +1138,7 @@ export class ChannelManager {
         if (value && value !== '***') local[env] = value
       }
       await this.saveLocalConfig(params.instance_id, local)
-    } else if (instance.implementation_id !== 'channel-wechat') {
+    } else {
       await this.syncRuntimeConfigToLocal(instance, params, result.config)
     }
     return result
