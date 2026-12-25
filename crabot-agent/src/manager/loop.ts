@@ -1019,10 +1019,25 @@ export class ManagerLoop {
           .map((message, index) => ({ message, index }))
           .filter(({ message }) => !this.knownCommittedHumanIds.has(message.platform_message_id))
       : []
+    const hasAdminChatCorrelation = (envelope.correlation?.admin_chat_request_ids?.length ?? 0) > 0
     for (const id of envelope.correlation?.admin_chat_request_ids ?? []) {
       if (!this.adminChatClaims.has(id)) this.adminChatClaims.set(id, 'unclaimed')
     }
-    if (newEntries.length === 0) return
+    if (newEntries.length === 0) {
+      if (onEpisodeSettled) {
+        if (hasAdminChatCorrelation) {
+          this.currentEpisodeSettleHooks.push(onEpisodeSettled)
+        } else {
+          this.currentEpisodeSettleHooks.push((settled) => onEpisodeSettled({
+            ...settled,
+            outcome: 'completed',
+            llmFailure: undefined,
+            error: undefined,
+          }))
+        }
+      }
+      return
+    }
     const newMessages = newEntries.map(({ message }) => message)
     if (this.hasDirectHumanInput(envelope.wake, newMessages)) {
       this.episodeHasDirectHumanInput = true

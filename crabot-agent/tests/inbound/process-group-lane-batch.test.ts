@@ -860,5 +860,70 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
       await p
       expect(returned).toBe(true)
     })
+
+    it('active episode 收到整批重复消息去重早退后不泄漏 inFlightFlushes，后续普通群消息仍能被调度', async () => {
+      boot({ attentionMinMs: 30, attentionMaxMs: 200 })
+
+      let releaseEpisode1: () => void = () => {}
+      const episode1Gate = new Promise<void>((resolve) => {
+        releaseEpisode1 = resolve
+      })
+      let episode1Entered: () => void = () => {}
+      const episode1EnteredPromise = new Promise<void>((resolve) => {
+        episode1Entered = resolve
+      })
+
+      const inner = hoisted.managerAdapter as { stream: (p: unknown) => AsyncGenerator<unknown> }
+      let streamCalls = 0
+      hoisted.managerAdapter = {
+        async *stream(params: unknown) {
+          streamCalls += 1
+          if (streamCalls === 1) {
+            episode1Entered()
+            await episode1Gate
+          }
+          yield* inner.stream(params)
+        },
+        updateConfig: () => {},
+      }
+
+      // 1. 触发 episode 1 并暂停在流式请求中途（g-dup-1 已进入 knownCommittedHumanIds）
+      await internals.onEvent(authorizedEvent({
+        message: gmsg({ id: 'g-dup-1', mention: true, text: '@小蟹 在吗' }),
+        friend: makeFriend('f-1'),
+        crab_display_name: '小蟹',
+        crab_self_handle: '@crabot_wx',
+      }))
+      await episode1EnteredPromise
+
+      // 2. 重连回放完全相同的已提交消息 -> 命中 enqueueHumanWakeDuringActiveEpisode 去重早退
+      await internals.onEvent(authorizedEvent({
+        message: gmsg({ id: 'g-dup-1', mention: true, text: '@小蟹 在吗' }),
+        friend: makeFriend('f-1'),
+        crab_display_name: '小蟹',
+        crab_self_handle: '@crabot_wx',
+      }))
+      await vi.waitFor(() => expect(inflight.length).toBeGreaterThanOrEqual(2))
+      await inflight[1]
+
+      // 3. 放行 episode 1，所有在飞 flush 应全部归零
+      releaseEpisode1()
+      await settleGroupLane()
+
+      // 4. 新普通群消息（非 @mention）必须能被 AttentionScheduler 正常定时调度，不能永久卡死在 buffer
+      await internals.onEvent(authorizedEvent({
+        message: gmsg({ id: 'g-after-dedup', mention: false, text: '去重后的普通群消息' }),
+        friend: makeFriend('f-1'),
+        crab_display_name: '小蟹',
+        crab_self_handle: '@crabot_wx',
+      }))
+
+      await vi.waitFor(() => {
+        expect(internals.attentionScheduler.getBufferSize(GROUP_SESSION)).toBe(0)
+        expect(script.streams.some((s) => JSON.stringify(s.messages).includes('去重后的普通群消息'))).toBe(true)
+      }, { timeout: 2000 })
+      await settleGroupLane()
+      internals.attentionScheduler.stopAll()
+    })
   })
 })

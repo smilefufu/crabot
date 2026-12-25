@@ -3024,7 +3024,7 @@ export class UnifiedAgent extends ModuleBase {
         },
       )
       repliedToHuman = result.repliedToHuman
-      settleDelegated = result.episodeId === ''
+      settleDelegated ||= result.episodeId === ''
       if (result.outcome === 'failed' || result.outcome === 'aborted') {
         console.error(
           `[${this.config.moduleId}] processGroupLaneBatch manager episode outcome=${result.outcome}`,
