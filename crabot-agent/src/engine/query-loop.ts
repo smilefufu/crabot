@@ -293,6 +293,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
           model: options.model,
           maxTokens: options.maxTokens,
           thinking: options.thinking,
+          priority: options.llmPriority ?? 'high',
           signal: abortSignal,
           configChangedSignal: options.configChangedSignal,
           subscribeConfigChanged: options.subscribeConfigChanged,

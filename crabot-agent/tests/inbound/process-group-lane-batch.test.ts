@@ -794,6 +794,38 @@ describe('processGroupLaneBatch —— 群聊 lane handler（cutover 后下游�
 
       expect(failLoudSent()).toHaveLength(1)
     })
+
+    it('纯后台群聊巡检失败保持静默（0 外发）且正确按批数结算 inFlight', async () => {
+      boot({ attentionMinMs: 60_000, attentionMaxMs: 600_000 })
+      stubOutcome('failed', 'PROVIDER_QUOTA_EXHAUSTED')
+      const reportSpy = vi.spyOn(internals.attentionScheduler, 'reportResult')
+
+      internals.attentionScheduler.enqueue(GROUP_SESSION, gmsg({ id: 'g-seed', mention: false, text: '先聊聊' }), makeFriend('f-1'))
+
+      // 两批合并进入同一个 group lane batch，且无 @提及 / 无待回复义务
+      await internals.processGroupLaneBatch([
+        attentionBatch([gmsg({ id: 'g-bg-1', mention: false, text: '群友闲聊1' })]),
+        attentionBatch([gmsg({ id: 'g-bg-2', mention: false, text: '群友闲聊2' })]),
+      ])
+
+      expect(failLoudSent()).toHaveLength(0)
+      expect(reportSpy).toHaveBeenCalledWith(GROUP_SESSION, false, 2)
+      expect(internals.attentionScheduler.getCurrentIntervalMs(GROUP_SESSION)).toBe(300_000)
+      internals.attentionScheduler.stopAll()
+    })
+
+    it('有待回复义务时同一 epoch 即使超过冷却期也只发 1 次 fail-loud', async () => {
+      boot({ attentionMinMs: 1000 })
+      stubOutcome('failed', 'PROVIDER_QUOTA_EXHAUSTED')
+
+      await runGroup([gmsg({ id: 'g-mention-1', mention: true })])
+      expect(failLoudSent()).toHaveLength(1)
+
+      // 模拟超过既有 5 分钟冷却时间，仍处同一待回复 epoch -> 不重复刷屏
+      internals.failLoudSentAt.set(MANAGER_KEY, Date.now() - 600_000)
+      await runGroup([gmsg({ id: 'g-followup-no-mention', mention: false, text: '有人还在聊' })])
+      expect(failLoudSent()).toHaveLength(1)
+    })
   })
 
   // ==========================================================================

@@ -35,6 +35,7 @@ export interface ModelProvider {
   preset_vendor?: string
   auth_type?: 'apikey' | 'oauth'
   oauth_info?: { email?: string; expires_at?: number; account_id?: string }
+  max_concurrency?: number
   models: ModelInfo[]
   status: ProviderStatus
   last_validated_at?: string

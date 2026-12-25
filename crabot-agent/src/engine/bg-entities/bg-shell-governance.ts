@@ -576,6 +576,7 @@ export function createCostEffectiveBgShellJudge(
       systemPrompt: JUDGE_SYSTEM_PROMPT,
       messages: [createUserMessage(userText)],
       model: config.model,
+      priority: 'low',
       tools: [],
       signal: input.signal,
     })

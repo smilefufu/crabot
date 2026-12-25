@@ -2849,6 +2849,7 @@ export class ManagerLoop {
       prepareTools: () => this.deps.prepareTools?.(this.effectiveWakeForCurrentEpisode()) ?? Promise.resolve(),
       createTextConsumer: this.voiceOutput ? () => this.voiceOutput!.consumer() : undefined,
       model,
+      llmPriority: () => (this.episodeHasDirectHumanInput || this.deps.hasPendingReply()) ? 'high' : 'low',
       maxTurns: this.deps.maxTurns,
       ...(overrides?.contextWindowTokens !== undefined ? { contextWindowTokens: overrides.contextWindowTokens } : {}),
       ...(overrides?.thinking !== undefined ? { thinking: overrides.thinking } : {}),

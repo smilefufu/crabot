@@ -198,6 +198,7 @@ export class ProgressDigest {
       systemPrompt,
       tools: [...tools],
       model: this.deps.modelId,
+      priority: 'low' as const,
       ...(this.deps.maxTokens !== undefined ? { maxTokens: this.deps.maxTokens } : {}),
       ...(this.deps.thinking !== undefined ? { thinking: this.deps.thinking } : {}),
     }

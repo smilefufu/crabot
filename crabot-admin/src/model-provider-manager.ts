@@ -38,6 +38,29 @@ export type ProviderConfigMutationRunner = (
   allowRuntimeNoop?: boolean,
 ) => Promise<void>
 
+export const MAX_PROVIDER_CONCURRENCY = 64
+
+function invalidMaxConcurrencyError(): Error {
+  return Object.assign(
+    new Error(`max_concurrency must be an integer between 1 and ${MAX_PROVIDER_CONCURRENCY}`),
+    { code: 'INVALID_MAX_CONCURRENCY' },
+  )
+}
+
+function normalizeProviderMaxConcurrency(value: unknown, allowNull: false): number | undefined
+function normalizeProviderMaxConcurrency(value: unknown, allowNull: true): number | null | undefined
+function normalizeProviderMaxConcurrency(value: unknown, allowNull: boolean): number | null | undefined {
+  if (value === undefined) return undefined
+  if (value === null) {
+    if (allowNull) return null
+    throw invalidMaxConcurrencyError()
+  }
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_PROVIDER_CONCURRENCY) {
+    return value
+  }
+  throw invalidMaxConcurrencyError()
+}
+
 /**
  * 错误体截断长度。中转/Provider 的 4xx body 经常 >200 字符，截太短看不到根因。
  * 1000 够覆盖典型 JSON 错误（message + type + param），同时避免日志爆量。
@@ -397,6 +420,7 @@ export class ModelProviderManager {
   }
 
   private async createProviderUnlocked(params: CreateModelProviderParams): Promise<ModelProvider> {
+    const maxConcurrency = normalizeProviderMaxConcurrency(params.max_concurrency, false)
     const now = generateTimestamp()
     const provider: ModelProvider = {
       id: generateId(),
@@ -407,6 +431,7 @@ export class ModelProviderManager {
       api_key: params.api_key,
       preset_vendor: params.preset_vendor,
       ...(params.auth_type && { auth_type: params.auth_type }),
+      ...(maxConcurrency !== undefined && { max_concurrency: maxConcurrency }),
       models: params.models.map(model => fillModelCapabilities(model, params)),
       status: 'active',
       created_at: now,
@@ -437,6 +462,7 @@ export class ModelProviderManager {
   }
 
   private async updateProviderUnlocked(id: string, params: UpdateModelProviderParams): Promise<ModelProvider> {
+    const maxConcurrency = normalizeProviderMaxConcurrency(params.max_concurrency, true)
     const provider = this.providers.get(id)
     if (!provider) {
       throw new Error('Provider not found')
@@ -449,9 +475,13 @@ export class ModelProviderManager {
       ...(params.name !== undefined ? { name: params.name } : {}),
       ...(params.endpoint !== undefined ? { endpoint: params.endpoint } : {}),
       ...(params.api_key !== undefined ? { api_key: params.api_key } : {}),
+      ...(typeof maxConcurrency === 'number' ? { max_concurrency: maxConcurrency } : {}),
       ...(params.models !== undefined ? { models: params.models } : {}),
       ...(params.status !== undefined ? { status: params.status } : {}),
       updated_at: generateTimestamp(),
+    }
+    if (maxConcurrency === null) {
+      delete updated.max_concurrency
     }
     await this.mutateRuntimeConfig(['models'], async () => this.previewSemanticSnapshot(
       () => this.providers.set(id, updated),
@@ -587,6 +617,7 @@ export class ModelProviderManager {
   async validateDraftProvider(
     draft: CreateModelProviderParams
   ): Promise<{ success: boolean; latency_ms: number; error?: string; failed_stage?: 'endpoint' | 'model' }> {
+    const maxConcurrency = normalizeProviderMaxConcurrency(draft.max_concurrency, false)
     const now = generateTimestamp()
     const tempProvider: ModelProvider = {
       id: '__draft__',
@@ -597,6 +628,7 @@ export class ModelProviderManager {
       api_key: draft.api_key,
       preset_vendor: draft.preset_vendor,
       ...(draft.auth_type && { auth_type: draft.auth_type }),
+      ...(maxConcurrency !== undefined && { max_concurrency: maxConcurrency }),
       models: draft.models,
       status: 'inactive',
       created_at: now,
@@ -911,6 +943,7 @@ export class ModelProviderManager {
   // ============================================================================
 
   async importFromVendor(params: ImportFromVendorParams): Promise<ImportFromVendorResult> {
+    const maxConcurrency = normalizeProviderMaxConcurrency(params.max_concurrency, false)
     const vendor = findPresetVendor(params.vendor_id)
     if (!vendor) {
       throw new Error(`Unknown vendor: ${params.vendor_id}`)
@@ -931,6 +964,7 @@ export class ModelProviderManager {
       api_key: params.api_key,
       preset_vendor: vendor.id,
       auth_type: vendor.auth_type,
+      ...(maxConcurrency !== undefined && { max_concurrency: maxConcurrency }),
       models,
     })
 
@@ -1065,6 +1099,7 @@ export class ModelProviderManager {
       ...(model.max_tokens !== undefined && { max_tokens: model.max_tokens }),
       ...(model.supports_vision && { supports_vision: true }),
       ...(model.context_window !== undefined && { context_window: model.context_window }),
+      ...(provider.max_concurrency !== undefined && { max_concurrency: provider.max_concurrency }),
     } as LLMConnectionInfo
   }
 

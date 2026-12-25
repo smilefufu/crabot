@@ -218,6 +218,8 @@ export interface WorkerTraceContext {
 }
 
 export interface SdkEnvConfig {
+  providerId?: string
+  maxConcurrency?: number
   modelId: string
   format: LLMFormat
   supportsVision?: boolean
@@ -236,6 +238,8 @@ export function adapterFromSdkEnv(sdkEnv: SdkEnvConfig) {
     apikey: sdkEnv.env.LLM_API_KEY ?? '',
     format: sdkEnv.format,
     ...(sdkEnv.env.LLM_ACCOUNT_ID ? { accountId: sdkEnv.env.LLM_ACCOUNT_ID } : {}),
+    ...(sdkEnv.providerId ? { providerId: sdkEnv.providerId } : {}),
+    ...(sdkEnv.maxConcurrency !== undefined ? { maxConcurrency: sdkEnv.maxConcurrency } : {}),
   })
 }
 

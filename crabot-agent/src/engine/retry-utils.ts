@@ -28,6 +28,7 @@ const RETRYABLE_MESSAGE_PATTERNS = [
 // 目前只见过 ChatGPT Codex 后端用 HTTP 400 + server_is_overloaded；其他 provider 后续按样本补。
 const OVERLOADED_BODY_CODES = new Set([
   'server_is_overloaded',
+  'gateway_concurrency_limit',
 ])
 
 // HTTP status 黑名单：明确指示客户端永久错误（认证 / 越权 / 不存在 / 方法错误 / 校验失败），

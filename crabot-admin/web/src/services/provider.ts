@@ -26,7 +26,7 @@ export const providerService = {
 
   async updateProvider(
     id: string,
-    data: Partial<ModelProvider>
+    data: Omit<Partial<ModelProvider>, 'max_concurrency'> & { max_concurrency?: number | null }
   ): Promise<ModelProvider> {
     return api.patch<ModelProvider>(`/model-providers/${id}`, data)
   },
@@ -42,12 +42,14 @@ export const providerService = {
   async importFromVendor(
     vendorId: string,
     apiKey: string,
-    endpoint?: string
+    endpoint?: string,
+    maxConcurrency?: number
   ): Promise<ModelProvider> {
     return api.post<ModelProvider>('/model-providers/import-from-vendor', {
       vendor_id: vendorId,
       api_key: apiKey,
       ...(endpoint ? { endpoint } : {}),
+      ...(maxConcurrency !== undefined ? { max_concurrency: maxConcurrency } : {}),
     })
   },
 

@@ -8,6 +8,7 @@ import { useToast } from '../../contexts/ToastContext'
 import type { PresetVendor, ModelInfo, ApiFormat } from '../../types'
 import { isDesktop } from '../../services/desktop-host'
 import { VendorLogo } from '../../components/Common/VendorLogo'
+import { parseMaxConcurrencyInput } from '../../utils/provider-concurrency'
 
 interface ProviderDrawerCreateProps {
   onCreated: (providerId: string) => void
@@ -34,6 +35,7 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
   const [selectedVendor, setSelectedVendor] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [customEndpoint, setCustomEndpoint] = useState('')
+  const [presetMaxConcurrency, setPresetMaxConcurrency] = useState('')
   const [oauthStatus, setOauthStatus] = useState<'idle' | 'pending' | 'success' | 'failed'>('idle')
   const [oauthEmail, setOauthEmail] = useState('')
   const [authUrl, setAuthUrl] = useState('')
@@ -63,6 +65,7 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
   const [format, setFormat] = useState<ApiFormat>('openai')
   const [endpoint, setEndpoint] = useState('')
   const [manualApiKey, setManualApiKey] = useState('')
+  const [manualMaxConcurrency, setManualMaxConcurrency] = useState('')
   const [llmText, setLlmText] = useState('')
   /**
    * 实战验证结果。pending=正在打实战请求；error=验证失败（show 完整错误体，禁止创建）；
@@ -221,13 +224,17 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
     if (isOAuthVendor) return // OAuth 通过按钮处理
 
     if (!apiKey && selectedVendor !== 'ollama') return
+    const parsedConcurrency = parseMaxConcurrencyInput(presetMaxConcurrency)
+    if (!parsedConcurrency.valid) return
 
     const vendor = vendors.find(v => v.id === selectedVendor)
     const ep = vendor?.allows_custom_endpoint ? customEndpoint.trim() || undefined : undefined
 
     try {
       setSaving(true)
-      const result = await providerService.importFromVendor(selectedVendor, apiKey || 'ollama', ep)
+      const result = parsedConcurrency.value !== undefined
+        ? await providerService.importFromVendor(selectedVendor, apiKey || 'ollama', ep, parsedConcurrency.value)
+        : await providerService.importFromVendor(selectedVendor, apiKey || 'ollama', ep)
       if (!mounted.current) return
       toast.success(t('create.importSuccess'))
       const typed = result as { id?: string; provider?: { id: string } }
@@ -242,6 +249,8 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name || !endpoint || !manualApiKey) return
+    const parsedConcurrency = parseMaxConcurrencyInput(manualMaxConcurrency)
+    if (!parsedConcurrency.valid) return
 
     const parseLine = (text: string) =>
       text.split('\n').map(l => l.trim()).filter(Boolean)
@@ -258,6 +267,7 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
       format,
       endpoint,
       api_key: manualApiKey,
+      ...(parsedConcurrency.value !== undefined ? { max_concurrency: parsedConcurrency.value } : {}),
       models,
     }
 
@@ -329,7 +339,7 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
           {!selectedVendor ? <div className="vendor-choice-grid" aria-label={t('create.vendorGridAria')}>
             {[...vendors].sort((a, b) => Number(!!b.recommended) - Number(!!a.recommended)).map(vendor => <button
               key={vendor.id} type="button" className="vendor-choice" aria-pressed="false"
-              onClick={() => { setSelectedVendor(vendor.id); setCustomEndpoint(vendor.endpoint); setApiKey(''); setOauthStatus('idle'); clearPoll() }}>
+              onClick={() => { setSelectedVendor(vendor.id); setCustomEndpoint(vendor.endpoint); setApiKey(''); setPresetMaxConcurrency(''); setOauthStatus('idle'); clearPoll() }}>
               <VendorLogo vendorId={vendor.id} name={vendor.name} /><span>{vendor.name}<small>{vendor.auth_type === 'oauth' ? t('create.authOAuth') : vendor.id === 'ollama' ? t('create.authLocal') : t('create.authApiKey')}</small></span>
             </button>)}
           </div> : <div className="vendor-choice">
@@ -560,7 +570,16 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
                 onChange={e => setApiKey(e.target.value)}
               />
 
-              <Button type="submit" variant="primary" disabled={saving || (!apiKey && selectedVendor !== 'ollama')}
+              <Input
+                inputMode="numeric"
+                label={t('create.maxConcurrencyLabel')}
+                placeholder={t('create.maxConcurrencyPlaceholder')}
+                value={presetMaxConcurrency}
+                onChange={e => setPresetMaxConcurrency(e.target.value)}
+                error={!parseMaxConcurrencyInput(presetMaxConcurrency).valid ? t('create.maxConcurrencyInvalid') : undefined}
+              />
+
+              <Button type="submit" variant="primary" disabled={saving || (!apiKey && selectedVendor !== 'ollama') || !parseMaxConcurrencyInput(presetMaxConcurrency).valid}
                 style={{ width: '100%', marginTop: '0.5rem' }}>
                 {saving ? t('create.importing') : t('create.importButton')}
               </Button>
@@ -585,6 +604,15 @@ export const ProviderDrawerCreate: React.FC<ProviderDrawerCreateProps> = ({
           <Input label={t('create.endpointLabel')} placeholder={t('create.endpointPlaceholder')} value={endpoint} onChange={e => { setEndpoint(e.target.value); invalidateValidation() }} required />
 
           <Input type="password" label={t('create.apiKeyLabel')} placeholder={t('create.apiKeyPlaceholder')} value={manualApiKey} onChange={e => { setManualApiKey(e.target.value); invalidateValidation() }} required />
+
+          <Input
+            inputMode="numeric"
+            label={t('create.maxConcurrencyLabel')}
+            placeholder={t('create.maxConcurrencyPlaceholder')}
+            value={manualMaxConcurrency}
+            onChange={e => { setManualMaxConcurrency(e.target.value); invalidateValidation() }}
+            error={!parseMaxConcurrencyInput(manualMaxConcurrency).valid ? t('create.maxConcurrencyInvalid') : undefined}
+          />
 
           <div className="form-group">
             <label className="form-label">{t('create.llmModelsLabel')}</label>

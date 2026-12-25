@@ -19,6 +19,11 @@ import {
   isConnectionRecoveryError,
 } from './retry-utils.js'
 import { capWithMarker } from './byte-cap.js'
+import {
+  defaultProviderConcurrencyGate,
+  type LLMPriority,
+  type ProviderConcurrencyGate,
+} from './provider-concurrency.js'
 import type {
   EngineMessage,
   EngineToolResultMessage,
@@ -123,6 +128,10 @@ export interface LLMStreamParams {
   readonly maxTokens?: number
   /** 思考强度；undefined = 跟随模型默认（请求中不出现任何思考参数） */
   readonly thinking?: LLMThinkingConfig
+  /** Provider concurrency queue priority (default `'high'`). */
+  readonly priority?: LLMPriority | (() => LLMPriority)
+  /** Optional override concurrency gate (for isolated tests). */
+  readonly concurrencyGate?: ProviderConcurrencyGate
   readonly signal?: AbortSignal
   /**
    * 配置变更信号（边沿事件）。仅在重试 sleep **期间**触发时提前唤醒并调用
@@ -225,7 +234,8 @@ async function withStreamConsumptionRetry(
 ): Promise<LLMCallResponse> {
   const maxRetries = params.retryPolicy?.maxRetries ?? DEFAULT_MAX_RETRIES
   const delayMs = DEFAULT_RETRY_DELAY_MS
-  const startedAt = Date.now()
+  let startedAt: number | undefined
+  const elapsedMs = () => (startedAt !== undefined ? Date.now() - startedAt : 0)
 
   // 重试期间配置可能热更新：adapter 与 per-attempt 请求参数（model/maxTokens/thinking）
   // 允许被 onConfigChanged 替换——后三者是 per-model 字段，只换 adapter/model 会把旧
@@ -261,11 +271,13 @@ async function withStreamConsumptionRetry(
     currentRequestParams = next
   }
 
-  const applyConfigChange = async (): Promise<void> => {
+  const applyConfigChange = async (grantRetryBudget = true): Promise<void> => {
     const nextGeneration = params.configGeneration?.()
     const update = await params.onConfigChanged?.()
     appliedGeneration = nextGeneration
-    configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
+    if (grantRetryBudget) {
+      configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
+    }
     generic429Count = 0
     if (update) applySwap(update)
   }
@@ -288,6 +300,34 @@ async function withStreamConsumptionRetry(
     }
     if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+    const providerId = currentAdapter.traceIdentity?.providerId?.trim()
+    let releaseSlot: (() => void) | undefined
+    if (providerId) {
+      const gate = params.concurrencyGate ?? defaultProviderConcurrencyGate
+      const resolvedPriority: LLMPriority = typeof params.priority === 'function'
+        ? params.priority()
+        : (params.priority ?? 'high')
+      const lease = await gate.acquire(providerId, {
+        priority: resolvedPriority,
+        signal: params.signal,
+        ...(params.onConfigChanged ? {
+          configChangedSignal: params.configChangedSignal,
+          subscribeConfigChanged: params.subscribeConfigChanged,
+          hasPendingConfigChange: params.configGeneration
+            ? () => params.configGeneration!() !== appliedGeneration
+            : undefined,
+        } : {}),
+      })
+      if (lease.status === 'config_changed') {
+        await applyConfigChange(false)
+        recoveryAttempt = 0
+        continue
+      }
+      releaseSlot = lease.release
+    }
+
+    startedAt ??= Date.now()
     const attemptStart = Date.now()
     requestAttempt++
     const observer = currentAdapter.onRequestLifecycle
@@ -314,34 +354,50 @@ async function withStreamConsumptionRetry(
       if (request) observe({ ...request, status: 'failed', phase: 'retry_wait', observedAtMs: Date.now(),
         retryMode, delayMs, maxAttempts, error: error instanceof Error ? error.message : String(error) })
     }
-    if (request) observe(request)
-    const consumer = params.createTextConsumer?.()
+    let consumer: AssistantTextConsumer | undefined
     const abortConsumer = () => { void consumer?.abort().catch(() => {}) }
-    if (consumer) params.signal?.addEventListener('abort', abortConsumer, { once: true })
     let firstChunkMs: number | undefined
     let chunkCount = 0
     try {
-      const processor = new StreamProcessor()
-      const { model: _pModel, maxTokens: _pMaxTokens, thinking: _pThinking, ...baseParams } = params
-      for await (const chunk of requestStream(currentAdapter, {
-        ...baseParams, ...currentRequestParams, messages: [...params.messages],
-      })) {
-        if (params.signal?.aborted) {
-          throw new DOMException('Aborted', 'AbortError')
+      const result = await (async () => {
+        try {
+          if (params.signal?.aborted) {
+            throw new DOMException('Aborted', 'AbortError')
+          }
+          consumer = params.createTextConsumer?.()
+          if (consumer) {
+            if (params.signal?.aborted) {
+              void consumer.abort().catch(() => {})
+              throw new DOMException('Aborted', 'AbortError')
+            }
+            params.signal?.addEventListener('abort', abortConsumer, { once: true })
+          }
+          if (request) observe(request)
+          const processor = new StreamProcessor()
+          const { model: _pModel, maxTokens: _pMaxTokens, thinking: _pThinking, ...baseParams } = params
+          for await (const chunk of requestStream(currentAdapter, {
+            ...baseParams, ...currentRequestParams, messages: [...params.messages],
+          })) {
+            if (params.signal?.aborted) {
+              throw new DOMException('Aborted', 'AbortError')
+            }
+            if (firstChunkMs === undefined) {
+              firstChunkMs = Date.now() - attemptStart
+              if (request) observe({ ...request, phase: 'first_response', firstChunkMs, observedAtMs: Date.now() })
+            }
+            chunkCount++
+            if (chunk.type === 'error') {
+              throw markLlmRequestFailure(new Error(chunk.error))
+            }
+            if (consumer && chunk.type === 'text_delta') await consumer.write(chunk.text)
+            processor.process(chunk)
+          }
+          if (consumer) await consumer.finish()
+          return processor.finalize()
+        } finally {
+          releaseSlot?.()
         }
-        if (firstChunkMs === undefined) {
-          firstChunkMs = Date.now() - attemptStart
-          if (request) observe({ ...request, phase: 'first_response', firstChunkMs, observedAtMs: Date.now() })
-        }
-        chunkCount++
-        if (chunk.type === 'error') {
-          throw markLlmRequestFailure(new Error(chunk.error))
-        }
-        if (consumer && chunk.type === 'text_delta') await consumer.write(chunk.text)
-        processor.process(chunk)
-      }
-      if (consumer) await consumer.finish()
-      const result = processor.finalize()
+      })()
       const completed: LLMRequestEvent | undefined = request ? {
         ...request, status: 'completed', endedAtMs: Date.now(), firstChunkMs, chunkCount,
         ...(result.usage ? { usage: { ...result.usage } } : {}),
@@ -383,7 +439,7 @@ async function withStreamConsumptionRetry(
       const connectionRecovery = params.retryPolicy?.disableConnectionRecovery ? false : isConnectionRecoveryError(err)
       // 按实际请求数检查有限预算，避免立即换配置跳过退避时漏算请求。
       if (!connectionRecovery && requestAttempt > maxRetries + configSwitchBudget) {
-        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
+        throw enrichGiveUp(err, requestAttempt, elapsedMs())
       }
       if (configChanged) {
         recoveryAttempt = 0
@@ -399,7 +455,7 @@ async function withStreamConsumptionRetry(
         try {
           params.onRetry?.({
             retryMode: 'connection_recovery',
-            elapsedMs: Date.now() - startedAt,
+            elapsedMs: elapsedMs(),
             attempt: attempt + 1,
             maxAttempts: Number.MAX_SAFE_INTEGER,
             delayMs: actualDelay,
@@ -423,13 +479,13 @@ async function withStreamConsumptionRetry(
       // （错误上带尝试次数/总耗时，可诊断）。
       const retryAfterMs = getRetryAfterMs(err)
       if (retryAfterMs !== undefined && retryAfterMs > RETRY_AFTER_MAX_MS) {
-        throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
+        throw enrichGiveUp(err, requestAttempt, elapsedMs())
       }
       // 无 Retry-After 的通用 429 单独限制次数，避免额度耗尽类伪装成通用 429 时无限拖。
       if (isOverloadedWithoutRetryAfter(err)) {
         generic429Count++
         if (generic429Count > OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES) {
-          throw enrichGiveUp(err, requestAttempt, Date.now() - startedAt)
+          throw enrichGiveUp(err, requestAttempt, elapsedMs())
         }
       }
       const actualDelay = computeRetryDelayMs(attempt, delayMs, true, retryAfterMs)
@@ -441,7 +497,7 @@ async function withStreamConsumptionRetry(
       try {
         params.onRetry?.({
           retryMode: 'bounded_retry',
-          elapsedMs: Date.now() - startedAt,
+          elapsedMs: elapsedMs(),
           attempt: attempt + 1,
           maxAttempts: maxRetries + configSwitchBudget + 1,
           delayMs: actualDelay,
@@ -453,7 +509,7 @@ async function withStreamConsumptionRetry(
         abortSignal: params.signal,
         configChangedSignal: params.configChangedSignal,
         subscribeConfigChanged: params.subscribeConfigChanged,
-        onConfigChanged: applyConfigChange,
+        onConfigChanged: () => applyConfigChange(),
       })
       attempt++
       // 下一轮 loop 会用全新 processor + 重新 call adapter.stream()，
@@ -463,7 +519,7 @@ async function withStreamConsumptionRetry(
     }
   }
   // 循环条件耗尽（含 configSwitchBudget 路径）也要给出可诊断的放弃错误
-  throw enrichGiveUp(lastError ?? new Error('callNonStreaming: no attempt recorded'), maxRetries + configSwitchBudget + 1, Date.now() - startedAt)
+  throw enrichGiveUp(lastError ?? new Error('callNonStreaming: no attempt recorded'), maxRetries + configSwitchBudget + 1, elapsedMs())
 }
 
 /** 放弃重试时给错误补上"尝试次数/总耗时"上下文，原错误挂在 cause 上。 */
