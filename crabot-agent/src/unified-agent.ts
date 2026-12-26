@@ -66,8 +66,9 @@ import { MemoryWriter } from './orchestration/memory-writer.js'
 import { AttentionScheduler, type AttentionConfig, type BufferedMessage } from './orchestration/attention-scheduler.js'
 import { SessionLaneRegistry } from './orchestration/session-lane.js'
 import { AgentHandler, type SdkEnvConfig, adapterFromSdkEnv } from './agent/agent-handler.js'
-import { thinkingParam } from './engine/llm-adapter-types.js'
+import { thinkingParam, wrapAdapterWithUsageScope } from './engine/llm-adapter-types.js'
 import { defaultProviderConcurrencyGate } from './engine/provider-concurrency.js'
+import { HarnessUsageLedger, type HarnessUsageQueryParams, type HarnessUsageSummary } from './core/usage-ledger.js'
 import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn } from './engine/sub-agent-trace.js'
 import type { PermissionDecision, ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
 import { filterToolsByPermission } from './engine/index.js'
@@ -83,7 +84,7 @@ import { createDelegateTaskTool } from './agent/delegate-task-tool.js'
 import { createSendToSubagentTool } from './agent/send-to-subagent-tool.js'
 import type { PathMapping } from './mcp/crab-messaging.js'
 import { toImageConnInfo, imageToolsFor, type ImageConnInfo } from './mcp/crab-image.js'
-import { getAgentTraceDir, getAgentLogsDir, getAgentDataDir, getWorkspaceDir, getDataRootDir, getAdminDataDir } from './core/data-paths.js'
+import { getAgentTraceDir, getAgentLogsDir, getAgentDataDir, getAgentUsageLedgerDir, getWorkspaceDir, getDataRootDir, getAdminDataDir } from './core/data-paths.js'
 import { retireWorkerSupervision } from './workers/harness/supervision-retirement-migration.js'
 import { ConfigLoader } from './core/config-loader.js'
 import { WorkspaceRelocationRetirements } from './core/workspace-relocation-retirements.js'
@@ -995,8 +996,9 @@ export class UnifiedAgent extends ModuleBase {
     this.workerOperationReservations.delete(impl)
   }
 
-  // Trace 存储
+  // Trace 与 Harness 用量台账存储
   private traceStore: TraceStore
+  private usageLedger: HarnessUsageLedger
   /** onStart 时保留的 checkpoint episode；历史索引完成后补一次归档 running 收口。 */
   private readonly startupResumableManagerEpisodeIds = new Set<string>()
   /** 构造阶段从 running 文件载入的 episode 快照；注册后新开的 episode 不参与延迟收口。 */
@@ -1069,6 +1071,10 @@ export class UnifiedAgent extends ModuleBase {
       // 历史归档索引放到 register() 后后台构建；构造阶段只恢复当前进程状态。
       true,
     )
+    this.usageLedger = new HarnessUsageLedger(getAgentUsageLedgerDir())
+    void this.usageLedger.initialize({ tracesDir: getAgentTraceDir() }).catch((err) => {
+      console.warn('[UnifiedAgent] usageLedger background init warning:', err instanceof Error ? err.message : String(err))
+    })
     this.scheduleScriptRunner = new ScheduleScriptRunner({
       traceStore: this.traceStore,
       moduleId: config.module_id,
@@ -1091,6 +1097,9 @@ export class UnifiedAgent extends ModuleBase {
       (text) => redactSecrets(text, [...this.knownSecrets]),
       path.join(getAgentDataDir(), 'workers'),
     )
+    this.builtinSubagentRunner.setUsageRecorder((ev) => {
+      this.usageLedger.record(ev)
+    })
 
 
     this.orchestrationConfig = config.orchestration
@@ -1501,11 +1510,15 @@ export class UnifiedAgent extends ModuleBase {
       managerAdapter: () => {
         const connection = resolveManagerModelConfig(this.agentConfig?.model_config)
         const adapter = adapterFromSdkEnv(this.buildSdkEnv(connection))
-        return {
-          traceIdentity: { providerId: connection.provider_id, format: connection.format },
-          stream: (params) => adapter.stream(params),
-          updateConfig: (config) => adapter.updateConfig(config),
-        }
+        return wrapAdapterWithUsageScope(
+          adapter,
+          {
+            recorder: (ev) => { this.usageLedger.record(ev) },
+            actorKind: 'manager',
+            purpose: 'inference',
+          },
+          { providerId: connection.provider_id, format: connection.format },
+        )
       },
       managerModel: () => resolveManagerModelConfig(this.agentConfig?.model_config).model_id,
       // 项目文档摘要只走 cost_effective；槽缺失/调用失败由工具回退原文，不借用 powerful。
@@ -1513,7 +1526,16 @@ export class UnifiedAgent extends ModuleBase {
         const connection = this.agentConfig?.model_config?.cost_effective
         if (!connection?.apikey || !connection.model_id) return undefined
         return createProjectDocSummarizer({
-          adapter: () => adapterFromSdkEnv(this.buildSdkEnv(connection)),
+          adapter: () =>
+            wrapAdapterWithUsageScope(
+              adapterFromSdkEnv(this.buildSdkEnv(connection)),
+              {
+                recorder: (ev) => { this.usageLedger.record(ev) },
+                actorKind: 'manager',
+                purpose: 'helper',
+              },
+              { providerId: connection.provider_id, format: connection.format },
+            ),
           model: connection.model_id,
           observe,
         })
@@ -1529,9 +1551,17 @@ export class UnifiedAgent extends ModuleBase {
       onRuntimeConfigApplied: (listener) => this.addRuntimeConfigAppliedListener(listener),
       runtimeConfigAppliedGeneration: () => this.getRuntimeConfigAppliedGeneration(),
       resolveBuiltinModelConfig: () => {
-        const { sdkEnv } = this.resolveBuiltinWorkerSdkEnv()
+        const { sdkEnv, connInfo } = this.resolveBuiltinWorkerSdkEnv()
         return {
-          adapter: adapterFromSdkEnv(sdkEnv),
+          adapter: wrapAdapterWithUsageScope(
+            adapterFromSdkEnv(sdkEnv),
+            {
+              recorder: (ev) => { this.usageLedger.record(ev) },
+              actorKind: 'builtin_worker',
+              purpose: 'inference',
+            },
+            { providerId: connInfo.provider_id, format: connInfo.format },
+          ),
           model: sdkEnv.modelId,
           maxTokens: sdkEnv.maxTokens,
           thinking: sdkEnv.thinking,
@@ -1580,6 +1610,7 @@ export class UnifiedAgent extends ModuleBase {
       callAdmin: async <P, R>(method: string, params: P): Promise<R> =>
         this.rpcClient.call<P, R>(await this.getAdminPort(), method, params, this.config.moduleId),
       getRuntimeConfigSummary: () => this.agentConfig,
+      getUsageSummary: (params) => this.queryHarnessUsageSummary(params),
       getMcpLiveStatuses: () => this.mcpConnector.getServerStatuses(),
       syncRuntimeConfig: () => this.syncRuntimeConfigNow(),
       managerMcpToolsFor: (access) => {
@@ -1757,7 +1788,11 @@ export class UnifiedAgent extends ModuleBase {
    * 加一条 `spawn_failed` 事件，manager 的 `spawn_worker` 拿到错误文本。静默降级只会让
    * manager 以为派活成功。
    */
-  private resolveBuiltinWorkerSdkEnv(): { readonly sdkEnv: SdkEnvConfig; readonly configGeneration: number } {
+  private resolveBuiltinWorkerSdkEnv(): {
+    readonly sdkEnv: SdkEnvConfig
+    readonly configGeneration: number
+    readonly connInfo: LLMConnectionInfo
+  } {
     const configGeneration = this.getRuntimeConfigAppliedGeneration()
     const connInfo = this.agentConfig?.model_config?.cost_effective
     if (!connInfo) {
@@ -1765,7 +1800,7 @@ export class UnifiedAgent extends ModuleBase {
         "[builtin-worker] model_config 缺少 'cost_effective' slot，无法解析 builtin worker 的 LLM 连接信息",
       )
     }
-    return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration }
+    return { sdkEnv: this.buildSdkEnv(connInfo), configGeneration, connInfo }
   }
 
   private callManagedFile(request: AgentBuiltinFileRequest): Promise<AgentBuiltinFileResult> {
@@ -1779,7 +1814,7 @@ export class UnifiedAgent extends ModuleBase {
     if (ctx.origin?.request && !ctx.request_runtime) throw new Error('CAPABILITY_UNKNOWN: Verified request runtime is required')
     // 与现网 worker loop 同一个 slot（`initializeAgentLayer` 的 `model_config.cost_effective`），
     // 但取值时机不同：那边在装配期解析成 `sdkEnvWorker` 字段，这里每次起化身现读现解析。
-    const { sdkEnv, configGeneration } = this.resolveBuiltinWorkerSdkEnv()
+    const { sdkEnv, configGeneration, connInfo } = this.resolveBuiltinWorkerSdkEnv()
     let current = ctx
     const prepareTools = async () => {
       const permissions = ctx.resolve_permissions ? await ctx.resolve_permissions() : ctx.principal_permissions ?? null
@@ -1791,7 +1826,16 @@ export class UnifiedAgent extends ModuleBase {
       assertExecutionProtectionReady: () => this.assertRuntimeExecutionProtection(),
       prepareTools,
       getResolvedPermissions: () => ({ ...narrowWorkerPermissions(BUILTIN_WORKER_PERMISSIONS, current.principal_permissions ?? null), cli_access: workerCliExecutionPermissions(current.principal_permissions).cli_access }),
-      adapter: adapterFromSdkEnv(sdkEnv),
+      adapter: wrapAdapterWithUsageScope(
+        adapterFromSdkEnv(sdkEnv),
+        {
+          recorder: (ev) => { this.usageLedger.record(ev) },
+          actorKind: 'builtin_worker',
+          purpose: 'inference',
+          workerId: ctx.worker_id,
+        },
+        { providerId: connInfo.provider_id, format: connInfo.format },
+      ),
       model: sdkEnv.modelId,
       configGeneration,
       // systemPrompt / tools 都给 thunk：engine 每轮 turn 重新 resolve，admin 中途 push 的
@@ -2215,7 +2259,15 @@ export class UnifiedAgent extends ModuleBase {
       const connection = this.agentConfig?.model_config?.cost_effective
       if (!connection?.apikey || !connection.model_id) return undefined
       return {
-        adapter: adapterFromSdkEnv(this.buildSdkEnv(connection)),
+        adapter: wrapAdapterWithUsageScope(
+          adapterFromSdkEnv(this.buildSdkEnv(connection)),
+          {
+            recorder: (ev) => { this.usageLedger.record(ev) },
+            actorKind: 'system',
+            purpose: 'helper',
+          },
+          { providerId: connection.provider_id, format: connection.format },
+        ),
         model: connection.model_id,
       }
     })
@@ -2316,6 +2368,7 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('get_workspace_execution_admin', async () => this.requireManagerStack().harness.getWorkspaceExecutionInventory())
     this.registerMethod('list_workers_admin', this.handleListWorkersAdmin.bind(this))
     this.registerMethod('list_managers_admin', this.handleListManagersAdmin.bind(this))
+    this.registerMethod('get_harness_usage_admin', this.handleGetHarnessUsageAdmin.bind(this))
     this.registerMethod('get_workboard_admin', this.handleGetWorkboardAdmin.bind(this))
     this.registerMethod('change_workboard_admin', this.handleChangeWorkboardAdmin.bind(this))
     this.registerMethod('list_worker_implementation_status', this.handleListWorkerImplementationStatus.bind(this))
@@ -5027,6 +5080,34 @@ export class UnifiedAgent extends ModuleBase {
         execution_status: stack.registry.isExecuting(item.manager_key) ? 'running' : item.execution_status,
       })),
     }
+  }
+
+  private async queryHarnessUsageSummary(
+    params?: Pick<HarnessUsageQueryParams, 'period' | 'start' | 'end'>,
+  ): Promise<HarnessUsageSummary> {
+    await this.usageLedger.initialize({ tracesDir: getAgentTraceDir() })
+    if (this.managerStack) {
+      try {
+        const allWorkers = await this.managerStack.ledger.listAllWorkers()
+        await this.usageLedger.syncExternalHarnessWorkers(allWorkers.map((entry) => entry.worker))
+      } catch {
+        /* external worker log sync is best-effort and must never fail usage reads */
+      }
+    }
+    return this.usageLedger.querySummary({
+      ...(params?.period ? { period: params.period } : {}),
+      ...(params?.start ? { start: params.start } : {}),
+      ...(params?.end ? { end: params.end } : {}),
+      timezone: resolveTimezone(this.agentConfig?.timezone),
+    })
+  }
+
+  private async handleGetHarnessUsageAdmin(params?: {
+    period?: HarnessUsageQueryParams['period']
+    start?: string
+    end?: string
+  }): Promise<HarnessUsageSummary> {
+    return this.queryHarnessUsageSummary(params)
   }
 
   /**

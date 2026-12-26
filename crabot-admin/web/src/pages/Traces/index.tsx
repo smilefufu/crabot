@@ -8,14 +8,28 @@ import { useTranslation } from 'react-i18next'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { ManagersView } from './ManagersView'
 import { WorkersView } from './WorkersView'
+import { UsagePersonaView } from './UsagePersonaView'
 import './TraceOverview.css'
 
-type Tab = 'managers' | 'workers'
+type Tab = 'managers' | 'workers' | 'usage'
+
+function resolveInitialTab(raw: string | null): Tab {
+  if (raw === 'workers') return 'workers'
+  if (raw === 'usage') return 'usage'
+  return 'managers'
+}
 
 export const Traces: React.FC = () => {
   const { t } = useTranslation('tasks')
   const [searchParams] = useSearchParams()
-  const [tab, setTab] = useState<Tab>(searchParams.get('tab') === 'workers' ? 'workers' : 'managers')
+  const [tab, setTab] = useState<Tab>(() => resolveInitialTab(searchParams.get('tab')))
+
+  const activeLabel =
+    tab === 'managers'
+      ? t('overview.tabManagers')
+      : tab === 'workers'
+        ? t('overview.tabWorkers')
+        : t('overview.tabUsage')
 
   return (
     <MainLayout>
@@ -30,9 +44,12 @@ export const Traces: React.FC = () => {
           <button className={tab === 'workers' ? 'is-active' : ''} type="button" role="tab" aria-selected={tab === 'workers'} onClick={() => setTab('workers')}>
             {t('overview.tabWorkers')}
           </button>
+          <button className={tab === 'usage' ? 'is-active' : ''} type="button" role="tab" aria-selected={tab === 'usage'} onClick={() => setTab('usage')}>
+            {t('overview.tabUsage')}
+          </button>
         </div>
-        <div className="trace-overview__content" role="tabpanel" aria-label={tab === 'managers' ? t('overview.tabManagers') : t('overview.tabWorkers')}>
-          {tab === 'managers' ? <ManagersView /> : <WorkersView />}
+        <div className="trace-overview__content" role="tabpanel" aria-label={activeLabel}>
+          {tab === 'managers' ? <ManagersView /> : tab === 'workers' ? <WorkersView /> : <UsagePersonaView />}
         </div>
       </div>
     </MainLayout>

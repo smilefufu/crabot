@@ -21,6 +21,7 @@ export const BUILTIN_SKILL_IDS = {
   writingPlans: 'builtin-skill-writing-plans',
   systematicDebugging: 'builtin-skill-systematic-debugging',
   verificationBeforeCompletion: 'builtin-skill-verification-before-completion',
+  harnessWrappedReport: 'builtin-skill-harness-wrapped-report',
 } as const
 
 export function getBuiltinSkills(): SkillRegistryEntry[] {
@@ -59,6 +60,20 @@ export function getBuiltinSkills(): SkillRegistryEntry[] {
       description: '完成前核对当前改动和结论范围内的验证证据；用于 code_writer 防"假完成"',
       version: '1.0.0-superpowers-5.0.7',
       skill_dir: join(SKILL_ROOT, 'verification-before-completion'),
+      source_type: 'builtin',
+      is_builtin: true,
+      is_essential: false,
+      can_disable: true,
+      enabled: true,
+      created_at: SEED_TIMESTAMP,
+      updated_at: SEED_TIMESTAMP,
+    },
+    {
+      id: BUILTIN_SKILL_IDS.harnessWrappedReport,
+      name: 'harness-wrapped-report',
+      description: '按需读取 Harness 模型 Token 用量与协作画像自我认知，生成交互式视觉年度报告、阶段卡片或定时简报',
+      version: '1.0.0',
+      skill_dir: join(SKILL_ROOT, 'harness-wrapped-report'),
       source_type: 'builtin',
       is_builtin: true,
       is_essential: false,

@@ -725,4 +725,41 @@ describe('buildCrabotInfoTools', () => {
       expect(callAdmin).not.toHaveBeenCalled()
     })
   })
+
+  describe('inspect_crabot usage (self-cognition)', () => {
+    it('透传 period / start / end 并返回 Harness 双轨 Token 用量与协作画像', async () => {
+      const getUsageSummary = vi.fn(async (params: unknown) => ({
+        window: { period: 'custom', start_date: '2026-12-01', end_date: '2026-12-25', timezone: 'Asia/Shanghai' },
+        received: params,
+        totals: {
+          total_tokens: 128000,
+          precision: { exact_tokens: 100000, estimated_tokens: 28000, has_estimated: true },
+        },
+        persona: { archetype: 'commander', delegation_ratio: 0.65 },
+      }))
+      const tools = buildCrabotInfoTools({
+        callAdmin: makeCallAdmin({}),
+        getUsageSummary,
+      })
+      const tool = tools.find((t) => t.name === 'inspect_crabot')!
+      const res = await tool.call({ view: 'usage', period: 'custom', start: '2026-12-01', end: '2026-12-25' }, {})
+      expect(res.isError).toBe(false)
+      expect(getUsageSummary).toHaveBeenCalledWith({
+        period: 'custom',
+        start: '2026-12-01',
+        end: '2026-12-25',
+      })
+      const parsed = JSON.parse(res.output)
+      expect(parsed.totals.total_tokens).toBe(128000)
+      expect(parsed.persona.archetype).toBe('commander')
+    })
+
+    it('未注入 getUsageSummary 时返回清晰错误', async () => {
+      const tools = buildCrabotInfoTools({ callAdmin: makeCallAdmin({}) })
+      const tool = tools.find((t) => t.name === 'inspect_crabot')!
+      const res = await tool.call({ view: 'usage', period: '7d' }, {})
+      expect(res.isError).toBe(true)
+      expect(res.output).toContain('Harness usage summary is unavailable')
+    })
+  })
 })
