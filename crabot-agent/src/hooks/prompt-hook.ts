@@ -1,5 +1,5 @@
 import { createUserMessage } from '../engine/types.js'
-import { callNonStreaming, extractText } from '../engine/llm-adapter-types.js'
+import { callNonStreaming, extractText, parseLlmJson } from '../engine/llm-adapter-types.js'
 import type { LLMAdapter } from '../engine/llm-adapter-types.js'
 import type { HookInput, HookResult } from './types.js'
 
@@ -31,6 +31,7 @@ export async function runPromptHook(params: RunPromptHookParams): Promise<HookRe
     systemPrompt: SYSTEM_PROMPT,
     tools: [],
     model,
+    responseFormat: { type: 'json_object' },
     ...(maxTokens !== undefined ? { maxTokens } : {}),
   })
 
@@ -45,7 +46,7 @@ function parseHookResult(text: string): HookResult {
   }
 
   try {
-    const parsed: unknown = JSON.parse(trimmed)
+    const parsed: unknown = parseLlmJson(trimmed)
     if (
       parsed !== null &&
       typeof parsed === 'object' &&

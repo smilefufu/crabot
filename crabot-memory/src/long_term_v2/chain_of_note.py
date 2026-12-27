@@ -20,7 +20,7 @@ _PROMPT = (
     '- "relevant": directly answers the query\n'
     '- "contextual": background that may help, not direct answer\n'
     '- "irrelevant": unrelated, drop it\n'
-    "Return JSON: {notes: [{id, label, rationale}, ...]} preserving the input order."
+    'Return JSON: {"notes": [{"id": "...", "label": "relevant|contextual|irrelevant", "rationale": "..."}]} preserving the input order.'
 )
 
 
@@ -53,7 +53,7 @@ async def chain_of_note(
     t_llm = time.perf_counter()
     resp = ""
     try:
-        resp = await llm.chat_completion(messages, temperature=0.0)
+        resp = await llm.chat_completion(messages, temperature=0.0, response_format={"type": "json_object"})
         elapsed_ms = (time.perf_counter() - t_llm) * 1000
         logger.info(
             "chain_of_note llm_call: docs=%d prompt_chars=%d resp_chars=%d latency_ms=%.0f",

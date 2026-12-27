@@ -1,4 +1,4 @@
-import { callNonStreaming } from '../engine/llm-adapter.js'
+import { callNonStreaming, parseLlmJson } from '../engine/llm-adapter.js'
 import { createUserMessage, type LLMTokenUsage } from '../engine/types.js'
 import type { LLMAdapter } from '../engine/llm-adapter-types.js'
 
@@ -56,14 +56,9 @@ export interface ProjectDocSummarizerOptions {
   readonly observe?: (observation: ProjectDocSummaryObservation) => void
 }
 
-function parseJson(raw: string): unknown {
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  return JSON.parse(trimmed)
-}
-
 /** Lenient quote shape parsing; source-line correctness is verified by the caller. */
 function parseSummary(raw: string): ProjectDocSummary {
-  const value = parseJson(raw)
+  const value = parseLlmJson(raw)
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('摘要响应不是 JSON 对象')
   const record = value as Record<string, unknown>
   if (typeof record.summary !== 'string' || record.summary.trim() === '') throw new Error('摘要响应缺少 summary')
@@ -119,6 +114,7 @@ export function createProjectDocSummarizer(options: ProjectDocSummarizerOptions)
           ].filter(Boolean).join('\n\n'))],
           model: options.model,
           tools: [],
+          responseFormat: { type: 'json_object' },
           signal: request.signal,
         })
         if (response.stopReason !== 'end_turn') throw new Error(`摘要响应不完整: ${response.stopReason}`)

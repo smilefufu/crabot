@@ -5,6 +5,7 @@
 import { randomUUID } from 'node:crypto'
 import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
+import { type LLMJsonResponseFormat, parseLlmJson } from './llm-json.js'
 import {
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_DELAY_MS,
@@ -168,7 +169,11 @@ export interface LLMStreamParams {
     readonly maxRetries?: number
     readonly disableConnectionRecovery?: boolean
   }
+  /** Optional native structured output constraint (e.g. `{ type: 'json_object' }`). */
+  readonly responseFormat?: LLMJsonResponseFormat
 }
+
+export { type LLMJsonResponseFormat, parseLlmJson }
 
 export interface LLMStreamDiagnostic {
   readonly status: 'completed' | 'failed'

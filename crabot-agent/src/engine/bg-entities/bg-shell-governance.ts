@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { callNonStreaming } from '../llm-adapter.js'
+import { callNonStreaming, parseLlmJson } from '../llm-adapter.js'
 import type { LLMAdapter } from '../llm-adapter-types.js'
 import { stopResourceScope } from '../tool-resource-scope.js'
 import { createUserMessage } from '../types.js'
@@ -531,8 +531,7 @@ function escapeUntrustedTags(text: string): string {
 }
 
 function parseJsonObject(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
-  const parsed: unknown = JSON.parse(trimmed)
+  const parsed: unknown = parseLlmJson(raw)
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Judge response is not a JSON object')
   }
@@ -578,6 +577,7 @@ export function createCostEffectiveBgShellJudge(
       model: config.model,
       priority: 'low',
       tools: [],
+      responseFormat: { type: 'json_object' },
       signal: input.signal,
     })
     if (response.stopReason !== 'end_turn') {

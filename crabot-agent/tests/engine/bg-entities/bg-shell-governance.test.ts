@@ -173,6 +173,25 @@ describe('createCostEffectiveBgShellJudge', () => {
     await expect(judge({ command: 'pytest', logTail: '', elapsedSeconds: 180 })).rejects.toThrow()
   })
 
+  it('requests json_object and tolerates thinking tags, unescaped inner quotes, and trailing commas', async () => {
+    let capturedResponseFormat: unknown
+    const adapter: LLMAdapter = {
+      async *stream(params) {
+        capturedResponseFormat = params.responseFormat
+        yield {
+          type: 'text_delta',
+          text: '<think>分析 {command}</think>\n```json\n{"decision":"extend","reason":"正在运行"全量"测试集",}\n```',
+        }
+        yield { type: 'message_end', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } }
+      },
+      updateConfig() {},
+    }
+    const judge = createCostEffectiveBgShellJudge(() => ({ adapter, model: 'weak-model' }))
+    const res = await judge({ command: 'pytest', logTail: 'running tests', elapsedSeconds: 180 })
+    expect(capturedResponseFormat).toEqual({ type: 'json_object' })
+    expect(res).toEqual({ decision: 'extend', reason: '正在运行"全量"测试集' })
+  })
+
   it('fallbackJudgeDecision fails closed for scan commands and fails open for normal commands', () => {
     expect(fallbackJudgeDecision('grep -rn foo src/', '429').decision).toBe('kill')
     expect(fallbackJudgeDecision('find . -name "*.py"', 'timeout').decision).toBe('kill')

@@ -112,4 +112,31 @@ describe('reviewCliContent', () => {
     expect(result.reason).toContain('${date}')
     expect(result.reason).toContain('}')
   })
+
+  it('下发 json_object 并容错解析思考块、前缀花括号、未转义引号与尾逗号', async () => {
+    let capturedResponseFormat: unknown
+    const adapter: LLMAdapter = {
+      stream: async function* (params) {
+        capturedResponseFormat = params.responseFormat
+        yield* chunksFromContent(
+          [{
+            type: 'text',
+            text: '<think>先看 {perms}</think>\n结论如下：\n```json\n{"verdict":"deny","reason":"包含"危险"操作",}\n```',
+          }],
+          'end_turn',
+          { inputTokens: 100, outputTokens: 20 },
+        )
+      },
+      updateConfig: () => {},
+    }
+
+    const result = await reviewCliContent({
+      effectivePermissions: groupSchedulerPerms,
+      commandText: 'crabot schedule add --task-description test',
+      adapter,
+      modelId: 'weak-model',
+    })
+    expect(capturedResponseFormat).toEqual({ type: 'json_object' })
+    expect(result).toEqual({ verdict: 'deny', reason: '包含"危险"操作' })
+  })
 })

@@ -78,4 +78,30 @@ describe('runPromptHook', () => {
     const msgs = capturedMessages as Array<{ content: string }>
     expect(msgs[0].content).toContain('/project')
   })
+
+  it('requests json_object and parses fenced/repaired block responses instead of silently continuing', async () => {
+    let capturedResponseFormat: unknown
+    const adapter: LLMAdapter = {
+      async *stream(params) {
+        capturedResponseFormat = params.responseFormat
+        yield { type: 'message_start' as const, messageId: 'msg-1' }
+        yield {
+          type: 'text_delta' as const,
+          text: '<think>checking {tool}</think>\n```json\n{"action":"block","message":"unsafe command",}\n```',
+        }
+        yield { type: 'message_end' as const, stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } }
+      },
+      updateConfig() {},
+    }
+
+    const result = await runPromptHook({
+      prompt: 'Check: $INPUT',
+      input: baseInput,
+      adapter,
+      model: 'test-model',
+    })
+
+    expect(capturedResponseFormat).toEqual({ type: 'json_object' })
+    expect(result).toEqual({ action: 'block', message: 'unsafe command' })
+  })
 })

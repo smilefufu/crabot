@@ -1,8 +1,10 @@
 """LLM 客户端 — 路由到 4 种 format（与 admin / agent 端口对齐）：
 openai / anthropic / gemini（走 OpenAI 兼容端点）/ openai-responses。
 """
+import ast
 import json
 import logging
+import re
 from typing import List, Dict, Any, Optional
 
 from .._config_ref import get_llm_config
@@ -55,6 +57,44 @@ class LLMClient:
         # 仅 openai-responses + ChatGPT Codex OAuth 用，作为 ChatGPT-Account-Id header
         self._account_id = account_id or ""
         self._client: Any = None
+        self._json_format_unsupported: Dict[tuple[str, str, str], None] = {}
+
+    _MAX_UNSUPPORTED_CACHE = 256
+
+    def _capability_key(self) -> tuple[str, str, str]:
+        return (self._format, (self._base_url or "").strip().rstrip("/"), self.model.strip())
+
+    def _mark_json_format_unsupported(self, cap_key: tuple[str, str, str]) -> None:
+        if cap_key in self._json_format_unsupported:
+            return
+        if len(self._json_format_unsupported) >= self._MAX_UNSUPPORTED_CACHE:
+            oldest = next(iter(self._json_format_unsupported))
+            del self._json_format_unsupported[oldest]
+        self._json_format_unsupported[cap_key] = None
+
+    @staticmethod
+    def _messages_have_json_hint(messages: List[Dict[str, str]]) -> bool:
+        return any("json" in (m.get("content") or "").lower() for m in messages)
+
+    @staticmethod
+    def _can_downgrade_json_format_error(err: Exception) -> bool:
+        status = getattr(err, "status_code", None)
+        if status is None:
+            status = getattr(getattr(err, "response", None), "status_code", None)
+        if status not in (400, 422):
+            return False
+        text = str(err)
+        if re.search(
+            r"invalid_api_key|invalid_authentication|api[_ ]?key[_ ]?not[_ ]?valid|api_key_invalid|"
+            r"insufficient_quota|quota_exceeded|balance_exhausted|credit_exhausted|billing_not_active|"
+            r"insufficient.*(?:balance|credit)|content_filter|data_inspection_failed|"
+            r"context.{0,24}(?:length|window|limit|exceed)|maximum\s+context|too\s+many\s+tokens|"
+            r"prompt.{0,24}too\s+(?:long|large)",
+            text,
+            re.IGNORECASE,
+        ):
+            return False
+        return True
 
     def reconfigure(
         self,
@@ -160,10 +200,23 @@ class LLMClient:
             "messages": messages,
             "temperature": temperature,
         }
-        if response_format:
+        cap_key = self._capability_key()
+        use_json_format = bool(
+            response_format
+            and cap_key not in self._json_format_unsupported
+            and self._messages_have_json_hint(messages)
+        )
+        if use_json_format:
             kwargs["response_format"] = response_format
 
-        resp = await client.chat.completions.create(**kwargs)
+        try:
+            resp = await client.chat.completions.create(**kwargs)
+        except Exception as err:
+            if not (use_json_format and self._can_downgrade_json_format_error(err)):
+                raise
+            kwargs.pop("response_format", None)
+            resp = await client.chat.completions.create(**kwargs)
+            self._mark_json_format_unsupported(cap_key)
         return resp.choices[0].message.content or ""
 
     async def _call_anthropic(
@@ -183,7 +236,7 @@ class LLMClient:
                 user_messages.append(msg)
 
         # Anthropic 不支持 response_format，通过 prompt 指令确保 JSON 输出
-        if needs_json and "JSON" not in system_prompt:
+        if needs_json and "json" not in system_prompt.lower():
             system_prompt += "\n\nIMPORTANT: You must respond with valid JSON only, no other text."
 
         kwargs: Dict[str, Any] = {
@@ -239,12 +292,16 @@ class LLMClient:
         instructions = "\n\n".join(system_parts) if system_parts else None
 
         # Codex 不支持 text.format JSON 强约束，统一走 prompt 兜底
-        if needs_json and instructions and "JSON" not in instructions:
-            instructions += "\n\nIMPORTANT: You must respond with valid JSON only, no other text."
+        if needs_json:
+            if instructions is None:
+                instructions = "IMPORTANT: You must respond with valid JSON only, no other text."
+            elif "json" not in instructions.lower():
+                instructions += "\n\nIMPORTANT: You must respond with valid JSON only, no other text."
 
         # account_id 只在 ChatGPT Codex OAuth 场景下被设置（admin.buildConnectionInfo 里只对
         # OAuth provider 注入），所以它是 Codex 后端的可靠信号。
         is_codex = bool(self._account_id)
+        cap_key = self._capability_key()
         # SDK 的 responses.stream(...) 内部固定 stream=True，不能再传 stream kwarg
         kwargs: Dict[str, Any] = {
             "model": self.model,
@@ -258,52 +315,72 @@ class LLMClient:
             kwargs["temperature"] = temperature
         if instructions:
             kwargs["instructions"] = instructions
+        use_text_json = (
+            not is_codex
+            and needs_json
+            and cap_key not in self._json_format_unsupported
+            and ("json" in (instructions or "").lower() or self._messages_have_json_hint(messages))
+        )
+        if use_text_json:
+            kwargs["text"] = {"format": {"type": "json_object"}}
         if is_codex:
             kwargs["reasoning"] = {"effort": "medium", "summary": "auto"}
             kwargs["include"] = ["reasoning.encrypted_content"]
             kwargs["extra_headers"] = {"ChatGPT-Account-Id": self._account_id}
 
-        # 手动迭代终态事件——不能用 get_final_response()，SDK 只把 response.completed
-        # 写入 _completed_response，遇 incomplete/failed 抛通用 RuntimeError 把真因丢了。
-        terminal: Optional[tuple[str, Any]] = None  # (kind, payload)，三种终态互斥
+        async def _consume(req_kwargs: Dict[str, Any]) -> str:
+            # 手动迭代终态事件——不能用 get_final_response()，SDK 只把 response.completed
+            # 写入 _completed_response，遇 incomplete/failed 抛通用 RuntimeError 把真因丢了。
+            terminal: Optional[tuple[str, Any]] = None  # (kind, payload)，三种终态互斥
 
-        async with client.responses.stream(**kwargs) as stream:
-            async for event in stream:
-                etype = getattr(event, "type", None)
-                if etype == "response.completed":
-                    terminal = ("completed", getattr(event, "response", None))
-                elif etype == "response.incomplete":
-                    resp = getattr(event, "response", None)
-                    details = getattr(resp, "incomplete_details", None) if resp else None
-                    terminal = ("incomplete", getattr(details, "reason", None) if details else None)
-                elif etype == "response.failed":
-                    resp = getattr(event, "response", None)
-                    err = getattr(resp, "error", None) if resp else None
-                    terminal = (
-                        "failed",
-                        (
-                            getattr(err, "code", None) if err else None,
-                            getattr(err, "message", "") if err else "",
-                        ),
-                    )
+            async with client.responses.stream(**req_kwargs) as stream:
+                async for event in stream:
+                    etype = getattr(event, "type", None)
+                    if etype == "response.completed":
+                        terminal = ("completed", getattr(event, "response", None))
+                    elif etype == "response.incomplete":
+                        resp = getattr(event, "response", None)
+                        details = getattr(resp, "incomplete_details", None) if resp else None
+                        terminal = ("incomplete", getattr(details, "reason", None) if details else None)
+                    elif etype == "response.failed":
+                        resp = getattr(event, "response", None)
+                        err = getattr(resp, "error", None) if resp else None
+                        terminal = (
+                            "failed",
+                            (
+                                getattr(err, "code", None) if err else None,
+                                getattr(err, "message", "") if err else "",
+                            ),
+                        )
 
-        if terminal is None:
-            raise RuntimeError("openai-responses stream ended without a terminal event")
+            if terminal is None:
+                raise RuntimeError("openai-responses stream ended without a terminal event")
 
-        kind, payload = terminal
-        if kind == "failed":
-            code, message = payload
-            raise LLMResponseFailedError(code, message)
-        if kind == "incomplete":
-            raise LLMResponseIncompleteError(payload)
-        return getattr(payload, "output_text", "") or ""
+            kind, payload = terminal
+            if kind == "failed":
+                code, message = payload
+                raise LLMResponseFailedError(code, message)
+            if kind == "incomplete":
+                raise LLMResponseIncompleteError(payload)
+            return getattr(payload, "output_text", "") or ""
+
+        try:
+            return await _consume(kwargs)
+        except Exception as err:
+            if not (use_text_json and self._can_downgrade_json_format_error(err)):
+                raise
+            downgraded_kwargs = dict(kwargs)
+            downgraded_kwargs.pop("text", None)
+            out = await _consume(downgraded_kwargs)
+            self._mark_json_format_unsupported(cap_key)
+            return out
 
     async def extract_keywords(self, text: str) -> List[str]:
         """从文本中提取关键词"""
         messages = [
             {
                 "role": "system",
-                "content": "Extract 3-8 keywords from the text. Return a JSON array of strings only.",
+                "content": 'Extract 3-8 keywords from the text. Return JSON only: {"keywords": ["..."]}',
             },
             {"role": "user", "content": text},
         ]
@@ -370,7 +447,7 @@ class LLMClient:
                     "3. Merge related events into single factual statements\n"
                     "4. Preserve all unique information, remove redundancy\n"
                     "5. Each output fact should be a single clear sentence\n"
-                    "Return a JSON array of strings."
+                    'Return JSON only: {"facts": ["..."]}'
                 ),
             },
             {"role": "user", "content": entries_text},
@@ -401,46 +478,374 @@ class LLMClient:
         return await self.chat_completion(messages, temperature=0.1)
 
 
-def extract_json(text: str) -> Any:
-    """从文本中提取 JSON，提取自 SimpleMem"""
-    text = text.strip()
-    # 直接尝试解析
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+_THINK_TAG_RE = re.compile(r"<(?:think|thinking)\b[^>]*>[\s\S]*?</(?:think|thinking)>", re.IGNORECASE)
+_GREEDY_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*)\s*```", re.IGNORECASE)
+_GLOBAL_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+_IDENT_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$-]*")
+_HEX4_RE = re.compile(r"^[0-9a-fA-F]{4}$")
+_VALID_JSON_ESCAPES = frozenset(('"', "\\", "/", "b", "f", "n", "r", "t"))
+_BAREWORD_MAP = {
+    "True": "true",
+    "False": "false",
+    "None": "null",
+    "undefined": "null",
+    "true": "true",
+    "false": "false",
+    "null": "null",
+}
+_BAREWORD_VALUES = ("true", "false", "null", "True", "False", "None")
+_MAX_SCAN_STARTS = 128
 
-    # 查找 JSON 块
-    for start_char, end_char in [("{", "}"), ("[", "]")]:
-        start_idx = text.find(start_char)
-        if start_idx == -1:
+
+def _skip_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif text.startswith("//", pos):
+            nl = text.find("\n", pos + 2)
+            pos = n if nl == -1 else nl + 1
+        elif text.startswith("/*", pos):
+            end = text.find("*/", pos + 2)
+            pos = n if end == -1 else end + 2
+        else:
+            break
+    return pos
+
+
+def _strip_trailing_comma(out: List[str]) -> None:
+    idx = len(out) - 1
+    while idx >= 0 and out[idx].strip() == "":
+        idx -= 1
+    if idx >= 0 and out[idx] == ",":
+        del out[idx:]
+
+
+def _looks_like_value_or_key_after_comma(
+    text: str, pos: int, stack: List[str],
+) -> bool:
+    k = _skip_ws_and_comments(text, pos)
+    if k >= len(text):
+        return True
+    nxt = text[k]
+    if nxt in ('"', "'", "{", "[", "}", "]", "-"):
+        return True
+    if nxt.isdigit():
+        return True
+    if stack and stack[-1] == "{":
+        m = _IDENT_RE.match(text, k)
+        if m:
+            after = _skip_ws_and_comments(text, m.end())
+            if after < len(text) and text[after] == ":":
+                return True
+        return False
+    for bw in _BAREWORD_VALUES:
+        if text.startswith(bw, k):
+            end = k + len(bw)
+            if end >= len(text) or not (text[end].isalnum() or text[end] == "_"):
+                return True
+    return False
+
+
+def _repair_json_candidate(cand: str) -> str:
+    """Repair common weak-model syntax errors in a JSON object/array candidate."""
+    n = len(cand)
+    out: List[str] = []
+    stack: List[str] = []
+    states: List[str] = []
+    in_string = False
+    quote_char = ""
+    pending_escape = False
+    i = 0
+
+    while i < n:
+        ch = cand[i]
+        if in_string:
+            if pending_escape:
+                pending_escape = False
+                if ch in _VALID_JSON_ESCAPES:
+                    out.append("\\" + ch)
+                elif quote_char == "'" and ch == "'":
+                    out.append("'")
+                elif ch == "u" and i + 4 < n and _HEX4_RE.match(cand[i + 1 : i + 5]):
+                    out.append("\\u" + cand[i + 1 : i + 5])
+                    i += 5
+                    continue
+                else:
+                    out.append("\\\\" + ch)
+                i += 1
+                continue
+
+            if ch == "\\":
+                if i + 1 >= n:
+                    out.append("\\\\")
+                else:
+                    pending_escape = True
+                i += 1
+                continue
+
+            if ch == quote_char:
+                j = _skip_ws_and_comments(cand, i + 1)
+                if j >= n:
+                    out.append('"')
+                    in_string = False
+                    i += 1
+                    continue
+
+                nxt = cand[j]
+                if stack and stack[-1] == "{" and states[-1] == "key":
+                    if nxt == ":":
+                        out.append('"')
+                        in_string = False
+                        states[-1] = "colon"
+                    else:
+                        out.append('\\"')
+                    i += 1
+                    continue
+
+                if nxt in ("}", "]"):
+                    out.append('"')
+                    in_string = False
+                elif nxt == "," and _looks_like_value_or_key_after_comma(cand, j + 1, stack):
+                    out.append('"')
+                    in_string = False
+                else:
+                    out.append('\\"')
+                i += 1
+                continue
+
+            if quote_char == "'" and ch == '"':
+                out.append('\\"')
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
+            else:
+                out.append(ch)
+            i += 1
             continue
 
-        depth = 0
-        in_string = False
-        escape_next = False
+        # Outside string
+        if ch in " \t\r\n":
+            out.append(ch)
+            i += 1
+            continue
+        if cand.startswith("//", i):
+            nl = cand.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if cand.startswith("/*", i):
+            end = cand.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ('"', "'"):
+            in_string = True
+            quote_char = ch
+            out.append('"')
+            i += 1
+            continue
+        if ch in ("{", "["):
+            stack.append(ch)
+            states.append("key" if ch == "{" else "value")
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("}", "]"):
+            expected = "{" if ch == "}" else "["
+            _strip_trailing_comma(out)
+            if stack and stack[-1] == expected:
+                stack.pop()
+                states.pop()
+            out.append(ch)
+            i += 1
+            if not stack:
+                break
+            continue
+        if ch == ",":
+            out.append(",")
+            if stack:
+                states[-1] = "key" if stack[-1] == "{" else "value"
+            i += 1
+            continue
+        if ch == ":":
+            out.append(":")
+            if stack and stack[-1] == "{":
+                states[-1] = "value"
+            i += 1
+            continue
 
-        for i in range(start_idx, len(text)):
-            char = text[i]
-            if escape_next:
-                escape_next = False
+        ident = _IDENT_RE.match(cand, i)
+        if ident:
+            word = ident.group(0)
+            end = ident.end()
+            after = _skip_ws_and_comments(cand, end)
+            if stack and stack[-1] == "{" and states[-1] == "key" and after < n and cand[after] == ":":
+                out.append(json.dumps(word))
+                states[-1] = "colon"
+            elif word in _BAREWORD_MAP:
+                out.append(_BAREWORD_MAP[word])
+            else:
+                out.append(word)
+            i = end
+            continue
+
+        out.append(ch)
+        i += 1
+
+    if in_string:
+        if pending_escape:
+            out.append("\\\\")
+        out.append('"')
+    while stack:
+        _strip_trailing_comma(out)
+        open_br = stack.pop()
+        out.append("}" if open_br == "{" else "]")
+
+    return "".join(out)
+
+
+def _collect_json_candidates(cleaned: str) -> List[tuple[str, bool]]:
+    candidates: List[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+
+    def push(raw: str, truncated: bool = False) -> None:
+        t = raw.strip()
+        if not t or t[0] not in ("{", "["):
+            return
+        key = (t, truncated)
+        if key in seen:
+            return
+        seen.add(key)
+        candidates.append(key)
+
+    push(cleaned)
+
+    greedy = _GREEDY_FENCE_RE.search(cleaned)
+    if greedy and greedy.group(1):
+        push(greedy.group(1))
+
+    for match in _GLOBAL_FENCE_RE.finditer(cleaned):
+        if match.group(1):
+            push(match.group(1))
+
+    balanced_objs: List[str] = []
+    balanced_arrs: List[str] = []
+    tail_objs: List[str] = []
+    tail_arrs: List[str] = []
+
+    scan_starts = 0
+    start = 0
+    while start < len(cleaned) and scan_starts < _MAX_SCAN_STARTS:
+        opener = cleaned[start]
+        if opener not in ("{", "["):
+            start += 1
+            continue
+        scan_starts += 1
+
+        stack = [opener]
+        in_str = False
+        quote_ch = ""
+        esc = False
+        closed_at = -1
+
+        for idx in range(start + 1, len(cleaned)):
+            ch = cleaned[idx]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == quote_ch:
+                    in_str = False
                 continue
-            if char == "\\":
-                escape_next = True
+            if ch in ('"', "'"):
+                in_str = True
+                quote_ch = ch
                 continue
-            if char == '"':
-                in_string = not in_string
+            if ch in ("{", "["):
+                stack.append(ch)
                 continue
-            if in_string:
-                continue
-            if char == start_char:
-                depth += 1
-            elif char == end_char:
-                depth -= 1
-                if depth == 0:
-                    try:
-                        return json.loads(text[start_idx : i + 1])
-                    except json.JSONDecodeError:
-                        break
+            if ch in ("}", "]"):
+                expected = "{" if ch == "}" else "["
+                if stack[-1] != expected:
+                    break
+                stack.pop()
+                if not stack:
+                    closed_at = idx
+                    break
+
+        if closed_at >= 0:
+            snippet = cleaned[start : closed_at + 1]
+            (balanced_objs if opener == "{" else balanced_arrs).append(snippet)
+            start = closed_at + 1
+            continue
+        if stack:
+            snippet = cleaned[start:]
+            (tail_objs if opener == "{" else tail_arrs).append(snippet)
+        start += 1
+
+    for snippet in (*balanced_objs, *balanced_arrs):
+        push(snippet, False)
+
+    obj_start, obj_end = cleaned.find("{"), cleaned.rfind("}")
+    arr_start, arr_end = cleaned.find("["), cleaned.rfind("]")
+    if obj_start >= 0 and obj_end > obj_start and (arr_start < 0 or obj_start < arr_start or obj_end > arr_end):
+        push(cleaned[obj_start : obj_end + 1], False)
+    if arr_start >= 0 and arr_end > arr_start and (obj_start < 0 or arr_start < obj_start or arr_end > obj_end):
+        push(cleaned[arr_start : arr_end + 1], False)
+
+    for snippet in (*tail_objs, *tail_arrs):
+        push(snippet, True)
+
+    return candidates
+
+
+def extract_json(text: str) -> Any:
+    """从 LLM 输出中容错提取并修复 JSON 对象或数组；纯自然语言或不可解析文本返回 None。"""
+    if not text:
+        return None
+    cleaned = _THINK_TAG_RE.sub("", text).strip()
+    if not cleaned:
+        return None
+
+    candidates = _collect_json_candidates(cleaned)
+    if not candidates:
+        return None
+
+    for cand, truncated in candidates:
+        if truncated:
+            continue
+        try:
+            parsed = json.loads(cand)
+            if isinstance(parsed, (dict, list)):
+                return parsed
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    for cand, _ in candidates:
+        try:
+            literal = ast.literal_eval(cand)
+            if isinstance(literal, (dict, list)):
+                return literal
+        except (SyntaxError, ValueError):
+            pass
+
+        try:
+            repaired = _repair_json_candidate(cand)
+            parsed = json.loads(repaired)
+            if isinstance(parsed, dict):
+                inner = cand.strip()[1:-1].strip()
+                if inner and ":" not in cand:
+                    continue
+                return parsed
+            if isinstance(parsed, list):
+                return parsed
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
 
     return None
