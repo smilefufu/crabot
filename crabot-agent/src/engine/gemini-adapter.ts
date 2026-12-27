@@ -5,6 +5,7 @@ import type { LLMAdapter, LLMAdapterConfig, LLMStreamParams } from './llm-adapte
 import { capToolResultForLLM, isToolResultMessage } from './llm-adapter-types.js'
 import type { EngineMessage, GeminiProviderState, LLMTokenUsage, StreamChunk, ToolUseBlock } from './types.js'
 import { fetchLlm } from './llm-fetch.js'
+import { fetchWithJsonFormatFallback, isJsonFormatUnsupported } from './llm-json.js'
 import { EmptyResponseError, HttpResponseError, StreamProtocolError, parseRetryAfterMs } from './retry-utils.js'
 import { withStreamTimeout } from './stream-timeout.js'
 
@@ -119,9 +120,15 @@ export function normalizeMessagesForGemini(messages: ReadonlyArray<EngineMessage
   return result
 }
 
-export function buildGeminiRequest(params: LLMStreamParams): Record<string, unknown> {
+export function buildGeminiRequest(
+  params: LLMStreamParams,
+  options?: { readonly omitResponseFormat?: boolean },
+): Record<string, unknown> {
   const generationConfig: Record<string, unknown> = {}
   if (params.maxTokens !== undefined) generationConfig.maxOutputTokens = params.maxTokens
+  if (params.responseFormat?.type === 'json_object' && !options?.omitResponseFormat) {
+    generationConfig.responseMimeType = 'application/json'
+  }
   if (params.thinking) {
     const value = params.thinking.custom ?? params.thinking.level
     if (typeof value === 'number') throw new Error('Numeric Gemini thinking configuration is not supported')
@@ -202,13 +209,24 @@ export class GeminiAdapter implements LLMAdapter {
   private async *streamOnce(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
     const config = this.config
     if (!config.apikey) throw new Error('Gemini API key is required')
-    const response = await fetchLlm(geminiApiUrl(config.endpoint, params.model), {
-      method: 'POST', redirect: 'error', signal: params.signal,
-      headers: { ...geminiApiHeaders(config.endpoint, config.apikey), 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildGeminiRequest(params)),
+    const useJsonFormat =
+      params.responseFormat?.type === 'json_object' &&
+      !isJsonFormatUnsupported('gemini', config.endpoint, params.model)
+    const { response, consumedErrorText } = await fetchWithJsonFormatFallback({
+      format: 'gemini',
+      endpoint: config.endpoint,
+      model: params.model,
+      enabled: useJsonFormat,
+      signal: params.signal,
+      sendRequest: (withJsonFormat) => fetchLlm(geminiApiUrl(config.endpoint, params.model), {
+        method: 'POST', redirect: 'error', signal: params.signal,
+        headers: { ...geminiApiHeaders(config.endpoint, config.apikey), 'Content-Type': 'application/json' },
+        body: JSON.stringify(buildGeminiRequest(params, { omitResponseFormat: !withJsonFormat })),
+      }),
     })
     if (!response.ok) {
-      const body = (await response.text()).split(config.apikey).join('[REDACTED]').replace(/"thoughtSignature"\s*:\s*"[^"]*"/g, '"thoughtSignature":"[REDACTED]"')
+      const rawErrorText = consumedErrorText ?? (await response.text())
+      const body = rawErrorText.split(config.apikey).join('[REDACTED]').replace(/"thoughtSignature"\s*:\s*"[^"]*"/g, '"thoughtSignature":"[REDACTED]"')
       if ([400, 401, 403, 404, 405, 422].includes(response.status) || /insufficient.*(?:balance|credit)|billing_not_active|balance_exhausted/i.test(body)) {
         throw new Error(`Gemini HTTP ${response.status}: ${body.slice(0, 300)}`)
       }

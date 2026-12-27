@@ -27,7 +27,13 @@ export type {
   LLMAdapterConfig,
   LLMStreamParams,
   LLMCallResponse,
+  LLMJsonResponseFormat,
 } from './llm-adapter-types.js'
+
+export {
+  parseLlmJson,
+  resetJsonFormatCapabilityCacheForTests,
+} from './llm-json.js'
 
 export {
   ProviderConcurrencyGate,

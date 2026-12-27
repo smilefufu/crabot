@@ -13,6 +13,7 @@ import { HttpResponseError, StreamProtocolError, parseRetryAfterMs } from './ret
 import { withStreamTimeout } from './stream-timeout.js'
 import { fetchLlm } from './llm-fetch.js'
 import { buildPromptCacheKey } from './prompt-cache-key.js'
+import { fetchWithJsonFormatFallback, hasJsonPromptHint, isJsonFormatUnsupported } from './llm-json.js'
 
 // --- Responses API Message Normalization ---
 
@@ -216,15 +217,33 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
       headers['ChatGPT-Account-Id'] = this.config.accountId
     }
 
-    const response = await fetchLlm(`${this.config.endpoint}/responses`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
+    const useJsonFormat =
+      !isCodexBackend &&
+      params.responseFormat?.type === 'json_object' &&
+      !isJsonFormatUnsupported('openai-responses', this.config.endpoint, params.model) &&
+      hasJsonPromptHint(params.systemPrompt, params.messages)
+
+    const { response, consumedErrorText } = await fetchWithJsonFormatFallback({
+      format: 'openai-responses',
+      endpoint: this.config.endpoint,
+      model: params.model,
+      enabled: useJsonFormat,
       signal: params.signal,
+      sendRequest: (withJsonFormat) => {
+        const requestBody = withJsonFormat
+          ? { ...body, text: { format: { type: 'json_object' } } }
+          : body
+        return fetchLlm(`${this.config.endpoint}/responses`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(requestBody),
+          signal: params.signal,
+        })
+      },
     })
 
     if (!response.ok) {
-      const errorText = await response.text()
+      const errorText = consumedErrorText ?? (await response.text())
       const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
       throw new HttpResponseError(response.status, errorText, 'openai-responses-adapter', retryAfter)
     }

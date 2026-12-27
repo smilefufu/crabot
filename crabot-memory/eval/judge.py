@@ -41,7 +41,7 @@ async def judge_one(
         {"role": "user", "content": user},
     ]
     try:
-        resp = await llm.chat_completion(messages, temperature=0.0)
+        resp = await llm.chat_completion(messages, temperature=0.0, response_format={"type": "json_object"})
         data = extract_json(resp) or {}
         verdict = data.get("verdict", "fail")
         return JudgeVerdict(verdict)

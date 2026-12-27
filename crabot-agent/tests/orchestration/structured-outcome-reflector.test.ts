@@ -122,4 +122,35 @@ describe('reflectStructuredOutcome', () => {
     })
     expect(r.outcome_brief).toHaveLength(200)
   })
+
+  it('无需围栏且容错思考块、未转义引号与尾逗号，一次性解析成功不触发额外重试', async () => {
+    let capturedResponseFormat: unknown
+    const adapter: LLMAdapter = {
+      stream: async function* (params) {
+        capturedResponseFormat = params.responseFormat
+        yield* chunksFromContent(
+          [{
+            type: 'text',
+            text: '<think>总结</think>\n{"outcome_brief":"按"标准"流程完成","process_highlights":["兜底切换",],}',
+          }],
+          'end_turn',
+          { inputTokens: 100, outputTokens: 50 },
+        )
+      },
+      updateConfig: () => {},
+    }
+    const r = await reflectStructuredOutcome({
+      messages: [],
+      adapter,
+      model: 'weak-model',
+      lastAssistantText: FALLBACK_TEXT,
+    })
+    expect(capturedResponseFormat).toEqual({ type: 'json_object' })
+    expect(r).toEqual({
+      outcome_brief: '按"标准"流程完成',
+      process_highlights: ['兜底切换'],
+      retries: 0,
+      fellBackToLastText: false,
+    })
+  })
 })

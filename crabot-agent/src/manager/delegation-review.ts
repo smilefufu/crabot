@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { assertExecutionProtection, ExecutionProtectionError } from '../engine/execution-protection.js'
-import { callNonStreaming } from '../engine/llm-adapter.js'
+import { callNonStreaming, parseLlmJson } from '../engine/llm-adapter.js'
 import {
   createUserMessage,
   type EngineMessage,
@@ -119,13 +119,13 @@ export interface DelegationReviewWakePayload {
 }
 
 export function parseDelegationReview(text: string, callIds: ReadonlySet<string>): ReviewVerdict {
-  const value = JSON.parse(text)
-  if (!value || !['allow', 'revise', 'uncertain'].includes(value.verdict) || !Array.isArray(value.issues)
+  const value = parseLlmJson(text) as ReviewVerdict
+  if (!value || Array.isArray(value) || !['allow', 'revise', 'uncertain'].includes(value.verdict) || !Array.isArray(value.issues)
     || (value.verdict === 'allow') !== (value.issues.length === 0)) throw new Error('Invalid review verdict')
   for (const issue of value.issues) {
     if (!issue || !Array.isArray(issue.call_ids) || !issue.call_ids.length
       || issue.call_ids.some((id: unknown) => typeof id !== 'string' || !callIds.has(id))
-      || !['source_quote', 'handoff_quote', 'impact'].every(key => typeof issue[key] === 'string')
+      || !(['source_quote', 'handoff_quote', 'impact'] as const).every(key => typeof issue[key] === 'string')
       || !issue.source_quote || !issue.impact) throw new Error('Invalid review attribution/evidence')
   }
   return value
@@ -777,6 +777,7 @@ export class DelegationReviewCoordinator {
         model: context.model,
         thinking: context.thinking,
         tools: [],
+        responseFormat: { type: 'json_object' },
         signal: job.abortController.signal,
         configChangedSignal: context.configChangedSignal,
         subscribeConfigChanged: context.subscribeConfigChanged,

@@ -12,6 +12,7 @@ const MAX_DIAGNOSTIC_BYTES = 256 * 1024
 import { withStreamTimeout } from './stream-timeout.js'
 import { fetchLlm } from './llm-fetch.js'
 import { buildPromptCacheKey } from './prompt-cache-key.js'
+import { fetchWithJsonFormatFallback, hasJsonPromptHint, isJsonFormatUnsupported } from './llm-json.js'
 
 // --- OpenAI Message Types ---
 
@@ -278,18 +279,35 @@ export class OpenAIAdapter implements LLMAdapter {
       body.tools = tools
     }
 
-    const response = await fetchLlm(`${this.config.endpoint}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.config.apikey}`,
-      },
-      body: JSON.stringify(body),
+    const useJsonFormat =
+      params.responseFormat?.type === 'json_object' &&
+      !isJsonFormatUnsupported(this.format, this.config.endpoint, params.model) &&
+      hasJsonPromptHint(params.systemPrompt, params.messages)
+
+    const { response, consumedErrorText } = await fetchWithJsonFormatFallback({
+      format: this.format,
+      endpoint: this.config.endpoint,
+      model: params.model,
+      enabled: useJsonFormat,
       signal: params.signal,
+      sendRequest: (withJsonFormat) => {
+        const requestBody = withJsonFormat
+          ? { ...body, response_format: { type: 'json_object' } }
+          : body
+        return fetchLlm(`${this.config.endpoint}/chat/completions`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${this.config.apikey}`,
+          },
+          body: JSON.stringify(requestBody),
+          signal: params.signal,
+        })
+      },
     })
 
     if (!response.ok) {
-      const errorText = await response.text()
+      const errorText = consumedErrorText ?? (await response.text())
       const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
       throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
     }

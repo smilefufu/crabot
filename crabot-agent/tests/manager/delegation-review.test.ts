@@ -873,4 +873,29 @@ describe('async background delegation review & fail-open coordinator', () => {
     expect(f.dispatch).not.toHaveBeenCalled()
     expect(f.requests).toHaveLength(0)
   })
+
+  it('requests json_object responseFormat and parses weak-model fenced/think JSON with unescaped quotes and trailing commas', async () => {
+    const dirtyReply = [
+      '<think>检查 {call_ids} 草稿</think>',
+      '```json',
+      '{"verdict":"revise","issues":[{"call_ids":["a"],"source_quote":"用户要求"先做检查"","handoff_quote":"","impact":"直接实施了",}],}',
+      '```',
+    ].join('\n')
+    const f = fixture([dirtyReply])
+    await submitAndWait(f, f.context)
+
+    expect(f.requests).toHaveLength(1)
+    expect(f.requests[0].responseFormat).toEqual({ type: 'json_object' })
+    expect(f.dispatch).not.toHaveBeenCalled()
+    expect(f.wakes).toHaveLength(1)
+    expect(f.wakes[0].outcome).toBe('revise')
+    expect(f.wakes[0].issues).toEqual([
+      {
+        call_ids: ['a'],
+        source_quote: '用户要求"先做检查"',
+        handoff_quote: '',
+        impact: '直接实施了',
+      },
+    ])
+  })
 })

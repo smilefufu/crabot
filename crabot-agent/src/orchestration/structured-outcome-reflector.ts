@@ -1,7 +1,7 @@
 import type { EngineMessage } from '../engine/types.js'
 import { createUserMessage, createAssistantMessage } from '../engine/types.js'
 import type { LLMAdapter } from '../engine/llm-adapter-types.js'
-import { callNonStreaming } from '../engine/llm-adapter-types.js'
+import { callNonStreaming, parseLlmJson } from '../engine/llm-adapter-types.js'
 
 const MAX_BRIEF_LEN = 200
 const MAX_HIGHLIGHTS = 3
@@ -20,8 +20,6 @@ const REFLECT_PROMPT =
   '只输出 JSON 块，不要其他文字。'
 
 const FIX_PROMPT_HEADER = '上次 JSON 输出有问题：'
-
-const FENCE_RE = /```json\s*\n([\s\S]*?)\n```/
 
 interface ReflectorParams {
   readonly messages: readonly EngineMessage[]
@@ -43,15 +41,13 @@ type ParseAttempt =
   | { readonly ok: false; readonly error: string }
 
 function parseAndValidate(text: string): ParseAttempt {
-  const match = text.match(FENCE_RE)
-  const raw = match ? match[1] : text.trim()
   let parsed: unknown
   try {
-    parsed = JSON.parse(raw)
+    parsed = parseLlmJson(text)
   } catch (e) {
     return { ok: false, error: `JSON 语法错误：${e instanceof Error ? e.message : String(e)}` }
   }
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     return { ok: false, error: 'JSON 顶层必须是 object' }
   }
   const obj = parsed as Record<string, unknown>
@@ -87,6 +83,7 @@ export async function reflectStructuredOutcome(params: ReflectorParams): Promise
       systemPrompt: '',
       tools: [],
       model: params.model,
+      responseFormat: { type: 'json_object' },
     })
     const text = response.content
       .filter((b): b is { readonly type: 'text'; readonly text: string } => b.type === 'text')

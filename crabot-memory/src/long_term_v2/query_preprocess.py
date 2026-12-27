@@ -75,7 +75,7 @@ async def preprocess_query(
         {"role": "user", "content": f"Query: {query}\nRecent entities: {ent_text}"},
     ]
     try:
-        resp = await llm.chat_completion(messages, temperature=0.0)
+        resp = await llm.chat_completion(messages, temperature=0.0, response_format={"type": "json_object"})
         data = extract_json(resp)
         if isinstance(data, dict):
             canonical = data.get("canonical") or query

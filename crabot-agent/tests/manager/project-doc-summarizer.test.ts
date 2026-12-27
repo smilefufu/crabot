@@ -94,4 +94,25 @@ describe('project doc summarizer', () => {
     const result = await summarizer.summarize({ path: 'a.md', digest: 'd', text: '第一行\n第二行' })
     expect(result).toEqual({ summary: '摘要', quotes: [{ start_line: 1, end_line: 1, text: '第一行' }], uncertain: true })
   })
+
+  it('下发 json_object 并兼容思考块、引文未转义引号与内嵌代码块', async () => {
+    const captured: { params?: LLMStreamParams } = {}
+    const summarizer = createProjectDocSummarizer({
+      adapter: () => adapterWith([
+        {
+          type: 'text_delta',
+          text: '<think>{draft}</think>\n```json\n{"summary":"执行 ```bash\\npnpm test\\n```","quotes":[{"start_line":1,"end_line":1,"text":"规则说"先验证""}],}\n```',
+        },
+        { type: 'message_end', stopReason: 'end_turn' },
+      ], captured),
+      model: 'cost-model',
+    })
+
+    const result = await summarizer.summarize({ path: 'AGENTS.md', digest: 'd2', text: '规则说"先验证"' })
+    expect(captured.params?.responseFormat).toEqual({ type: 'json_object' })
+    expect(result).toEqual({
+      summary: '执行 ```bash\npnpm test\n```',
+      quotes: [{ start_line: 1, end_line: 1, text: '规则说"先验证"' }],
+    })
+  })
 })
