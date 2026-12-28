@@ -156,4 +156,106 @@ describe('Agent → Channel get_history 参数透传与结果映射', () => {
     }])
     expect(tool.description).toContain('主聊天')
   })
+
+  it('file 消息按存在性透出 handle / status / file_path / size，文本与图片消息不泄漏', async () => {
+    const call = vi.fn(async (port: number, method: string) => {
+      if (port === 19001 && method === 'resolve_friend') return { friend: null }
+      if (port === 19009 && method === 'get_history') {
+        return {
+          items: [
+            {
+              platform_message_id: 'msg-text',
+              sender: { platform_user_id: 'u1', platform_display_name: 'User' },
+              content: { type: 'text', text: '统计一下' },
+              features: { is_mention_crab: false },
+              platform_timestamp: '2026-12-28T01:00:00.000Z',
+            },
+            {
+              platform_message_id: 'msg-img',
+              sender: { platform_user_id: 'u1', platform_display_name: 'User' },
+              content: { type: 'image', text: '[图片]', file_path: '/tmp/secret.png', handle: 'should-not-leak' },
+              features: { is_mention_crab: false },
+              platform_timestamp: '2026-12-28T01:00:01.000Z',
+            },
+            {
+              platform_message_id: 'msg-file-pending',
+              sender: { platform_user_id: 'u1', platform_display_name: 'User' },
+              content: {
+                type: 'file',
+                text: 'M-问题汇总.xlsx',
+                filename: 'M-问题汇总.xlsx',
+                handle: 'fm_de474909e85b',
+                status: 'not_fetched',
+                size: 27339848,
+              },
+              features: { is_mention_crab: false },
+              platform_timestamp: '2026-12-28T01:00:02.000Z',
+            },
+            {
+              platform_message_id: 'msg-file-ready',
+              sender: { platform_user_id: 'u1', platform_display_name: 'User' },
+              content: {
+                type: 'file',
+                text: 'done.pdf',
+                filename: 'done.pdf',
+                file_path: '/data/media/done.pdf',
+                handle: 'fm_ready123456',
+                status: 'ready',
+                size: 4096,
+              },
+              features: { is_mention_crab: false },
+              platform_timestamp: '2026-12-28T01:00:03.000Z',
+            },
+          ],
+        }
+      }
+      throw new Error(`unexpected RPC ${port}/${method}`)
+    })
+
+    const out = await getHistoryTool(call).handler({
+      channel_id: 'wechat-1',
+      session_id: 's1',
+      limit: 10,
+    })
+
+    expect(JSON.parse(out.content[0].text)).toEqual({
+      messages: [
+        {
+          platform_message_id: 'msg-text',
+          sender_name: 'User',
+          content: '统计一下',
+          content_type: 'text',
+          timestamp: '2026-12-28T01:00:00.000Z',
+        },
+        {
+          platform_message_id: 'msg-img',
+          sender_name: 'User',
+          content: '[图片]',
+          content_type: 'image',
+          timestamp: '2026-12-28T01:00:01.000Z',
+        },
+        {
+          platform_message_id: 'msg-file-pending',
+          sender_name: 'User',
+          content: 'M-问题汇总.xlsx',
+          content_type: 'file',
+          handle: 'fm_de474909e85b',
+          status: 'not_fetched',
+          size: 27339848,
+          timestamp: '2026-12-28T01:00:02.000Z',
+        },
+        {
+          platform_message_id: 'msg-file-ready',
+          sender_name: 'User',
+          content: 'done.pdf',
+          content_type: 'file',
+          file_path: '/data/media/done.pdf',
+          handle: 'fm_ready123456',
+          status: 'ready',
+          size: 4096,
+          timestamp: '2026-12-28T01:00:03.000Z',
+        },
+      ],
+    })
+  })
 })
