@@ -49,6 +49,55 @@ describe('withStreamTimeout', () => {
     await expect(drain(gen)).rejects.toMatchObject({ name: 'StreamTimeoutError', phase: 'ttfb' })
   })
 
+  it('握手元事件 message_start 不切入 idle：之后 240s（>120s idle、<600s ttfb）到达首个实质 chunk 正常完成；满 600s 仍抛 ttfb', async () => {
+    vi.useFakeTimers()
+    vi.stubEnv('CRABOT_STREAM_TTFB_MS', '')
+    vi.stubEnv('CRABOT_STREAM_IDLE_MS', '')
+    vi.resetModules()
+    try {
+      const { withStreamTimeout } = await import('../../src/engine/stream-timeout')
+      const out: Array<{ type: string; text?: string }> = []
+      const okPromise = drain(withStreamTimeout(async function* (signal) {
+        yield { type: 'message_start' }
+        await delay(240_000, signal)
+        yield { type: 'text_delta', text: 'after-slow-prefill' }
+        await delay(10_000, signal)
+        yield { type: 'message_end' }
+      }, undefined), out)
+
+      await vi.advanceTimersByTimeAsync(250_000)
+      await okPromise
+      expect(out).toEqual([
+        { type: 'message_start' },
+        { type: 'text_delta', text: 'after-slow-prefill' },
+        { type: 'message_end' },
+      ])
+
+      const timeoutResult = drain(withStreamTimeout(async function* (signal) {
+        yield { type: 'message_start' }
+        await delay(650_000, signal)
+        yield { type: 'text_delta', text: 'too-late' }
+      }, undefined)).catch(e => e)
+      await vi.advanceTimersByTimeAsync(599_999)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(await timeoutResult).toMatchObject({ name: 'StreamTimeoutError', phase: 'ttfb', timeoutMs: 600_000 })
+
+      const idleAfterRealChunk = drain(withStreamTimeout(async function* (signal) {
+        yield { type: 'message_start' }
+        await delay(240_000, signal)
+        yield { type: 'text_delta', text: 'first' }
+        await delay(130_000, signal)
+        yield { type: 'text_delta', text: 'second' }
+      }, undefined)).catch(e => e)
+      await vi.advanceTimersByTimeAsync(240_000 + 120_000)
+      expect(await idleAfterRealChunk).toMatchObject({ name: 'StreamTimeoutError', phase: 'idle', timeoutMs: 120_000 })
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllEnvs()
+    }
+  })
+
   it('相邻 chunk 间隔超空闲阈值 → StreamTimeoutError(idle)，已收到的 chunk 保留', async () => {
     const out: number[] = []
     const gen = withStreamTimeout<number>(

@@ -84,6 +84,7 @@ export async function reflectStructuredOutcome(params: ReflectorParams): Promise
       tools: [],
       model: params.model,
       responseFormat: { type: 'json_object' },
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
     })
     const text = response.content
       .filter((b): b is { readonly type: 'text'; readonly text: string } => b.type === 'text')

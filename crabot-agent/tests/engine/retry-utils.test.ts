@@ -2,6 +2,10 @@ import {
   isContextWindowError,
   canProbeShrinkOnCompactionError,
   StreamProtocolError,
+  CONNECTION_RECOVERY_MAX_ELAPSED_MS,
+  IDLE_STREAM_TIMEOUT_MAX_RETRIES,
+  isFirstResponseTimeoutError,
+  isIdleStreamTimeoutError,
 } from '../../src/engine/retry-utils.js'
 import { describe, it, expect, vi } from 'vitest'
 import {
@@ -42,9 +46,42 @@ interface Chunk {
 const isMaterial = (c: Chunk) => c.type !== 'message_start'
 
 describe('streamWithRetry', () => {
-  it('classifies connection failures for long recovery and caps the delay', () => {
+  it('classifies connection failures for long recovery and excludes wait timeouts', () => {
     vi.spyOn(Math, 'random').mockReturnValue(0.5)
-    expect(isConnectionRecoveryError(new StreamTimeoutError('ttfb', 90_000))).toBe(true)
+    expect(isConnectionRecoveryError(new StreamTimeoutError('ttfb', 600_000))).toBe(false)
+    expect(isConnectionRecoveryError(new StreamTimeoutError('idle', 120_000))).toBe(false)
+    expect(isConnectionRecoveryError(
+      Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('headers timeout'), { code: 'UND_ERR_HEADERS_TIMEOUT' }) }),
+    )).toBe(false)
+    expect(isConnectionRecoveryError(
+      Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('body timeout'), { code: 'UND_ERR_BODY_TIMEOUT' }) }),
+    )).toBe(false)
+    const apiTimeout = Object.assign(new Error('Request timed out.'), { name: 'APIConnectionTimeoutError' })
+    expect(isFirstResponseTimeoutError(apiTimeout)).toBe(true)
+    expect(isRetryableError(apiTimeout)).toBe(true)
+    expect(isConnectionRecoveryError(apiTimeout)).toBe(false)
+
+    // Simulated Anthropic SDK 0.30 instance where .name === 'Error' and class name is on constructor.name.
+    class APIConnectionTimeoutError extends Error {}
+    class APIConnectionError extends Error {}
+    const sdkTimeout = new APIConnectionTimeoutError('Request timed out.')
+    const sdkConn = new APIConnectionError('Connection error.')
+    expect(sdkTimeout.name).toBe('Error')
+    expect(isFirstResponseTimeoutError(sdkTimeout)).toBe(true)
+    expect(isRetryableError(sdkTimeout)).toBe(true)
+    expect(isConnectionRecoveryError(sdkTimeout)).toBe(false)
+    expect(isFirstResponseTimeoutError(sdkConn)).toBe(false)
+    expect(isRetryableError(sdkConn)).toBe(true)
+    expect(isConnectionRecoveryError(sdkConn)).toBe(true)
+
+    expect(isIdleStreamTimeoutError(new StreamTimeoutError('idle', 120_000))).toBe(true)
+    expect(isIdleStreamTimeoutError(new StreamTimeoutError('ttfb', 600_000))).toBe(false)
+    expect(IDLE_STREAM_TIMEOUT_MAX_RETRIES).toBe(1)
+    expect(CONNECTION_RECOVERY_MAX_ELAPSED_MS).toBe(900_000)
+
+    expect(isConnectionRecoveryError(makeRetryableError())).toBe(true)
+    expect(isConnectionRecoveryError(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }))).toBe(true)
+    expect(isConnectionRecoveryError(new StreamProtocolError('ended without finish_reason'))).toBe(true)
     expect(isConnectionRecoveryError(new HttpResponseError(401, 'bad key', 'test'))).toBe(false)
     expect(computeConnectionRecoveryDelayMs(0)).toBe(5_000)
     expect(computeConnectionRecoveryDelayMs(99)).toBe(CONNECTION_RECOVERY_MAX_DELAY_MS)

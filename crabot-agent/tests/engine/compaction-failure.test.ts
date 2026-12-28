@@ -315,7 +315,7 @@ describe('上下文压缩重试期配置热切换', () => {
     expect(progress.filter((e) => e.type === 'llm_retry')).toEqual([
       expect.objectContaining({
         type: 'llm_retry',
-        retryMode: 'connection_recovery',
+        retryMode: 'bounded_retry',
       }),
     ])
     expect(listeners.size).toBe(0)

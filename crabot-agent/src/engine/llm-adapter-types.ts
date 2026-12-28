@@ -7,14 +7,18 @@ import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
 import { type LLMJsonResponseFormat, parseLlmJson } from './llm-json.js'
 import {
+  CONNECTION_RECOVERY_MAX_ELAPSED_MS,
   DEFAULT_MAX_RETRIES,
   DEFAULT_RETRY_DELAY_MS,
+  IDLE_STREAM_TIMEOUT_MAX_RETRIES,
   OVERLOADED_WITHOUT_RETRY_AFTER_MAX_RETRIES,
   RETRY_AFTER_MAX_MS,
   computeRetryDelayMs,
   computeConnectionRecoveryDelayMs,
   getRetryAfterMs,
   interruptibleSleep,
+  isFirstResponseTimeoutError,
+  isIdleStreamTimeoutError,
   isOverloadedWithoutRetryAfter,
   isRetryableError,
   isConnectionRecoveryError,
@@ -254,11 +258,14 @@ async function withStreamConsumptionRetry(
     ...(params.thinking !== undefined ? { thinking: params.thinking } : {}),
   }
   let generic429Count = 0
+  let idleTimeoutCount = 0
   let appliedGeneration = params.initialConfigGeneration ?? params.configGeneration?.()
   // 每次消费配置变更授予 1 次额外 attempt 预算（封顶 maxRetries）——变更本身不挤占
   // 旧 provider 已消耗的配额（协议 3.6.17「不消耗 attempt 配额」），且配置抖动下
   // 总尝试仍有界（≤ 2×(maxRetries+1)）。新 provider 的 429 计数独立起算。
   let configSwitchBudget = 0
+  let recoveryAttempt = 0
+  let recoveryStartedAt: number | undefined
 
   const applySwap = (update: LLMConfigSwap): void => {
     if (update.adapter) currentAdapter = update.adapter
@@ -284,12 +291,14 @@ async function withStreamConsumptionRetry(
       configSwitchBudget = Math.min(configSwitchBudget + 1, maxRetries)
     }
     generic429Count = 0
+    idleTimeoutCount = 0
+    recoveryAttempt = 0
+    recoveryStartedAt = undefined
     if (update) applySwap(update)
   }
 
   let lastError: unknown
   let attempt = 0
-  let recoveryAttempt = 0
   const callId = randomUUID()
   let requestAttempt = 0
   for (;;) {
@@ -302,6 +311,9 @@ async function withStreamConsumptionRetry(
       applySwap(preparationSwap)
       if (preparationSwap.appliedGeneration !== undefined) appliedGeneration = preparationSwap.appliedGeneration
       generic429Count = 0
+      idleTimeoutCount = 0
+      recoveryAttempt = 0
+      recoveryStartedAt = undefined
     }
     if (params.assertExecutionProtectionReady) await assertExecutionProtection(params.assertExecutionProtectionReady)
     if (params.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -326,7 +338,6 @@ async function withStreamConsumptionRetry(
       })
       if (lease.status === 'config_changed') {
         await applyConfigChange(false)
-        recoveryAttempt = 0
         continue
       }
       releaseSlot = lease.release
@@ -447,11 +458,19 @@ async function withStreamConsumptionRetry(
         throw enrichGiveUp(err, requestAttempt, elapsedMs())
       }
       if (configChanged) {
-        recoveryAttempt = 0
         continue
       }
       if (connectionRecovery) {
+        const now = Date.now()
+        recoveryStartedAt ??= now
+        const remainingRecoveryMs = CONNECTION_RECOVERY_MAX_ELAPSED_MS - (now - recoveryStartedAt)
+        if (remainingRecoveryMs <= 0) {
+          throw enrichGiveUp(err, requestAttempt, elapsedMs())
+        }
         const actualDelay = computeConnectionRecoveryDelayMs(recoveryAttempt++)
+        if (actualDelay > remainingRecoveryMs) {
+          throw enrichGiveUp(err, requestAttempt, elapsedMs())
+        }
         observeRetry(err, 'connection_recovery', actualDelay)
         console.error(
           `[callNonStreaming] connection recovery attempt ${recoveryAttempt} failed, retrying in ${actualDelay}ms:`,
@@ -472,13 +491,24 @@ async function withStreamConsumptionRetry(
           abortSignal: params.signal,
           configChangedSignal: params.configChangedSignal,
           subscribeConfigChanged: params.subscribeConfigChanged,
-          onConfigChanged: async () => {
-            await applyConfigChange()
-            recoveryAttempt = 0
-          },
+          onConfigChanged: () => applyConfigChange(),
         })
         attempt++
         continue
+      }
+      // 首响应超时（600s TTFB / 底层 headers/body/API 超时）：当前配置 0 次重试直败。
+      if (isFirstResponseTimeoutError(err)) {
+        throw enrichGiveUp(err, requestAttempt, elapsedMs())
+      }
+      // 流生成期空闲超时（120s idle）：当前配置最多重试 1 次（受 maxRetries 封顶）。
+      const idleTimeout = isIdleStreamTimeoutError(err)
+      let idleMaxRetries = 0
+      if (idleTimeout) {
+        idleMaxRetries = Math.min(maxRetries, IDLE_STREAM_TIMEOUT_MAX_RETRIES)
+        idleTimeoutCount++
+        if (idleTimeoutCount > idleMaxRetries) {
+          throw enrichGiveUp(err, requestAttempt, elapsedMs())
+        }
       }
       // Retry-After 超上限：provider 要求等的时间比总预算还长，不再等待，按重试耗尽失败
       // （错误上带尝试次数/总耗时，可诊断）。
@@ -493,10 +523,13 @@ async function withStreamConsumptionRetry(
           throw enrichGiveUp(err, requestAttempt, elapsedMs())
         }
       }
+      const boundedMaxAttempts = idleTimeout
+        ? requestAttempt + (idleMaxRetries - idleTimeoutCount) + 1
+        : maxRetries + configSwitchBudget + 1
       const actualDelay = computeRetryDelayMs(attempt, delayMs, true, retryAfterMs)
-      observeRetry(err, 'bounded_retry', actualDelay, maxRetries + configSwitchBudget + 1)
+      observeRetry(err, 'bounded_retry', actualDelay, boundedMaxAttempts)
       console.error(
-        `[callNonStreaming] stream attempt ${attempt + 1}/${maxRetries + configSwitchBudget + 1} failed, retrying in ${actualDelay}ms (backoff):`,
+        `[callNonStreaming] stream attempt ${attempt + 1}/${boundedMaxAttempts} failed, retrying in ${actualDelay}ms (backoff):`,
         err,
       )
       try {
@@ -504,7 +537,7 @@ async function withStreamConsumptionRetry(
           retryMode: 'bounded_retry',
           elapsedMs: elapsedMs(),
           attempt: attempt + 1,
-          maxAttempts: maxRetries + configSwitchBudget + 1,
+          maxAttempts: boundedMaxAttempts,
           delayMs: actualDelay,
           error: err instanceof Error ? err : new Error(String(err)),
           source: 'stream',

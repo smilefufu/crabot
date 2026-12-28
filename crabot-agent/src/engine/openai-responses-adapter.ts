@@ -292,7 +292,17 @@ export class OpenAIResponsesAdapter implements LLMAdapter {
             const encodedId = `${item.call_id}|${item.id}`
             activeFunctionCalls.set(item.id, { encodedId, name: item.name ?? '' })
             yield { type: 'tool_use_start', id: encodedId, name: item.name ?? '' }
+          } else if (typeof item?.type === 'string' && (item.type === 'reasoning' || item.type.startsWith('reasoning.'))) {
+            yield { type: 'heartbeat' }
           }
+          break
+        }
+
+        case 'response.reasoning_summary_part.added':
+        case 'response.reasoning_summary_text.delta':
+        case 'response.reasoning_text.delta':
+        case 'response.reasoning.delta': {
+          yield { type: 'heartbeat' }
           break
         }
 

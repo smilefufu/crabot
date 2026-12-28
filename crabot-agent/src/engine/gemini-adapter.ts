@@ -249,7 +249,9 @@ export class GeminiAdapter implements LLMAdapter {
       if (event.error) throw new Error('Gemini returned an error event')
       if (object(event.promptFeedback) && event.promptFeedback.blockReason) throw new Error('Gemini blocked the request')
       if (!started) { started = true; yield { type: 'message_start', messageId: randomUUID() } }
-      yield { type: 'heartbeat' }
+      const hasActivity = event.usageMetadata !== undefined
+        || (Array.isArray(event.candidates) && event.candidates.length > 0)
+      if (hasActivity) yield { type: 'heartbeat' }
       if (event.usageMetadata !== undefined) usage = usageOf(event.usageMetadata) ?? usage
       const candidates = event.candidates
       if (candidates === undefined) continue

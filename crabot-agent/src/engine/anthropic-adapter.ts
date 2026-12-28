@@ -13,7 +13,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/messages'
 import { proxyManager } from 'crabot-shared'
 import type { LLMAdapter, LLMAdapterConfig, LLMStreamParams, LLMThinkingConfig } from './llm-adapter-types.js'
-import { withStreamTimeout } from './stream-timeout.js'
+import { STREAM_TTFB_MS, withStreamTimeout } from './stream-timeout.js'
 import { HttpResponseError, parseRetryAfterMs } from './retry-utils.js'
 import { isToolResultMessage, mergeConsecutiveUserMessages, capToolResultForLLM } from './llm-adapter-types.js'
 import type {
@@ -235,6 +235,7 @@ export class AnthropicAdapter implements LLMAdapter {
       baseURL: config.endpoint,
       apiKey: config.apikey,
       httpAgent: proxyManager.getHttpsAgent(),
+      timeout: STREAM_TTFB_MS,
       // Retries are handled by callNonStreaming()（唯一缓冲整流重试层）。
       maxRetries: 0,
     })
@@ -356,7 +357,7 @@ export class AnthropicAdapter implements LLMAdapter {
             yield { type: 'message_start', messageId: event.message.id }
             break
 
-          case 'content_block_start':
+          case 'content_block_start': {
             if (event.content_block.type === 'tool_use') {
               currentToolId = event.content_block.id
               yield {
@@ -364,10 +365,16 @@ export class AnthropicAdapter implements LLMAdapter {
                 id: event.content_block.id,
                 name: event.content_block.name,
               }
+            } else {
+              const blockType = (event.content_block as { type?: string }).type
+              if (blockType === 'thinking' || blockType === 'redacted_thinking') {
+                yield { type: 'heartbeat' }
+              }
             }
             break
+          }
 
-          case 'content_block_delta':
+          case 'content_block_delta': {
             if (event.delta.type === 'text_delta') {
               yield { type: 'text_delta', text: event.delta.text }
             } else if (event.delta.type === 'input_json_delta') {
@@ -376,8 +383,14 @@ export class AnthropicAdapter implements LLMAdapter {
                 id: currentToolId ?? '',
                 inputJson: event.delta.partial_json,
               }
+            } else {
+              const deltaType = (event.delta as { type?: string }).type
+              if (deltaType === 'thinking_delta' || deltaType === 'signature_delta') {
+                yield { type: 'heartbeat' }
+              }
             }
             break
+          }
 
           case 'content_block_stop':
             if (currentToolId !== null) {

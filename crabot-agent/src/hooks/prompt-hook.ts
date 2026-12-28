@@ -32,6 +32,7 @@ export async function runPromptHook(params: RunPromptHookParams): Promise<HookRe
     tools: [],
     model,
     responseFormat: { type: 'json_object' },
+    retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
     ...(maxTokens !== undefined ? { maxTokens } : {}),
   })
 

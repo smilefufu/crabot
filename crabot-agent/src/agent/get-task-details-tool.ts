@@ -196,6 +196,7 @@ async function compressWithDigestLLM(
       tools: [],
       model: modelId,
       maxTokens: 2000,
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
     })
     const text = result.content
       .filter(b => b.type === 'text')

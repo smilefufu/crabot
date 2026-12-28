@@ -152,7 +152,7 @@ describe('runEngine', () => {
       const adapter: LLMAdapter = {
         updateConfig() {},
         async *stream() {
-          if (attempts++ === 0) throw new StreamTimeoutError('ttfb', 90_000)
+          if (attempts++ === 0) throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
           yield* chunksFromContent([{ type: 'text', text: '恢复后的结果' }], 'end_turn')
         },
       }

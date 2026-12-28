@@ -681,4 +681,162 @@ describe('callNonStreaming', () => {
     })).rejects.toMatchObject({ status: 401 })
     expect(attempt).toBe(1)
   })
+
+  it.each([
+    ['StreamTimeoutError(ttfb)', () => new StreamTimeoutError('ttfb', 600_000)],
+    ['UND_ERR_HEADERS_TIMEOUT', () => Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' }),
+    })],
+    ['APIConnectionTimeoutError', () => Object.assign(new Error('Request timed out.'), { name: 'APIConnectionTimeoutError' })],
+  ])('fails fast with 0 retries on first-response timeout (%s) when config is unchanged', async (_label, makeError) => {
+    let attempt = 0
+    const onRetry = vi.fn()
+    const adapter: LLMAdapter = {
+      async *stream(): AsyncGenerator<StreamChunk> {
+        attempt++
+        throw makeError()
+      },
+      updateConfig() {},
+    }
+
+    await expect(callNonStreaming(adapter, { ...defaultParams, onRetry })).rejects.toThrow(/1 次尝试/)
+    expect(attempt).toBe(1)
+    expect(onRetry).not.toHaveBeenCalled()
+  })
+
+  it('still swaps immediately on first-response ttfb timeout when configGeneration advances', async () => {
+    let generation = 1
+    let attempt = 0
+    const modelsSeen: string[] = []
+    const adapterA: LLMAdapter = {
+      async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+        attempt++
+        modelsSeen.push(params.model)
+        generation = 2
+        throw new StreamTimeoutError('ttfb', 600_000)
+      },
+      updateConfig() {},
+    }
+    const adapterB: LLMAdapter = {
+      async *stream(params: LLMStreamParams): AsyncGenerator<StreamChunk> {
+        attempt++
+        modelsSeen.push(params.model)
+        yield { type: 'text_delta', text: 'switched' }
+        yield { type: 'message_end', stopReason: 'end_turn' }
+      },
+      updateConfig() {},
+    }
+
+    const res = await callNonStreaming(adapterA, {
+      ...defaultParams,
+      model: 'slow-local',
+      initialConfigGeneration: 1,
+      configGeneration: () => generation,
+      onConfigChanged: async () => ({ adapter: adapterB, model: 'cloud-backup' }),
+    })
+    expect(attempt).toBe(2)
+    expect(modelsSeen).toEqual(['slow-local', 'cloud-backup'])
+    expect(res.content).toEqual([{ type: 'text', text: 'switched' }])
+  })
+
+  it('retries idle StreamTimeoutError at most once via bounded_retry before giving up', async () => {
+    vi.useFakeTimers()
+    try {
+      let attempt = 0
+      const retryEvents: Array<{ retryMode: string; maxAttempts: number }> = []
+      const adapter: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          attempt++
+          yield { type: 'text_delta', text: 'partial' }
+          throw new StreamTimeoutError('idle', 120_000)
+        },
+        updateConfig() {},
+      }
+
+      const promise = callNonStreaming(adapter, {
+        ...defaultParams,
+        onRetry: (e) => retryEvents.push({ retryMode: e.retryMode, maxAttempts: e.maxAttempts }),
+      }).catch((err) => err)
+
+      await vi.runAllTimersAsync()
+      const caught = await promise
+      expect(attempt).toBe(2)
+      expect(retryEvents).toEqual([{ retryMode: 'bounded_retry', maxAttempts: 2 }])
+      expect(caught).toBeInstanceOf(Error)
+      expect((caught as Error).message).toContain('2 次尝试')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('caps true network connection_recovery at 15 minutes total window and resets timer on config switch', async () => {
+    vi.useFakeTimers()
+    const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5)
+    try {
+      // 1) 持续真断连在累计接近 15 分钟且剩余窗口不足下一次退避时停止
+      let attempt = 0
+      const retryModes: string[] = []
+      const deadAdapter: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          attempt++
+          throw Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+        },
+        updateConfig() {},
+      }
+
+      const p1 = callNonStreaming(deadAdapter, {
+        ...defaultParams,
+        onRetry: (e) => retryModes.push(e.retryMode),
+      }).catch((err) => err)
+      await vi.runAllTimersAsync()
+      const caught1 = await p1
+      // 5 + 10 + 20 + 40 + 13*60 = 855s；第 18 次失败剩余 45s < 下次 60s 退避，直接收口
+      expect(attempt).toBe(18)
+      expect(retryModes.every((m) => m === 'connection_recovery')).toBe(true)
+      expect((caught1 as Error).message).toContain('18 次尝试')
+
+      // 2) 在第 14 分钟热切换配置后清零 15 分钟窗口，新 provider 拥有独立 15 分钟窗口
+      let generation = 1
+      let oldAttempts = 0
+      let newAttempts = 0
+      const oldProvider: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          oldAttempts++
+          throw Object.assign(new Error('connect ECONNREFUSED old'), { code: 'ECONNREFUSED' })
+        },
+        updateConfig() {},
+      }
+      const newProvider: LLMAdapter = {
+        async *stream(): AsyncGenerator<StreamChunk> {
+          newAttempts++
+          throw Object.assign(new Error('connect ECONNREFUSED new'), { code: 'ECONNREFUSED' })
+        },
+        updateConfig() {},
+      }
+
+      const configChanged = new AbortController()
+      const p2 = callNonStreaming(oldProvider, {
+        ...defaultParams,
+        model: 'old-m',
+        initialConfigGeneration: 1,
+        configGeneration: () => generation,
+        configChangedSignal: configChanged.signal,
+        onConfigChanged: async () => ({ adapter: newProvider, model: 'new-m' }),
+      }).catch((err) => err)
+
+      await vi.advanceTimersByTimeAsync(14 * 60 * 1000)
+      expect(oldAttempts).toBe(17)
+      expect(newAttempts).toBe(0)
+      generation = 2
+      configChanged.abort()
+
+      await vi.runAllTimersAsync()
+      const caught2 = await p2
+      expect(newAttempts).toBe(18)
+      expect((caught2 as Error).message).toContain('connect ECONNREFUSED new')
+    } finally {
+      randomSpy.mockRestore()
+      vi.useRealTimers()
+    }
+  })
 })
