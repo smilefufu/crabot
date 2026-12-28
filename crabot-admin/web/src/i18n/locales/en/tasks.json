@@ -40,7 +40,7 @@
     "colRecentActivity": "Recent Activity",
     "statusRunning": "Running",
     "statusIdle": "Idle",
-    "statusUnknown": "Unavailable",
+    "statusUnknown": "Unknown",
     "workboardEmpty": "Empty",
     "workboardObjectives": "{{count}} objectives",
     "workboardItems": "{{count}} items",

@@ -91,7 +91,7 @@ describe('ManagersView', () => {
     pagination: { page, page_size: 20, total_pages: 2, total_items: 21 },
   })
 
-  it.each([['idle', '当前无执行'], ['unknown', '暂不可用'], [undefined, '暂不可用']] as const)(
+  it.each([['idle', '当前无执行'], ['unknown', '状态未知'], [undefined, '状态未知']] as const)(
     '只显示服务端会话状态 %s，不回退内部计数', async (status, label) => {
       mocked.listManagers = vi.fn().mockResolvedValue(summaryPage(status))
       render(<MemoryRouter><ManagersView /></MemoryRouter>)
@@ -121,7 +121,7 @@ describe('ManagersView', () => {
     expect(screen.getByText('当前无执行')).toBeInTheDocument()
     await act(() => vi.advanceTimersByTimeAsync(5_000))
     expect(screen.getByText('会话 1')).toBeInTheDocument()
-    expect(screen.getByText('暂不可用')).toBeInTheDocument()
+    expect(screen.getByText('状态未知')).toBeInTheDocument()
     expect(screen.getByRole('status')).toHaveTextContent('执行状态刷新失败')
     await act(() => vi.advanceTimersByTimeAsync(5_000))
     expect(screen.getByText('当前无执行')).toBeInTheDocument()

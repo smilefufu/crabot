@@ -1910,6 +1910,44 @@ describe('manager bootstrap（P5 Task 1）', () => {
         expect(maximum).toBe(1)
       } finally { release(); await first; await second; await stack.dispose() }
     })
+
+    it('personal request routes and exited/interaction_required events still trigger candidate observation refresh', async () => {
+      const stack = buildManagerStack(makeDeps())
+      const personalKey = 'wechat::personal' as ManagerKey
+      const sharedKey = 'wechat::shared' as ManagerKey
+      await stack.ledger.upsertWorker(personalKey, 'w-personal-1', () =>
+        makeLedgerWorker({ workerId: 'w-personal-1', impl: 'claude-code', spawnedBySession: personalKey }))
+      await stack.ledger.upsertWorker(sharedKey, 'w-shared-1', () =>
+        makeLedgerWorker({ workerId: 'w-shared-1', impl: 'claude-code', spawnedBySession: sharedKey }))
+      const reconcile = vi.spyOn(stack.harness, 'reconcileContinuationCandidates').mockResolvedValue(undefined)
+      vi.spyOn(stack.harness, 'refreshPermissions').mockResolvedValue(undefined)
+      try {
+        await stack.startContinuationReconciliation()
+        reconcile.mockClear()
+
+        vi.spyOn(stack.requestGuard, 'load').mockImplementation(async id => id === 'w-personal-1'
+          ? { worker: { manager_key: personalKey, origin: { trigger_type: 'message', request: { execution_scope: 'request', request_id: 'req-p1' } } },
+              request: { request_id: 'req-p1' } } as never
+          : undefined)
+        vi.spyOn(stack.requestRunner, 'routeWorkerEvent').mockResolvedValue({ consumed: false } as never)
+
+        const callbacks = (stack.harness as any).deps
+        await callbacks.onEvent({ ts: new Date().toISOString(), kind: 'exited', worker_id: 'w-personal-1', seq: 1, task_status: 'halted' })
+        await waitUntil(() => reconcile.mock.calls.some(([k]) => k === personalKey))
+        reconcile.mockClear()
+
+        await callbacks.onOperationNotification(personalKey, { ts: new Date().toISOString(), kind: 'turn_completed', worker_id: 'w-personal-1', seq: 1 })
+        await waitUntil(() => reconcile.mock.calls.some(([k]) => k === personalKey))
+        reconcile.mockClear()
+
+        await callbacks.onEvent({ ts: new Date().toISOString(), kind: 'exited', worker_id: 'w-shared-1', seq: 1 })
+        await waitUntil(() => reconcile.mock.calls.some(([k]) => k === sharedKey))
+        reconcile.mockClear()
+
+        await callbacks.onEvent({ ts: new Date().toISOString(), kind: 'interaction_required', worker_id: 'w-shared-1', seq: 1 })
+        await waitUntil(() => reconcile.mock.calls.some(([k]) => k === sharedKey))
+      } finally { await stack.dispose() }
+    })
   })
 
 })

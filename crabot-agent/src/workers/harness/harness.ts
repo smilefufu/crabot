@@ -5614,15 +5614,16 @@ export class WorkerHarness {
         if (state !== incarnation.state) changedCarrierState = true
         if (state === 'running' && worker.task.status !== 'queued' && incarnation.session_ref) return 'running'
         if (state === 'unknown') unknown = true
-        if (state === 'exited' && incarnation.impl !== 'builtin') continue
+        if (state === 'exited') continue
         const adapter = this.deps.adapters.get(incarnation.impl)
-        if (!adapter || adapter.listSubagents) needsNativeObservation = true
+        if (!adapter || (incarnation.impl !== 'builtin' && adapter.listSubagents)) needsNativeObservation = true
       }
       try {
         const entities = await background.listWorkerBackground?.(worker.worker_id)
         if (entities?.some(entity => entity.status === 'running')) return 'running'
         if (!entities || entities.some(entity => entity.status === 'stalled' && !isEndedInterruptedAgent(entity))) unknown = true
       } catch { unknown = true }
+      if (worker.task.status === 'queued' && worker.capacity_wait && worker.incarnations.length === 0) continue
       if (worker.task.status === 'queued' || worker.incarnations.length === 0) { unknown = true; continue }
       if (!needsNativeObservation) continue
       const observation = this.continuationObservations.get(worker.worker_id)
@@ -5766,16 +5767,18 @@ export class WorkerHarness {
 
   private async workerExecutionFact(worker: LedgerWorker, probe = false, hasRunningBg = this.deps.hasRunningBg): Promise<WorkerExecutionFact> {
     if (worker.task.status === 'queued') return 'running'
-    if (this.hasPendingBgNotification(worker.worker_id)) return 'running'
+    let probedNative: WorkerExecutionFact | undefined
     let unknown = false
     try {
+      if (probe) probedNative = await this.nativeContinuationFact(worker, true)
+      if (this.hasPendingBgNotification(worker.worker_id)) return 'running'
       const queries = await this.queryReceiptStore.list(worker.worker_id)
       if (queries.some(receipt => receipt.state === 'starting' || receipt.state === 'running')) return 'running'
       if (queries.some(receipt => receipt.failure?.certainty === 'unknown')) unknown = true
       if ((await this.inputDeliveryStore.list(worker.worker_id)).some(receipt => receipt.state === 'pending')) unknown = true
       if (await hasRunningBg?.(worker.worker_id, 'all')) return 'running'
       if (worker.incarnations.some(incarnation => incarnation.state === 'running')) return 'running'
-      const native = await this.nativeContinuationFact(worker, probe)
+      const native = probedNative ?? await this.nativeContinuationFact(worker, false)
       if (native === 'running') return 'running'
       if (native === 'unknown' || this.continuationObservations.get(worker.worker_id)?.stopUnverified) unknown = true
     } catch { unknown = true }
@@ -5822,7 +5825,10 @@ export class WorkerHarness {
         if (!mainline || !isExecutableIncarnation(mainline)) return
         const operations = await this.controlOperationStore.list(worker_id)
         if (operations.some(operation => operation.kind === 'stop' && operation.status !== 'succeeded'
-          && operation.incarnation_id === mainline.incarnation_id)) return
+          && operation.incarnation_id === mainline.incarnation_id)) {
+          await this.nativeContinuationFact(worker, true)
+          return
+        }
         const fact = await this.workerExecutionFact(worker, true)
         if (fact === 'unknown') return
         const status = fact === 'running' ? 'running' : 'halted'
@@ -8048,6 +8054,7 @@ export class WorkerHarness {
     let settledCurrentExit = false
     let queryNotificationReady = false
     let recoveryNoticeCreated = false
+    let forkContinuationRefreshManagerKey: ManagerKey | undefined
     // 被动唤醒只携带 adapter 已经结构化识别出的 assistant text。tmux capture 是调用方
     // 显式请求的诊断视图，不能因一次状态回调被常规塞进 manager 上下文。
     const wakeText = truncateWakeText(report?.lastText, WAKE_TEXT_MAX_CHARS, '', 'head')
@@ -8120,6 +8127,7 @@ export class WorkerHarness {
               query_id: target.query_id,
               ...wakeDetail,
             })
+            if (h.impl !== 'builtin') forkContinuationRefreshManagerKey = managerKey
           }
         } else {
           await this.appendEvent(h.worker_id, h.seq, 'state_changed', { to: state, ...wakeDetail })
@@ -8332,6 +8340,9 @@ export class WorkerHarness {
         )
       }
     })
+    if (forkContinuationRefreshManagerKey) {
+      void Promise.resolve(this.deps.onContinuationSweep?.([forkContinuationRefreshManagerKey])).catch(() => {})
+    }
     await this.deliverNativeActivityNotifications(h.worker_id)
     if (recoveryNoticeCreated) {
       void this.deliverRecoveryNotices().catch((error) => {

@@ -1800,8 +1800,19 @@ describe('manager 读模型 RPC（P6-A §7/§8.4）', () => {
 
     list.mockRejectedValueOnce(new Error('registry unreadable'))
     const failed = await agent.handleListManagersAdmin({})
-    expect(failed.items[0]).toMatchObject({ execution_status: 'unknown', workboard: { status: 'unknown' } })
+    expect(failed.items[0]).toMatchObject({
+      execution_status: 'unknown',
+      workboard: { status: 'ready', current_objective_count: 0, current_work_item_count: 0, blocked_work_item_count: 0 },
+    })
     expect(list).toHaveBeenCalledTimes(3)
+
+    const loadBoardSpy = vi.spyOn(agent.managerStack.workboard, 'loadAdmin').mockRejectedValueOnce(new Error('board corrupt'))
+    const boardFailed = await agent.handleListManagersAdmin({})
+    expect(boardFailed.items[0]).toMatchObject({
+      execution_status: 'idle',
+      workboard: { status: 'unknown' },
+    })
+    expect(loadBoardSpy).toHaveBeenCalledTimes(1)
   })
 
   it.each([

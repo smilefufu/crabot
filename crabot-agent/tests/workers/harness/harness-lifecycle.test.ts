@@ -634,6 +634,129 @@ describe('WorkerHarness.executionStatus', () => {
     expect(subagents).not.toHaveBeenCalled()
     expect((await harness.workerView([idle], { manager_key: worker.manager_key, objectives: [], archive: [] })).attention).toHaveLength(1)
   })
+
+  it('builtin 化身带 listSubagents 时脱离 continuationObservations 缓存，直接依状态与后台事实判定', async () => {
+    let entities: Array<{ entity_id: string; type?: 'shell' | 'agent'; status: 'running' | 'completed' | 'failed' | 'killed' | 'stalled'; ended_at: string | null }> = [
+      { entity_id: 'agent-1', type: 'agent', status: 'completed', ended_at: now() },
+    ]
+    const hasRunningBg = vi.fn(async () => true)
+    const { harness, fake, workersDir } = await makeHarness({}, {
+      hasRunningBg,
+      listWorkerBackground: async () => entities,
+    })
+    const listSubagents = vi.fn(async () => [])
+    ;(fake as any).listSubagents = listSubagents
+    const worker = await harness.spawnWorker(spawnParams())
+    fake.emitStateChange({ worker_id: worker.worker_id, seq: 1, impl: 'builtin', session_ref: worker.incarnations[0].session_ref }, 'idle')
+    await (harness as any).stateChangeTails.get(`${worker.worker_id}#builtin#1`)
+    const [idle] = await harness.listWorkers(worker.manager_key)
+
+    const operations = new WorkerControlOperationStore(workersDir)
+    const op = await operations.create({
+      worker_id: worker.worker_id, manager_key: worker.manager_key,
+      incarnation_id: idle.incarnations[0].incarnation_id!, seq: 1, impl: 'builtin',
+      kind: 'stop', actor: 'system', created_at: now(),
+    })
+    await operations.transition(worker.worker_id, op.operation_id, 'failed', now(), 'ENOENT')
+
+    listSubagents.mockClear()
+    expect(await harness.executionStatus([idle])).toBe('idle')
+    expect(listSubagents).not.toHaveBeenCalled()
+
+    const exited = { ...idle, incarnations: idle.incarnations.map(inc => ({ ...inc, state: 'exited' as const })) }
+    expect(await harness.executionStatus([exited])).toBe('idle')
+
+    entities = [{ entity_id: 'agent-live', type: 'agent', status: 'running', ended_at: null }]
+    expect(await harness.executionStatus([exited])).toBe('running')
+  })
+
+  it('CLI Worker 存在失败 stop 回执或待投递后台通知时仍刷新只读运行观测，不破坏保护语义', async () => {
+    let bgPending = false
+    const { harness, fake, workersDir, ledger } = await makeHarness({ implId: 'claude-code' }, {
+      hasRunningBg: async () => bgPending,
+      listWorkerBackground: async () => [{ entity_id: 'shell-1', type: 'shell', status: 'completed', ended_at: now() }],
+    })
+    const worker = await harness.spawnWorker(spawnParams({ impl: 'claude-code' }))
+    fake.emitStateChange({ worker_id: worker.worker_id, seq: 1, impl: 'claude-code', session_ref: worker.incarnations[0].session_ref }, 'idle')
+    await (harness as any).stateChangeTails.get(`${worker.worker_id}#claude-code#1`)
+    ;(fake as any).listSubagents = vi.fn(async () => [{ subagent_id: 'child-1', status: 'completed', ended_at: now() }])
+
+    const operations = new WorkerControlOperationStore(workersDir)
+    const op = await operations.create({
+      worker_id: worker.worker_id, manager_key: worker.manager_key,
+      incarnation_id: worker.incarnations[0].incarnation_id!, seq: 1, impl: 'claude-code',
+      kind: 'stop', actor: 'manager', created_at: now(),
+    })
+    await operations.transition(worker.worker_id, op.operation_id, 'unknown', now(), 'unverified')
+
+    const board = { manager_key: worker.manager_key, objectives: [], archive: [] }
+    await harness.reconcileContinuationCandidates(worker.manager_key, board)
+    const [afterStopOp] = await harness.listWorkers(worker.manager_key)
+    expect(afterStopOp.task.status).toBe('halted')
+    expect((await harness.workerView([afterStopOp], board)).attention).toHaveLength(1)
+    expect(fake.killCalls).toHaveLength(0)
+    expect(await harness.executionStatus([afterStopOp])).toBe('idle')
+
+    bgPending = true
+    const worker2 = await harness.spawnWorker(spawnParams({ impl: 'claude-code' }))
+    fake.emitStateChange({ worker_id: worker2.worker_id, seq: 1, impl: 'claude-code', session_ref: worker2.incarnations[0].session_ref }, 'idle')
+    await (harness as any).stateChangeTails.get(`${worker2.worker_id}#claude-code#1`)
+    await harness.reconcileContinuationCandidates(worker2.manager_key, board)
+    const afterPendingBg = (await ledger.findWorker(worker2.worker_id))!.worker
+    expect(afterPendingBg.task.status).toBe('running')
+    expect(await harness.executionStatus([afterPendingBg])).toBe('idle')
+  })
+
+  it('CLI fork 侧问状态走审计分支变更时触发观测刷新', async () => {
+    const { harness, fake, ledger } = await makeHarness({ implId: 'claude-code' })
+    const onContinuationSweep = vi.fn(async () => {})
+    ;(harness as any).deps.onContinuationSweep = onContinuationSweep
+    const worker = await harness.spawnWorker(spawnParams({ impl: 'claude-code' }))
+    const receipts = new QueryReceiptStore(join(dataDir, 'workers'))
+    const receipt = await receipts.create({
+      query_id: 'q-fork-audit',
+      worker_id: worker.worker_id,
+      manager_key: worker.manager_key,
+      question_preview: '进度如何',
+      created_at: now(),
+      updated_at: now(),
+      establishment_deadline_at: now(),
+      state: 'starting',
+      manager_notification: { status: 'not_required' },
+    })
+    await receipts.markRunning(worker.worker_id, receipt.query_id, 2, now())
+    await ledger.upsertWorker(worker.manager_key, worker.worker_id, prev => prev && ({
+      ...prev,
+      incarnations: [
+        ...prev.incarnations,
+        { seq: 2, impl: 'claude-code', state: 'running', workspace: prev.incarnations[0].workspace,
+          session_ref: `fork-ref-${worker.worker_id}#2`, started_at: now(), forked_from: 1, query_id: receipt.query_id },
+      ],
+    }))
+    fake.emitStateChange({ worker_id: worker.worker_id, seq: 2, impl: 'claude-code', session_ref: `fork-ref-${worker.worker_id}#2`, query_id: receipt.query_id }, 'idle')
+    await (harness as any).stateChangeTails.get(`${worker.worker_id}#claude-code#2`)
+    expect(onContinuationSweep).toHaveBeenCalledWith([worker.manager_key])
+  })
+
+  it('个人版 capacity_wait 排队未起载体不误报 unknown，无凭证排队或空化身仍保守返回 unknown', async () => {
+    const { harness } = await makeHarness()
+    const worker = await harness.spawnWorker(spawnParams())
+    const idle = { ...worker, incarnations: worker.incarnations.map(inc => ({ ...inc, state: 'idle' as const })) }
+
+    const capacityQueued = {
+      ...idle,
+      task: { ...idle.task, status: 'queued' as const },
+      incarnations: [],
+      capacity_wait: {
+        incarnation_id: 'cap-inc-1',
+        impl: 'codex' as const,
+        request_sha256: 'req-abc',
+      },
+    }
+    expect(await harness.executionStatus([capacityQueued])).toBe('idle')
+    expect(await harness.executionStatus([{ ...idle, task: { ...idle.task, status: 'queued' } }])).toBe('unknown')
+    expect(await harness.executionStatus([{ ...idle, incarnations: [] }])).toBe('unknown')
+  })
 })
 
 describe('WorkerHarness.spawnWorker', () => {

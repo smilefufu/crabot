@@ -40,7 +40,7 @@
     "colRecentActivity": "最近动态",
     "statusRunning": "执行中",
     "statusIdle": "当前无执行",
-    "statusUnknown": "暂不可用",
+    "statusUnknown": "状态未知",
     "workboardEmpty": "空",
     "workboardObjectives": "{{count}} 个目标",
     "workboardItems": "{{count}} 项",

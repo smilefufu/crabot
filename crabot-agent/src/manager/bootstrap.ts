@@ -586,6 +586,14 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     // 活性巡检据此在下一轮重报,这正是"manager 不可用时通知挂起、恢复后仍能收到"。
     // (`reportWorkerEventFailure` 自己保证不抛,见其注释。)
     onEvent: async (event) => {
+      if (
+        event.kind === 'state_changed'
+        || event.kind === 'lifecycle_changed'
+        || event.kind === 'exited'
+        || event.kind === 'interaction_required'
+      ) {
+        reconcileContinuationCandidatesForWorker?.(event.worker_id)
+      }
       const personal = await personalWorkerRoute(event)
       if (personal) return personal
       // 对外事件走在唤醒过滤之前,且不共用下面那个门:`shouldWakeOnHarnessEvent` 答的是"要不
@@ -593,9 +601,6 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       // 都与"task 状态有没有变"无关,拿它们当对外事件的门,等于把 §9.2 的正确性挂在别的模块
       // 的过滤规则上。对外事件自己的去重按 task.status 做,在 events.ts 里。
       publishTaskStatusChanged?.(event)
-      if (event.kind === 'state_changed' || event.kind === 'lifecycle_changed') {
-        reconcileContinuationCandidatesForWorker?.(event.worker_id)
-      }
 
       if (deps.isClosing?.()) return { consumed: false }
       if (!registry || !shouldWakeOnHarnessEvent(event)) return { consumed: false }
@@ -623,12 +628,12 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
       )
     },
     onOperationNotification: async (managerKey, event, activityReceipt) => {
+      reconcileContinuationCandidatesForWorker?.(event.worker_id)
       const personal = await personalWorkerRoute(event, activityReceipt)
       if (personal) return personal
       // 对外事件与 onEvent 通道同理:operation_settled 自带落账后 task_status 后,
       // 停止/核验的 closed·halted 推送只经这条通道到达(唤醒面的对应事件已降审计)。
       publishTaskStatusChanged?.(event)
-      reconcileContinuationCandidatesForWorker?.(event.worker_id)
       if (!registry) return { consumed: false }
       return registry.routeOperationNotification(managerKey, event, activityReceipt).catch((err) => {
         console.error(

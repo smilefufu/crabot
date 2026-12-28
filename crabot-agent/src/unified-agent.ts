@@ -4998,10 +4998,21 @@ export class UnifiedAgent extends ModuleBase {
       try {
         executionStatus = await stack.harness.executionStatus(workersByManager.get(key) ?? [], background)
       } catch { /* An unreadable execution fact remains unknown. */ }
+      let workboard = item.workboard
+      let board: Awaited<ReturnType<typeof stack.workboard.loadAdmin>> | undefined
       try {
-        const board = await stack.workboard.loadAdmin(key)
-        const view = await stack.harness.workerView(workersByManager.get(key) ?? [], board, undefined, background)
+        board = await stack.workboard.loadAdmin(key)
         const counts = workboardCounts(board)
+        workboard = {
+          status: 'ready' as const,
+          current_objective_count: counts.current_objectives,
+          current_work_item_count: counts.current_work_items,
+          blocked_work_item_count: counts.blocked_work_items,
+        }
+      } catch { /* Keep workboard unknown only when the workboard itself cannot be read. */ }
+      if (!board) return { ...item, execution_status: executionStatus, workboard }
+      try {
+        const view = await stack.harness.workerView(workersByManager.get(key) ?? [], board, undefined, background)
         return {
           ...item,
           execution_status: executionStatus,
@@ -5009,15 +5020,10 @@ export class UnifiedAgent extends ModuleBase {
           queued_worker_count: view.executing.filter(worker => worker.task.status === 'queued').length,
           continuation_candidate_count: view.candidates.length,
           worker_attention_count: view.attention.length,
-          workboard: {
-            status: 'ready' as const,
-            current_objective_count: counts.current_objectives,
-            current_work_item_count: counts.current_work_items,
-            blocked_work_item_count: counts.blocked_work_items,
-          },
+          workboard,
         }
       } catch {
-        return { ...item, execution_status: executionStatus }
+        return { ...item, execution_status: executionStatus, workboard }
       }
     }))
     return {
