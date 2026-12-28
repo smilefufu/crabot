@@ -24,6 +24,12 @@ export interface StreamTimeoutOptions {
   readonly idleMs?: number
 }
 
+function isHandshakeOnlyChunk(chunk: unknown): boolean {
+  return typeof chunk === 'object'
+    && chunk !== null
+    && (chunk as { readonly type?: unknown }).type === 'message_start'
+}
+
 /**
  * 包装一个「按 signal 取消」的流工厂，加上 TTFB + 空闲超时。
  *
@@ -70,6 +76,11 @@ export async function* withStreamTimeout<T>(
   try {
     arm(ttfbMs)
     for await (const chunk of makeStream(ctrl.signal)) {
+      if (phase === 'ttfb' && isHandshakeOnlyChunk(chunk)) {
+        // 握手元事件（如 message_start）不代表模型已完成 prefill，保持完整首响应预算。
+        yield chunk
+        continue
+      }
       phase = 'idle'
       if (timer) clearTimeout(timer)
       yield chunk

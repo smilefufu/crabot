@@ -373,7 +373,6 @@ export class OpenAIAdapter implements LLMAdapter {
       let emittedChunk = false
       if (!messageStarted) {
         messageStarted = true
-        emittedChunk = true
         yield { type: 'message_start', messageId: (data as { id?: string }).id ?? 'msg_openai' }
       }
 

@@ -115,6 +115,7 @@ export function createProjectDocSummarizer(options: ProjectDocSummarizerOptions)
           model: options.model,
           tools: [],
           responseFormat: { type: 'json_object' },
+          retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
           signal: request.signal,
         })
         if (response.stopReason !== 'end_turn') throw new Error(`摘要响应不完整: ${response.stopReason}`)

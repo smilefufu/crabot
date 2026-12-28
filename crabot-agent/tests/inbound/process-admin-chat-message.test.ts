@@ -358,7 +358,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       async *stream(params: unknown) {
         if (attempts++ === 0) {
           now += elapsedMs
-          throw new StreamTimeoutError('ttfb', 90_000)
+          throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })
         }
         yield* script.adapter.stream(params as never)
       }, updateConfig() {},
@@ -368,7 +368,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       await vi.waitFor(() => expect(appendSpan).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
         type: 'decision', details: expect.objectContaining({
           kind: 'llm_retry', retryMode: 'connection_recovery', elapsedMs, delayMs: expect.any(Number),
-          error: expect.stringContaining('stream ttfb timeout after 90000ms'),
+          error: expect.stringContaining('read ECONNRESET'),
         }),
       })))
       if (elapsedMs < 30_000) {
@@ -380,7 +380,7 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
         expect(progress.request_ids).toEqual([])
         expect(progress.delivery_id).toBeTruthy()
       }
-      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('connection recovery attempt 1'), expect.any(StreamTimeoutError))
+      expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('connection recovery attempt 1'), expect.objectContaining({ code: 'ECONNRESET' }))
       await pending
       const deliveries = directDeliveries()
       expect(deliveries).toHaveLength(elapsedMs < 30_000 ? 1 : 2)
@@ -394,6 +394,34 @@ describe('processAdminChatMessage —— admin chat 入站（cutover 后下游�
       errorLog.mockRestore()
     }
   }, 15_000)
+
+  it('首响应超时（ttfb）0 次重试直败，且不向聊天发送“模型连接暂时不稳定”', async () => {
+    boot({ turns: [] })
+    const appendSpan = vi.spyOn(internals.traceStore, 'appendManagerSpan')
+    let now = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    let attempts = 0
+    hoisted.managerAdapter = {
+      async *stream() {
+        attempts++
+        now += 600_000
+        throw new StreamTimeoutError('ttfb', 600_000)
+      }, updateConfig() {},
+    }
+    try {
+      const result = await runAdminChat(amsg({ id: 'ttfb-fail-fast' }), 'req-ttfb-fail-fast')
+      expect(result).toEqual({ decision_types: [] })
+      expect(attempts).toBe(1)
+      const retryDecisions = appendSpan.mock.calls.filter(([, span]) => (span as { details?: { kind?: string } }).details?.kind === 'llm_retry')
+      expect(retryDecisions).toHaveLength(0)
+      const deliveries = directDeliveries()
+      expect(deliveries).toHaveLength(1)
+      expect(deliveries[0].content?.text).not.toContain('模型连接暂时不稳定')
+      expect(deliveries[0].content?.text).toContain('stream ttfb timeout after 600000ms')
+    } finally {
+      clock.mockRestore()
+    }
+  })
 
   async function workerToolNames(): Promise<string[]> {
     const runtime = internals.buildBuiltinWorkerRuntime({

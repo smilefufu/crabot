@@ -3,6 +3,8 @@ export const DEFAULT_RETRY_DELAY_MS = 1_000
 export const BACKOFF_MAX_DELAY_MS = 8_000
 export const CONNECTION_RECOVERY_DELAYS_MS = [5_000, 10_000, 20_000, 40_000, 60_000] as const
 export const CONNECTION_RECOVERY_MAX_DELAY_MS = 60_000
+export const CONNECTION_RECOVERY_MAX_ELAPSED_MS = 15 * 60 * 1000
+export const IDLE_STREAM_TIMEOUT_MAX_RETRIES = 1
 
 /** Retry-After 延迟上限：上游要求等待超过此值时不再等待，按重试耗尽失败处理。 */
 export const RETRY_AFTER_MAX_MS = 60_000
@@ -232,11 +234,49 @@ export function computeRetryDelayMs(attempt: number, baseDelayMs: number, useBac
   return Math.min(baseDelayMs * Math.pow(2, attempt), BACKOFF_MAX_DELAY_MS)
 }
 
+const FIRST_RESPONSE_TIMEOUT_CODES = new Set([
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+])
+
+function isAnthropicTimeoutError(err: Error): boolean {
+  return err.name === 'APIConnectionTimeoutError' || err.constructor?.name === 'APIConnectionTimeoutError'
+}
+
+function isAnthropicConnectionError(err: Error): boolean {
+  return (err.name === 'APIConnectionError' || err.constructor?.name === 'APIConnectionError')
+    && !isAnthropicTimeoutError(err)
+}
+
+function hasErrorCode(err: Error, codes: ReadonlySet<string>): boolean {
+  const seen = new Set<unknown>()
+  let cur: unknown = err
+  while (cur instanceof Error && !seen.has(cur)) {
+    seen.add(cur)
+    const code = (cur as Error & { code?: unknown }).code
+    if (typeof code === 'string' && codes.has(code)) return true
+    cur = (cur as Error & { cause?: unknown }).cause
+  }
+  return false
+}
+
+export function isFirstResponseTimeoutError(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name === 'AbortError') return false
+  if (err instanceof StreamTimeoutError && err.phase === 'ttfb') return true
+  if (isAnthropicTimeoutError(err)) return true
+  return hasErrorCode(err, FIRST_RESPONSE_TIMEOUT_CODES)
+}
+
+export function isIdleStreamTimeoutError(err: unknown): boolean {
+  return err instanceof StreamTimeoutError && err.phase === 'idle'
+}
+
 export function isRetryableError(err: unknown): boolean {
   if (!(err instanceof Error)) return false
   if (err.name === 'AbortError') return false
 
-  // 流式超时（TTFB / 空闲）总是可重试——换新连接重发
+  // 流式超时（TTFB / 空闲）保留可重试分类，以便命中配置热切换时先切换新配置重试；
+  // 无配置变更时的有限次数限制（ttfb 0 次、idle 最多 1 次）由 callNonStreaming 控制。
   if (err instanceof StreamTimeoutError) return true
   if (err instanceof StreamProtocolError) return true
   if (err instanceof EmptyResponseError) return true
@@ -255,20 +295,13 @@ export function isRetryableError(err: unknown): boolean {
     return isRetryableStatus(sdkStatus)
   }
 
-  // SDK connection errors (no status, but distinctive name)
-  if (err.name === 'APIConnectionError' || err.name === 'APIConnectionTimeoutError') {
+  // SDK connection / timeout errors (Anthropic SDK 0.30 实例 .name 为 'Error'，类名在 constructor.name)
+  if (isAnthropicConnectionError(err) || isAnthropicTimeoutError(err)) {
     return true
   }
 
   // walk cause chain for a known network error code
-  const seen = new Set<unknown>()
-  let cur: unknown = err
-  while (cur instanceof Error && !seen.has(cur)) {
-    seen.add(cur)
-    const code = (cur as Error & { code?: unknown }).code
-    if (typeof code === 'string' && RETRYABLE_CODES.has(code)) return true
-    cur = (cur as Error & { cause?: unknown }).cause
-  }
+  if (hasErrorCode(err, RETRYABLE_CODES)) return true
 
   // Last resort: match generic undici message strings
   return RETRYABLE_MESSAGE_PATTERNS.some((p) => err.message.includes(p))
@@ -277,21 +310,16 @@ export function isRetryableError(err: unknown): boolean {
 /** Errors for which the request may remain recoverable after the normal retry budget. */
 export function isConnectionRecoveryError(err: unknown): boolean {
   if (err instanceof EmptyResponseError) return false
-  if (err instanceof StreamTimeoutError) return true
+  // 所有响应等待超时（ttfb / idle 及底层 headers/body/API 超时）移出连接恢复，
+  // 必须早于 cause code 与 'fetch failed' 字符串匹配先行短路。
+  if (isFirstResponseTimeoutError(err) || isIdleStreamTimeoutError(err)) return false
   if (!(err instanceof Error) || err.name === 'AbortError') return false
   if (err instanceof StreamProtocolError) return true
   if (err instanceof HttpResponseError) return false
   const status = (err as Error & { status?: unknown }).status
   if (typeof status === 'number') return status === 0
-  if (err.name === 'APIConnectionError' || err.name === 'APIConnectionTimeoutError') return true
-  const seen = new Set<unknown>()
-  let cur: unknown = err
-  while (cur instanceof Error && !seen.has(cur)) {
-    seen.add(cur)
-    const code = (cur as Error & { code?: unknown }).code
-    if (typeof code === 'string' && RETRYABLE_CODES.has(code)) return true
-    cur = (cur as Error & { cause?: unknown }).cause
-  }
+  if (isAnthropicConnectionError(err)) return true
+  if (hasErrorCode(err, RETRYABLE_CODES)) return true
   return RETRYABLE_MESSAGE_PATTERNS.some((p) => err.message.includes(p))
 }
 

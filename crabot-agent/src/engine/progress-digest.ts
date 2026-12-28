@@ -199,6 +199,7 @@ export class ProgressDigest {
       tools: [...tools],
       model: this.deps.modelId,
       priority: 'low' as const,
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
       ...(this.deps.maxTokens !== undefined ? { maxTokens: this.deps.maxTokens } : {}),
       ...(this.deps.thinking !== undefined ? { thinking: this.deps.thinking } : {}),
     }

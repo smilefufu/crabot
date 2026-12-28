@@ -60,6 +60,7 @@ export async function reviewCliContent(params: ReviewParams): Promise<ReviewResu
       model: params.modelId,
       maxTokens: 200,
       responseFormat: { type: 'json_object' },
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
       signal: controller.signal,
     })
     const text = extractText(response.content)

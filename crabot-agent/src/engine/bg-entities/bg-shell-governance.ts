@@ -578,6 +578,7 @@ export function createCostEffectiveBgShellJudge(
       priority: 'low',
       tools: [],
       responseFormat: { type: 'json_object' },
+      retryPolicy: { maxRetries: 1, disableConnectionRecovery: true },
       signal: input.signal,
     })
     if (response.stopReason !== 'end_turn') {
