@@ -129,7 +129,7 @@ function formatMediaRef(msg: ChannelMessage): string {
       const name = msg.content.filename ?? msg.content.media_url ?? msg.content.file_path ?? '文件'
       if (msg.content.status === 'not_fetched' && msg.content.handle) {
         const sizeHint = msg.content.size ? `, ${Math.round(msg.content.size / 1024)}KB` : ''
-        return `[文件: ${name}（未下载${sizeHint}）— 需要内容时调 fetch_media 工具，handle=${msg.content.handle}]`
+        return `[文件: ${name}（未下载${sizeHint}）— 需要内容时调 fetch_media 工具（未显示时先 load_tool_family("messaging")），handle=${msg.content.handle}]`
       }
       if (msg.content.status === 'ready' && msg.content.file_path) {
         return `[文件: ${name} | 本地路径(可用 Read 读取): ${msg.content.file_path}]`

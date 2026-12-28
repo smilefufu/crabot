@@ -145,6 +145,7 @@ describe('惰性媒体：图片从 file_path 注入 + 文件 status/handle 渲�
     )
     expect(out).toContain('report.pdf')
     expect(out).toContain('未下载')
+    expect(out).toContain('load_tool_family("messaging")')
     expect(out).toContain('fm_abc123')
   })
 
