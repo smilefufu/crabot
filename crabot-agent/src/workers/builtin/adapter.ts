@@ -411,7 +411,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
       readonly resolveRuntime?: BuiltinRuntimeFactory
       readonly onRuntimeConfigApplied?: (listener: () => void) => () => void
       readonly runtimeConfigAppliedGeneration?: () => number
-      readonly resolveModelConfig?: () => import('../../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../../engine/llm-adapter-types.js').LLMConfigSwap>
+      readonly resolveModelConfig?: (context?: { readonly workerId: string; readonly managerKey?: string }) => import('../../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../../engine/llm-adapter-types.js').LLMConfigSwap>
     },
   ) {}
 
@@ -431,6 +431,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
     // 不再改变——worker 不可中途切 cwd（spec 决策 3，工具集里也不给 set_cwd，见 guardTools）。
     const context: BuiltinRuntimeContext = {
       worker_id: spec.worker_id,
+      ...(spec.manager_key !== undefined ? { manager_key: spec.manager_key } : {}),
       workspace: spec.workspace,
       ...(spec.workspace_instructions !== undefined ? { workspace_instructions: spec.workspace_instructions } : {}),
       ...(spec.origin !== undefined ? { origin: spec.origin } : {}),
@@ -1245,7 +1246,11 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
           initialConfigGeneration,
           onConfigChanged: async () => {
             const nextGen = this.deps.runtimeConfigAppliedGeneration?.()
-            const update = await resolveModelConfig()
+            const workerManagerKey = this.spawnContexts.get(instance.worker_id)?.manager_key
+            const update = await resolveModelConfig({
+              workerId: instance.worker_id,
+              ...(workerManagerKey ? { managerKey: workerManagerKey } : {}),
+            })
             if (update) {
               currentBuiltin = {
                 ...currentBuiltin,
@@ -1744,6 +1749,9 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
             ...context,
             worker_subagent: {
               worker_id: instance.worker_id,
+              ...(this.spawnContexts.get(instance.worker_id)?.manager_key
+                ? { manager_key: this.spawnContexts.get(instance.worker_id)!.manager_key }
+                : {}),
               parent_incarnation_id: instance.incarnation_id,
               caller_instance_id: instanceKey(instance.worker_id, instance.seq),
               ...(instance.query_id ? { incarnation_id: instance.incarnation_id } : {}),

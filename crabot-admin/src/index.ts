@@ -3266,6 +3266,10 @@ export class AdminModule extends ModuleBase {
         await this.handleGetHarnessUsageApi(req, res, url)
         return
       }
+      if (pathname === '/api/agent/usage/recalculate' && req.method === 'POST') {
+        await this.handleRecalculateHarnessUsageApi(res)
+        return
+      }
       if (pathname === '/api/agent/managers' && req.method === 'GET') {
         await this.handleListManagersApi(req, res, url)
         return
@@ -12371,6 +12375,14 @@ export class AdminModule extends ModuleBase {
             }
           : {}),
       }),
+    )
+  }
+
+  private async handleRecalculateHarnessUsageApi(res: ServerResponse): Promise<void> {
+    await this.proxyAgentRpc<Record<string, never>, Record<string, unknown>>(
+      res,
+      'recalculate_harness_usage_admin',
+      {},
     )
   }
 

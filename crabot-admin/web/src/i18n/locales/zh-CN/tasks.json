@@ -767,6 +767,10 @@
     "precisionExactNote": "全部 Token 均来自模型服务商 API 原生返回的精确 usage 字段。",
     "precisionDualTrackNote": "接口精确返回 {{exact}} · 未返回 usage 本地估算 {{estimated}}（精确覆盖率 {{ratio}}）。调用轮次、工具数与活跃天数均为 100% 精确。",
     "selfCognitionHint": "此统计已接入 CRABOT 自我认知（inspect_crabot view=usage）：可在聊天中要求每天/每周定时推送简报，或随时让它生成交互式年度/阶段 Wrapped 视觉报告。",
+    "recalculate": "从历史数据重算",
+    "recalculating": "正在重算...",
+    "recalculateDone": "历史重算完成：补录 Trace {{traces}} 条、外部执行器 {{external}} 条、记忆模块 {{memory}} 条（当前共 {{total}} 条记录）。",
+    "recalculateFailed": "历史重算失败：{{error}}",
     "presets": {
       "today": "今日",
       "7d": "近 7 天",
@@ -849,6 +853,7 @@
       "subagent": "专长子助手（Subagent）",
       "claude_code_worker": "Claude Code 执行器",
       "codex_worker": "Codex 执行器",
+      "memory": "记忆模块（Memory）",
       "system": "系统辅助调用"
     }
   }

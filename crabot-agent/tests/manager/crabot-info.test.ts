@@ -727,7 +727,7 @@ describe('buildCrabotInfoTools', () => {
   })
 
   describe('inspect_crabot usage (self-cognition)', () => {
-    it('透传 period / start / end 并返回 Harness 双轨 Token 用量与协作画像', async () => {
+    it('具备 cli_access.agent 读权限时透传 period / start / end 并返回 Harness 双轨用量与画像', async () => {
       const getUsageSummary = vi.fn(async (params: unknown) => ({
         window: { period: 'custom', start_date: '2026-12-01', end_date: '2026-12-25', timezone: 'Asia/Shanghai' },
         received: params,
@@ -737,9 +737,12 @@ describe('buildCrabotInfoTools', () => {
         },
         persona: { archetype: 'commander', delegation_ratio: 0.65 },
       }))
+      const perms = schedulePermissions()
+      perms.cli_access.agent = 'read'
       const tools = buildCrabotInfoTools({
         callAdmin: makeCallAdmin({}),
         getUsageSummary,
+        selfManagement: { resolvePermissions: async () => perms },
       })
       const tool = tools.find((t) => t.name === 'inspect_crabot')!
       const res = await tool.call({ view: 'usage', period: 'custom', start: '2026-12-01', end: '2026-12-25' }, {})
@@ -754,8 +757,34 @@ describe('buildCrabotInfoTools', () => {
       expect(parsed.persona.archetype).toBe('commander')
     })
 
-    it('未注入 getUsageSummary 时返回清晰错误', async () => {
-      const tools = buildCrabotInfoTools({ callAdmin: makeCallAdmin({}) })
+    it('无 cli_access.agent 权限或缺少权限上下文时拒绝返回全局用量画像', async () => {
+      const getUsageSummary = vi.fn(async () => ({ totals: { total_tokens: 999 } }))
+      const deniedTools = buildCrabotInfoTools({
+        callAdmin: makeCallAdmin({}),
+        getUsageSummary,
+        selfManagement: { resolvePermissions: async () => schedulePermissions() },
+      })
+      const deniedTool = deniedTools.find((t) => t.name === 'inspect_crabot')!
+      const deniedRes = await deniedTool.call({ view: 'usage', period: '7d' }, {})
+      expect(deniedRes.isError).toBe(true)
+      expect(deniedRes.output).toContain('PERMISSION_DENIED')
+      expect(getUsageSummary).not.toHaveBeenCalled()
+
+      const noCtxTools = buildCrabotInfoTools({ callAdmin: makeCallAdmin({}), getUsageSummary })
+      const noCtxTool = noCtxTools.find((t) => t.name === 'inspect_crabot')!
+      const noCtxRes = await noCtxTool.call({ view: 'usage', period: '7d' }, {})
+      expect(noCtxRes.isError).toBe(true)
+      expect(noCtxRes.output).toContain('PERMISSION_DENIED')
+      expect(getUsageSummary).not.toHaveBeenCalled()
+    })
+
+    it('有权限但未注入 getUsageSummary 时返回清晰错误', async () => {
+      const perms = schedulePermissions()
+      perms.cli_access.agent = 'read'
+      const tools = buildCrabotInfoTools({
+        callAdmin: makeCallAdmin({}),
+        selfManagement: { resolvePermissions: async () => perms },
+      })
       const tool = tools.find((t) => t.name === 'inspect_crabot')!
       const res = await tool.call({ view: 'usage', period: '7d' }, {})
       expect(res.isError).toBe(true)

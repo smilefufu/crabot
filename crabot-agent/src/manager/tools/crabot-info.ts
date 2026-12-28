@@ -58,6 +58,16 @@ export interface InspectCrabotUsageParams {
 
 const DOMAIN_VIEW_SET: ReadonlySet<string> = new Set(INSPECT_CRABOT_DOMAIN_VIEWS)
 
+/**
+ * 返回 inspect_crabot 指定视图所需的 CliDomain 读权限。
+ * view='usage' 暴露全实例跨渠道用量与作息画像，必须受 cli_access.agent 读取/写入权限门控。
+ */
+export function requiredDomainForInspectCrabotView(view: string): CliDomain | undefined {
+  if (view === 'usage') return 'agent'
+  if (DOMAIN_VIEW_SET.has(view)) return view as CliDomain
+  return undefined
+}
+
 export interface ManagerSelfManagementContext {
   /** 每次工具调用都实时解析当前主体权限，不得传过期快照。 */
   readonly resolvePermissions: () => Promise<ResolvedPermissions | null>
@@ -822,6 +832,13 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
       if (view === 'capabilities') return listCapabilities.call({}, context)
       if (view === 'usage') {
         try {
+          if (!deps.selfManagement) {
+            return fail(new Error('PERMISSION_DENIED: 缺少当前主体权限上下文'))
+          }
+          const permissions = await deps.selfManagement.resolvePermissions()
+          if (!permissions || !hasScheduleAccess(permissions.cli_access.agent, 'read')) {
+            return fail(new Error('PERMISSION_DENIED: 查询 usage 视图需要 cli_access.agent 读取或写入权限'))
+          }
           if (!deps.getUsageSummary) throw new Error('Harness usage summary is unavailable')
           const validPeriods = new Set(['today', '7d', '30d', 'year', 'all', 'custom'])
           const period = typeof input.period === 'string' && validPeriods.has(input.period)

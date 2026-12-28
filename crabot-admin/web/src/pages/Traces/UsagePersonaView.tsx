@@ -36,6 +36,8 @@ export const UsagePersonaView: React.FC = () => {
   const [summary, setSummary] = useState<HarnessUsageSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [recalculating, setRecalculating] = useState(false)
+  const [recalcNotice, setRecalcNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null)
 
   useEffect(() => {
     let cancelled = false
@@ -87,6 +89,34 @@ export const UsagePersonaView: React.FC = () => {
     setPeriod('custom')
   }
 
+  const handleRecalculate = async () => {
+    if (recalculating) return
+    setRecalculating(true)
+    setRecalcNotice(null)
+    try {
+      const res = await agentObservabilityService.recalculateHarnessUsage()
+      setRecalcNotice({
+        kind: 'success',
+        text: t('usage.recalculateDone', {
+          traces: res.added_from_traces,
+          external: res.added_from_external_workers,
+          memory: res.memory_records_loaded,
+          total: res.total_records,
+        }),
+      })
+      setReloadNonce((n) => n + 1)
+    } catch (err) {
+      setRecalcNotice({
+        kind: 'error',
+        text: t('usage.recalculateFailed', {
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      })
+    } finally {
+      setRecalculating(false)
+    }
+  }
+
   const dailyPoints = summary ? summary.daily_series.slice(-30) : []
   const maxDailyTokens = dailyPoints.reduce((max, pt) => Math.max(max, pt.total_tokens), 0)
   const maxHourlyTokens = summary
@@ -128,12 +158,29 @@ export const UsagePersonaView: React.FC = () => {
           <button
             type="button"
             className="usage-persona__action-btn"
+            disabled={recalculating}
+            onClick={() => void handleRecalculate()}
+          >
+            {recalculating ? t('usage.recalculating') : t('usage.recalculate')}
+          </button>
+          <button
+            type="button"
+            className="usage-persona__action-btn"
             onClick={() => setReloadNonce((n) => n + 1)}
           >
             {t('common.refresh')}
           </button>
         </div>
       </div>
+
+      {recalcNotice && (
+        <div
+          className={`usage-persona__recalc-notice${recalcNotice.kind === 'error' ? ' is-error' : ''}`}
+          role="status"
+        >
+          {recalcNotice.text}
+        </div>
+      )}
 
       {loading && !summary ? (
         <Loading />
@@ -293,12 +340,22 @@ export const UsagePersonaView: React.FC = () => {
                   </div>
                   <div className="usage-bars" role="img" aria-label={t('usage.charts.dailyTitle')}>
                     {dailyPoints.map((pt, index) => {
-                      const exactPct =
-                        maxDailyTokens > 0 ? Math.round((pt.exact_tokens / maxDailyTokens) * 100) : 0
-                      const estPct =
+                      const totalPct =
                         maxDailyTokens > 0
-                          ? Math.round((pt.estimated_tokens / maxDailyTokens) * 100)
+                          ? Math.min(100, Math.round((pt.total_tokens / maxDailyTokens) * 100))
                           : 0
+                      let exactHeightPct = 0
+                      let estHeightPct = 0
+                      if (pt.exact_tokens > 0 && pt.estimated_tokens > 0) {
+                        const clampedTotal = Math.min(100, Math.max(8, totalPct))
+                        const rawExact = Math.round((pt.exact_tokens / pt.total_tokens) * clampedTotal)
+                        exactHeightPct = Math.min(clampedTotal - 4, Math.max(4, rawExact))
+                        estHeightPct = clampedTotal - exactHeightPct
+                      } else if (pt.exact_tokens > 0) {
+                        exactHeightPct = Math.min(100, Math.max(4, totalPct))
+                      } else if (pt.estimated_tokens > 0) {
+                        estHeightPct = Math.min(100, Math.max(4, totalPct))
+                      }
                       const showLabel =
                         dailyPoints.length <= 10 ||
                         index === 0 ||
@@ -315,16 +372,16 @@ export const UsagePersonaView: React.FC = () => {
                               <div className="usage-bars__fill is-zero" />
                             ) : (
                               <>
-                                {pt.estimated_tokens > 0 && (
+                                {estHeightPct > 0 && (
                                   <div
                                     className="usage-bars__fill--estimated"
-                                    style={{ height: `${Math.max(4, estPct)}%` }}
+                                    style={{ height: `${estHeightPct}%` }}
                                   />
                                 )}
-                                {pt.exact_tokens > 0 && (
+                                {exactHeightPct > 0 && (
                                   <div
                                     className="usage-bars__fill"
-                                    style={{ height: `${Math.max(4, exactPct)}%` }}
+                                    style={{ height: `${exactHeightPct}%` }}
                                   />
                                 )}
                               </>

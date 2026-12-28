@@ -75,6 +75,7 @@ describe('mainline Worker capability policy', () => {
     expect([...CRABOT_BUILTIN_SKILL_NAMES]).toEqual([
       'browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery',
       'tmp-page',
+      'harness-wrapped-report',
       'scrapling-official',
       'writing-plans',
       'systematic-debugging',
@@ -94,6 +95,7 @@ describe('mainline Worker capability policy', () => {
     expect(namesByImpl[0]).toEqual([
       'browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery',
       'tmp-page',
+      'harness-wrapped-report',
       'scrapling-official',
       'user-skill',
     ])
@@ -105,6 +107,7 @@ describe('mainline Worker capability policy', () => {
     expect(result.skills.map((skill) => skill.name)).toEqual([
       'browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery',
       'tmp-page',
+      'harness-wrapped-report',
     ])
     expect(result.mcp_servers.map((server) => server.name)).toEqual([TMP_PAGE_MCP_SERVER_NAME, 'crabot-guidance', WORKSPACE_GIT_MCP_SERVER_NAME])
   })

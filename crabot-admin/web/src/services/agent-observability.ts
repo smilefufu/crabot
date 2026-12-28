@@ -322,7 +322,16 @@ export type HarnessActorKind =
   | 'subagent'
   | 'claude_code_worker'
   | 'codex_worker'
+  | 'memory'
   | 'system'
+
+export interface HarnessUsageRecalculateResult {
+  added_from_traces: number
+  added_from_external_workers: number
+  memory_records_loaded: number
+  total_records: number
+  duration_ms: number
+}
 
 export type PersonaArchetypeId =
   | 'commander'
@@ -653,5 +662,9 @@ export const agentObservabilityService = {
     if (params.end) search.set('end', params.end)
     const suffix = search.toString()
     return api.get(`/agent/usage${suffix ? `?${suffix}` : ''}`)
+  },
+
+  recalculateHarnessUsage(): Promise<HarnessUsageRecalculateResult> {
+    return api.post('/agent/usage/recalculate', {})
   },
 }

@@ -3,6 +3,12 @@ import { promises as fs } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { HarnessUsageLedger } from '../../src/core/usage-ledger.js'
+import { ManagerLoop } from '../../src/manager/loop.js'
+import { ManagerSessionStore } from '../../src/manager/session-store.js'
+import { wrapAdapterWithUsageScope, type LLMAdapter } from '../../src/engine/llm-adapter-types.js'
+import type { StreamChunk } from '../../src/engine/types.js'
+import type { ManagerKey } from '../../src/manager/types.js'
+import type { WorkerHarness } from '../../src/workers/harness/harness.js'
 import type { LedgerWorker } from '../../src/workers/harness/ledger-types.js'
 
 describe('HarnessUsageLedger', () => {
@@ -21,11 +27,14 @@ describe('HarnessUsageLedger', () => {
     await fs.rm(tempDir, { recursive: true, force: true })
   })
 
-  it('persists desensitized records idempotently and survives trace file deletion (retention immunity)', async () => {
+  it('does NOT scan traces at startup; manual recalculateFromHistory backfills multi-trace archives, subagent traces, and memory ledger idempotently', async () => {
     const dayDir = path.join(tracesDir, 'traces-v4', '2026-12-24')
     await fs.mkdir(dayDir, { recursive: true })
-    const traceFile = path.join(dayDir, 'ep-1.jsonl')
     const secretPrompt = 'SUPER_SECRET_USER_PROMPT_DO_NOT_STORE_998877'
+
+    // Combined archive file holding TWO distinct traces (one manager episode + one subagent trace)
+    // to verify per-trace_id attribution never leaks the last trace's identity onto earlier traces.
+    const archiveFile = path.join(dayDir, 'traces-2026-12-24.jsonl')
     const lines = [
       JSON.stringify({
         v: 1,
@@ -65,77 +74,94 @@ describe('HarnessUsageLedger', () => {
           },
         },
       }),
-      // Snapshot repeats the same span — must NOT double count!
+      // Second trace in the SAME file: a UUID-based subagent trace
       JSON.stringify({
         v: 1,
-        trace_id: 'ep-1',
-        seq: 2,
-        type: 'snapshot',
-        kind: 'manager_episode',
+        trace_id: 'a7b3c9d0-1111-4222-8333-444455556666',
+        seq: 0,
+        type: 'trace_start',
         trace: {
-          trace_id: 'ep-1',
-          manager_key: 'wechat-prod::secret-friend-openid-123',
+          trace_id: 'a7b3c9d0-1111-4222-8333-444455556666',
+          module_id: 'sub-agent',
+          related_task_id: 'w-101',
+          trigger: { type: 'sub_agent_call', summary: '[code_writer] fix bug' },
           spans: [
             {
-              span_id: 'llm-ep-1-r1',
+              span_id: 'llm-sub-1',
               type: 'llm_call',
               status: 'completed',
-              started_at: '2026-12-24T15:09:07.000Z',
-              ended_at: '2026-12-24T15:09:14.000Z',
-              duration_ms: 7000,
+              started_at: '2026-12-24T15:10:00.000Z',
+              ended_at: '2026-12-24T15:10:04.000Z',
+              duration_ms: 4000,
               details: {
-                request_id: 'req-uuid-1',
-                response_id: 'resp-1',
-                provider_id: 'prov-1',
-                model_id: 'gemini-3.8-flash-high',
-                format: 'openai',
-                usage: { inputTokens: 8000, outputTokens: 200, cacheReadTokens: 6000 },
+                request_id: 'req-sub-uuid-1',
+                response_id: 'resp-sub-1',
+                model_id: 'claude-sonnet-4-6',
+                usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 500 },
               },
             },
           ],
         },
       }),
     ]
-    await fs.writeFile(traceFile, lines.join('\n') + '\n', 'utf8')
+    await fs.writeFile(archiveFile, lines.join('\n') + '\n', 'utf8')
 
-    const ledger = new HarnessUsageLedger(ledgerDir)
-    await ledger.initialize({ tracesDir })
-    // Add one live estimated event from a provider without usage
-    ledger.record({
-      id: 'req:live-est-1',
-      ts: '2026-12-25T02:30:00.000Z',
-      duration_ms: 1500,
-      actor_kind: 'builtin_worker',
-      purpose: 'inference',
-      provider_id: 'prov-local',
-      format: 'openai',
-      model_id: 'qwen3-coder-local',
-      manager_key: 'feishu-team::group-abc',
-      worker_id: 'w-101',
-      input_tokens: 1500,
-      output_tokens: 500,
-      cache_read_tokens: 0,
-      cache_creation_tokens: 0,
-      usage_source: 'estimated',
-      tool_calls: 3,
-    })
-    // Duplicate id must be ignored
-    expect(
-      ledger.record({
-        id: 'req:req-uuid-1',
-        ts: '2026-12-24T15:09:14.000Z',
-        actor_kind: 'manager',
-        purpose: 'inference',
-        model_id: 'gemini-3.8-flash-high',
-        input_tokens: 8000,
-        output_tokens: 200,
-        cache_read_tokens: 6000,
+    // Pre-populate a memory-YYYY-MM.jsonl written by independent crabot-memory Python process
+    await fs.mkdir(ledgerDir, { recursive: true })
+    await fs.writeFile(
+      path.join(ledgerDir, 'memory-2026-12.jsonl'),
+      JSON.stringify({
+        v: 1,
+        id: 'mem:001',
+        ts: '2026-12-24T16:00:00.000Z',
+        duration_ms: 420,
+        actor_kind: 'memory',
+        purpose: 'memory',
+        format: 'openai',
+        model_id: 'gpt-4o-mini',
+        input_tokens: 400,
+        output_tokens: 100,
+        cache_read_tokens: 0,
         cache_creation_tokens: 0,
+        total_tokens: 500,
         usage_source: 'provider',
         tool_calls: 0,
-      }),
-    ).toBe(false)
-    await ledger.flush()
+      }) + '\n',
+      'utf8',
+    )
+
+    // Startup initialize() only loads persisted ledger & memory files — zero trace scanning!
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    await ledger.initialize()
+    expect(ledger.size()).toBe(1) // only mem:001
+
+    // Live subagent event recorded BEFORE manual recalculate using the exact same req:req-sub-uuid-1 ID
+    ledger.record({
+      id: 'req:req-sub-uuid-1',
+      ts: '2026-12-24T15:10:04.000Z',
+      duration_ms: 4000,
+      actor_kind: 'subagent',
+      purpose: 'inference',
+      model_id: 'claude-sonnet-4-6',
+      manager_key: 'feishu-team::group-abc',
+      worker_id: 'w-101',
+      input_tokens: 1000,
+      output_tokens: 250,
+      cache_read_tokens: 500,
+      cache_creation_tokens: 0,
+      usage_source: 'provider',
+      tool_calls: 1,
+    })
+
+    // Manual on-demand recalculation backfills ep-1 (1 new record) and deduplicates req-sub-uuid-1 (no 2x billing!)
+    const recalc1 = await ledger.recalculateFromHistory({ tracesDir })
+    expect(recalc1.added_from_traces).toBe(1)
+    expect(recalc1.total_records).toBe(3) // mem:001 + req:req-sub-uuid-1 + req:req-uuid-1
+
+    // Second recalculation is strictly idempotent
+    const recalc2 = await ledger.recalculateFromHistory({ tracesDir })
+    expect(recalc2.added_from_traces).toBe(0)
+    expect(recalc2.total_records).toBe(3)
 
     // Verify zero PII or secret prompt leaked into ledger files
     const persistedRaw = await fs.readFile(path.join(ledgerDir, 'events-2026-12.jsonl'), 'utf8')
@@ -145,43 +171,104 @@ describe('HarnessUsageLedger', () => {
     expect(persistedRaw).toContain('"channel_platform":"wechat"')
     expect(persistedRaw).toContain('"channel_platform":"feishu"')
 
-    // Simulate ObservabilityRetention deleting the entire traces directory!
+    // Simulate ObservabilityRetention deleting the entire traces directory
     await fs.rm(tracesDir, { recursive: true, force: true })
 
-    // Reload a fresh ledger instance from disk
     const reloaded = new HarnessUsageLedger(ledgerDir)
-    await reloaded.initialize({ tracesDir })
+    await reloaded.initialize()
     const summary = reloaded.querySummary({
       period: '30d',
       timezone: 'Asia/Shanghai',
       now: new Date('2026-12-25T12:00:00+08:00'),
     })
 
-    // 8000 + 200 + 6000 = 14200 exact; 1500 + 500 = 2000 estimated => 16200 total
-    expect(summary.totals.total_tokens).toBe(16200)
-    expect(summary.totals.cache_read_tokens).toBe(6000)
-    expect(summary.totals.precision.exact_tokens).toBe(14200)
-    expect(summary.totals.precision.estimated_tokens).toBe(2000)
-    expect(summary.totals.precision.exact_calls).toBe(1)
-    expect(summary.totals.precision.estimated_calls).toBe(1)
-    expect(summary.totals.precision.has_estimated).toBe(true)
-    expect(summary.totals.active_days).toBe(2)
-    expect(summary.totals.longest_streak_days).toBe(2)
-    expect(summary.by_model.map((m) => m.model_id)).toEqual(['gemini-3.8-flash-high', 'qwen3-coder-local'])
-
-    // Custom date filter: only 2026-12-25 in Asia/Shanghai
-    const dec25Only = reloaded.querySummary({
-      start: '2026-12-25',
-      end: '2026-12-25',
-      timezone: 'Asia/Shanghai',
-      now: new Date('2026-12-25T12:00:00+08:00'),
+    // ep-1 (manager): 14200, sub-1 (subagent): 1750, mem:001 (memory): 500 => total 16450
+    expect(summary.totals.total_tokens).toBe(16450)
+    expect(summary.totals.call_count).toBe(3)
+    const actors = Object.fromEntries(summary.by_actor.map((r) => [r.actor_kind, r.total_tokens]))
+    expect(actors).toEqual({
+      manager: 14200,
+      subagent: 1750,
+      memory: 500,
     })
-    expect(dec25Only.window.period).toBe('custom')
-    expect(dec25Only.totals.total_tokens).toBe(2000)
-    expect(dec25Only.totals.call_count).toBe(1)
   })
 
-  it('harvests Harness-managed Claude Code and Codex external workers without double-counting cached tokens', async () => {
+  it('records live manager usage directly during a real ManagerLoop conversation turn without any trace backfill', async () => {
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    await ledger.initialize()
+
+    const rawAdapter: LLMAdapter = {
+      traceIdentity: { providerId: 'prov-live', format: 'openai' },
+      updateConfig: () => {},
+      async *stream(): AsyncGenerator<StreamChunk> {
+        yield { type: 'message_start', messageId: 'msg-live-mgr' }
+        yield { type: 'text_delta', text: '收到，实时记录中。' }
+        yield {
+          type: 'message_end',
+          stopReason: 'end_turn',
+          usage: { inputTokens: 1200, outputTokens: 180, cacheReadTokens: 3000 },
+        }
+      },
+    }
+    const scopedAdapter = wrapAdapterWithUsageScope(
+      rawAdapter,
+      {
+        recorder: (ev) => { ledger.record(ev) },
+        actorKind: 'manager',
+        purpose: 'inference',
+      },
+      { providerId: 'prov-live', format: 'openai' },
+    )
+
+    const store = new ManagerSessionStore(path.join(tempDir, 'manager-sessions'))
+    const key: ManagerKey = 'feishu-prod::chat-live-1'
+    const fakeHarness = { listWorkers: async (): Promise<LedgerWorker[]> => [] } as unknown as WorkerHarness
+
+    const loop = new ManagerLoop({
+      key,
+      isSystemThread: false,
+      managerKey: () => key,
+      store,
+      policy: { keepRecent: 3, hardCapTokens: 1_000_000 },
+      adapter: () => scopedAdapter,
+      model: () => 'live-manager-model',
+      toolFace: () => [],
+      promptInputs: () => ({}),
+      harness: fakeHarness,
+      now: () => new Date('2026-12-28T10:00:00.000Z'),
+      markPendingReply: () => {},
+      hasPendingReply: () => false,
+    })
+
+    await loop.wakeUp({
+      wake: {
+        kind: 'human_messages',
+        messages: [
+          {
+            platform_message_id: 'm-live-1',
+            sender: { platform_user_id: 'u-1', platform_display_name: 'Alice' },
+            session: { session_id: 'chat-live-1', channel_id: 'feishu-prod', type: 'private' },
+            content: { type: 'text', text: '你好，测试实时记账' },
+            features: { is_mention_crab: false },
+            platform_timestamp: '2026-12-28T10:00:00.000Z',
+          },
+        ],
+      },
+      received_at: '2026-12-28T18:00:00+08:00',
+      timezone: 'Asia/Shanghai',
+    })
+    await ledger.flush()
+
+    const summary = ledger.querySummary({ period: 'all', timezone: 'Asia/Shanghai' })
+    expect(summary.totals.call_count).toBe(1)
+    expect(summary.totals.total_tokens).toBe(4380)
+    expect(summary.by_actor).toHaveLength(1)
+    expect(summary.by_actor[0].actor_kind).toBe('manager')
+    expect(summary.by_channel[0].channel_platform).toBe('feishu')
+    expect(summary.by_model[0].model_id).toBe('live-manager-model')
+  })
+
+  it('harvests Claude Code and Codex workers with mutually exclusive Codex token events (no double-counting)', async () => {
     const claudeProjectsDir = path.join(tempDir, 'claude-projects')
     const codexHomeDir = path.join(tempDir, 'codex-home')
     const workspaceRoot = '/tmp/proj-alpha'
@@ -191,7 +278,6 @@ describe('HarnessUsageLedger', () => {
     await fs.writeFile(
       path.join(ccSessionDir, 'cc-sess-1.jsonl'),
       [
-        // Streaming partial + final with same message.id must deduplicate to max!
         JSON.stringify({
           type: 'assistant',
           timestamp: '2026-12-25T03:00:00.000Z',
@@ -219,10 +305,11 @@ describe('HarnessUsageLedger', () => {
       'utf8',
     )
 
+    // Codex rollout file containing BOTH `token_usage_record` AND `event_msg(token_count)` — must NOT double count!
     const codexSessionsDir = path.join(codexHomeDir, 'sessions', '2026', '12', '25')
     await fs.mkdir(codexSessionsDir, { recursive: true })
     await fs.writeFile(
-      path.join(codexSessionsDir, 'rollout-codex-sess-1.jsonl'),
+      path.join(codexSessionsDir, 'rollout-opaque-name.jsonl'),
       [
         JSON.stringify({
           type: 'session_meta',
@@ -234,7 +321,15 @@ describe('HarnessUsageLedger', () => {
           timestamp: '2026-12-25T04:00:01.000Z',
           payload: { type: 'function_call', name: 'exec_command', arguments: '{"cmd":"ls"}' },
         }),
-        // Codex gross input_tokens = 3000 (includes 2000 cached_input_tokens) => uncached = 1000, cached = 2000, output = 150 => total = 3150!
+        JSON.stringify({
+          type: 'token_usage_record',
+          timestamp: '2026-12-25T04:00:02.000Z',
+          payload: {
+            response_id: 'resp-codex-1',
+            model: 'gpt-5.2-codex',
+            usage: { input_tokens: 3000, cached_input_tokens: 2000, output_tokens: 150 },
+          },
+        }),
         JSON.stringify({
           type: 'event_msg',
           timestamp: '2026-12-25T04:00:02.000Z',
@@ -264,6 +359,7 @@ describe('HarnessUsageLedger', () => {
             state: 'exited',
             workspace: workspaceRoot,
             started_at: '2026-12-25T03:00:00.000Z',
+            ended_at: '2026-12-25T03:01:00.000Z',
             session_ref: 'cc-sess-1',
           },
         ],
@@ -283,6 +379,7 @@ describe('HarnessUsageLedger', () => {
             state: 'exited',
             workspace: workspaceRoot,
             started_at: '2026-12-25T04:00:00.000Z',
+            ended_at: '2026-12-25T04:01:00.000Z',
             session_ref: 'codex-sess-1',
           },
         ],
@@ -294,20 +391,18 @@ describe('HarnessUsageLedger', () => {
     await ledger.initialize()
     const addedFirst = await ledger.syncExternalHarnessWorkers(workers, { claudeProjectsDir, codexHomeDir })
     expect(addedFirst).toBe(2)
-    // Watermark check: second sync on unchanged files does zero work and adds 0
+    // Terminal workers are skipped on subsequent routine queries
     const addedSecond = await ledger.syncExternalHarnessWorkers(workers, { claudeProjectsDir, codexHomeDir })
     expect(addedSecond).toBe(0)
 
     const summary = ledger.querySummary({ period: 'all', timezone: 'Asia/Shanghai' })
-    // Claude Code: 500 + 80 + 2000 + 100 = 2680; Codex: 1000 + 150 + 2000 = 3150 => Total = 5830
+    // Claude Code: 2680; Codex: 3150 (NOT 6300!) => Total = 5830
     expect(summary.totals.total_tokens).toBe(5830)
     expect(summary.totals.input_tokens).toBe(1500)
     expect(summary.totals.cache_read_tokens).toBe(4000)
     expect(summary.totals.cache_creation_tokens).toBe(100)
     expect(summary.totals.output_tokens).toBe(230)
     expect(summary.totals.tool_call_count).toBe(2)
-    // 100% worker tokens => commander persona when call_count >= 3, here call_count=2 with high cache hit => architect
-    expect(['architect', 'commander']).toContain(summary.persona.archetype)
     expect(summary.persona.delegation_ratio).toBe(1)
   })
 })

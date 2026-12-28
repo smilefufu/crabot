@@ -20,9 +20,19 @@ const NON_DOWNGRADEABLE_ERROR_RE =
   /invalid_api_key|invalid_authentication|api[_ ]?key[_ ]?not[_ ]?valid|api_key_invalid|insufficient_quota|quota_exceeded|balance_exhausted|credit_exhausted|billing_not_active|insufficient.*(?:balance|credit)|content_filter|data_inspection_failed/i
 
 const unsupportedJsonFormatEndpoints = new Set<string>()
+const unsupportedStreamOptionsEndpoints = new Set<string>()
 
 function capabilityKey(format: string, endpoint: string, model: string): string {
   return `${format}\0${endpoint.trim().replace(/\/+$/, '')}\0${model.trim()}`
+}
+
+function addBoundedCapability(cache: Set<string>, key: string): void {
+  if (cache.has(key)) return
+  if (cache.size >= MAX_UNSUPPORTED_CACHE) {
+    const oldest = cache.values().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.add(key)
 }
 
 export function isJsonFormatUnsupported(format: string, endpoint: string, model: string): boolean {
@@ -30,17 +40,28 @@ export function isJsonFormatUnsupported(format: string, endpoint: string, model:
 }
 
 export function markJsonFormatUnsupported(format: string, endpoint: string, model: string): void {
-  const key = capabilityKey(format, endpoint, model)
-  if (unsupportedJsonFormatEndpoints.has(key)) return
-  if (unsupportedJsonFormatEndpoints.size >= MAX_UNSUPPORTED_CACHE) {
-    const oldest = unsupportedJsonFormatEndpoints.values().next().value
-    if (oldest !== undefined) unsupportedJsonFormatEndpoints.delete(oldest)
-  }
-  unsupportedJsonFormatEndpoints.add(key)
+  addBoundedCapability(unsupportedJsonFormatEndpoints, capabilityKey(format, endpoint, model))
 }
 
 export function resetJsonFormatCapabilityCacheForTests(): void {
   unsupportedJsonFormatEndpoints.clear()
+}
+
+export function isStreamOptionsUnsupported(format: string, endpoint: string, model: string): boolean {
+  return unsupportedStreamOptionsEndpoints.has(capabilityKey(format, endpoint, model))
+}
+
+export function markStreamOptionsUnsupported(format: string, endpoint: string, model: string): void {
+  addBoundedCapability(unsupportedStreamOptionsEndpoints, capabilityKey(format, endpoint, model))
+}
+
+export function resetStreamOptionsCapabilityCacheForTests(): void {
+  unsupportedStreamOptionsEndpoints.clear()
+}
+
+export function isStreamOptionsRejectionError(status: number, errorBody: string): boolean {
+  if (status !== 400 && status !== 422) return false
+  return /stream_options|include_usage/i.test(errorBody)
 }
 
 export function hasJsonPromptHint(systemPrompt: string, messages: ReadonlyArray<EngineMessage>): boolean {
@@ -64,6 +85,9 @@ export function hasJsonPromptHint(systemPrompt: string, messages: ReadonlyArray<
 
 export function canDowngradeJsonFormatError(status: number, errorBody: string): boolean {
   if (status !== 400 && status !== 422) return false
+  if (isStreamOptionsRejectionError(status, errorBody)) {
+    return false
+  }
   if (isContextWindowError(new HttpResponseError(status, errorBody, 'json-format-check'), true)) {
     return false
   }

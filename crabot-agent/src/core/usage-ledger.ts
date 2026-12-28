@@ -5,26 +5,32 @@
  * 1. Stores ONLY aggregate numeric token/timing counts and safe identifiers (model_id,
  *    provider_id, actor_kind, channel platform prefix). Zero prompt/reply text, zero
  *    workspace paths, zero friend names, zero credentials.
- * 2. Lives under `$DATA_DIR/agent/usage-ledger/events-YYYY-MM.jsonl`, outside
- *    `ObservabilityRetention` sweep roots so long-term / annual statistics survive
+ * 2. Lives under `$DATA_DIR/agent/usage-ledger/`:
+ *    - `events-YYYY-MM.jsonl`: written by `crabot-agent` (Manager, Builtin Worker, Subagent,
+ *      external CLI workers, helpers).
+ *    - `memory-YYYY-MM.jsonl`: written by independent Python `crabot-memory` process and
+ *      incrementally merged into read queries without cross-process write contention.
+ *    Outside `ObservabilityRetention` sweep roots so long-term / annual statistics survive
  *    trace and worker garbage collection.
- * 3. Idempotent by `record.id` (`req:<requestId>`, `span:<traceId>:<spanId>`,
- *    `ext:<impl>:<workerId>:<msgId>`), supporting safe restart backfill from `traces-v4`
- *    and incremental harvesting of Harness-spawned external CLI workers (`claude-code`, `codex`).
+ * 3. Startup `initialize()` ONLY loads persisted ledger JSONL asynchronously (never scans
+ *    `traces/`). Historical trace backfill is an explicit, cooperative async operation
+ *    (`recalculateFromHistory`) triggered on demand from WebUI / Admin API.
  */
 
 import * as fs from 'node:fs'
 import { promises as fsp } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import * as readline from 'node:readline'
+import {
+  type HarnessActorKind,
+  type HarnessCallPurpose,
+  type ObservedLlmUsageEvent,
+} from '../engine/llm-adapter-types.js'
 import { estimateTextTokens } from '../engine/token-estimator.js'
 import type { LedgerWorker } from '../workers/harness/ledger-types.js'
-import { forEachJsonlLineSync } from './trace-store.js'
-import type {
-  HarnessActorKind,
-  HarnessCallPurpose,
-  ObservedLlmUsageEvent,
-} from './usage-context.js'
+
+export type { HarnessActorKind, HarnessCallPurpose, ObservedLlmUsageEvent }
 
 export type UsagePeriodPreset = 'today' | '7d' | '30d' | 'year' | 'all' | 'custom'
 
@@ -55,6 +61,14 @@ export interface HarnessUsageQueryParams {
   readonly end?: string
   readonly timezone?: string
   readonly now?: Date
+}
+
+export interface HarnessUsageRecalculateResult {
+  readonly added_from_traces: number
+  readonly added_from_external_workers: number
+  readonly memory_records_loaded: number
+  readonly total_records: number
+  readonly duration_ms: number
 }
 
 export type PersonaArchetypeId =
@@ -182,9 +196,40 @@ interface FileWatermark {
 export interface ExternalWorkerHarvestOptions {
   readonly claudeProjectsDir?: string
   readonly codexHomeDir?: string
+  readonly forceRescan?: boolean
 }
 
 const KNOWN_PLATFORMS = ['admin-web', 'wechat', 'feishu', 'telegram', 'slack', 'dingtalk', 'matrix', 'voice'] as const
+const MAX_DTF_CACHE = 64
+const YIELD_EVERY_LINES = 256
+const dtfCache = new Map<string, Intl.DateTimeFormat | null>()
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve)
+  })
+}
+
+async function forEachJsonlLineAsync(
+  filePath: string,
+  onLine: (line: string) => void,
+): Promise<void> {
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8' })
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
+  let count = 0
+  try {
+    for await (const line of rl) {
+      onLine(line)
+      count++
+      if (count % YIELD_EVERY_LINES === 0) {
+        await yieldEventLoop()
+      }
+    }
+  } finally {
+    rl.close()
+    stream.destroy()
+  }
+}
 
 export function sanitizeChannelPlatform(managerKey?: string): string | undefined {
   if (!managerKey) return undefined
@@ -196,7 +241,6 @@ export function sanitizeChannelPlatform(managerKey?: string): string | undefined
       return platform
     }
   }
-  // Keep only safe non-PII prefix token
   const cleaned = raw.replace(/[^a-z0-9_-]/g, '').slice(0, 32)
   return cleaned || undefined
 }
@@ -210,11 +254,13 @@ function safeNonNegInt(value: unknown): number {
   return Math.round(value)
 }
 
-function formatLocalDateAndHour(isoTs: string, timezone: string): { date: string; hour: number } | null {
-  const ms = Date.parse(isoTs)
-  if (!Number.isFinite(ms)) return null
+function getCachedDateTimeFormat(timezone: string): Intl.DateTimeFormat | null {
+  if (dtfCache.has(timezone)) {
+    return dtfCache.get(timezone) ?? null
+  }
+  let dtf: Intl.DateTimeFormat | null
   try {
-    const dtf = new Intl.DateTimeFormat('en-CA', {
+    dtf = new Intl.DateTimeFormat('en-CA', {
       timeZone: timezone,
       year: 'numeric',
       month: '2-digit',
@@ -222,30 +268,51 @@ function formatLocalDateAndHour(isoTs: string, timezone: string): { date: string
       hour: '2-digit',
       hour12: false,
     })
-    const parts = dtf.formatToParts(new Date(ms))
-    let y = ''
-    let m = ''
-    let d = ''
-    let h = '0'
-    for (const p of parts) {
-      if (p.type === 'year') y = p.value
-      else if (p.type === 'month') m = p.value
-      else if (p.type === 'day') d = p.value
-      else if (p.type === 'hour') h = p.value
-    }
-    if (!y || !m || !d) return null
-    const hourNum = Number.parseInt(h, 10)
-    return {
-      date: `${y}-${m}-${d}`,
-      hour: Number.isFinite(hourNum) ? hourNum % 24 : 0,
-    }
   } catch {
-    const dt = new Date(ms)
-    const y = dt.getUTCFullYear()
-    const m = String(dt.getUTCMonth() + 1).padStart(2, '0')
-    const d = String(dt.getUTCDate()).padStart(2, '0')
-    return { date: `${y}-${m}-${d}`, hour: dt.getUTCHours() }
+    dtf = null
   }
+  if (dtfCache.size >= MAX_DTF_CACHE) {
+    const oldest = dtfCache.keys().next().value
+    if (oldest !== undefined) dtfCache.delete(oldest)
+  }
+  dtfCache.set(timezone, dtf)
+  return dtf
+}
+
+function formatLocalDateAndHour(
+  isoTs: string,
+  dtf: Intl.DateTimeFormat | null,
+): { date: string; hour: number } | null {
+  const ms = Date.parse(isoTs)
+  if (!Number.isFinite(ms)) return null
+  if (dtf) {
+    try {
+      const parts = dtf.formatToParts(new Date(ms))
+      let y = ''
+      let m = ''
+      let d = ''
+      let h = '0'
+      for (const p of parts) {
+        if (p.type === 'year') y = p.value
+        else if (p.type === 'month') m = p.value
+        else if (p.type === 'day') d = p.value
+        else if (p.type === 'hour') h = p.value
+      }
+      if (!y || !m || !d) return null
+      const hourNum = Number.parseInt(h, 10)
+      return {
+        date: `${y}-${m}-${d}`,
+        hour: Number.isFinite(hourNum) ? hourNum % 24 : 0,
+      }
+    } catch {
+      /* fall through to UTC */
+    }
+  }
+  const dt = new Date(ms)
+  const y = dt.getUTCFullYear()
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(dt.getUTCDate()).padStart(2, '0')
+  return { date: `${y}-${m}-${d}`, hour: dt.getUTCHours() }
 }
 
 function addDaysIsoDate(dateStr: string, deltaDays: number): string {
@@ -295,53 +362,107 @@ function isDateString(value: string | undefined): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value.trim())
 }
 
+interface CodexRootIndex {
+  /** filePath -> { watermark, sessionIds } */
+  readonly files: Map<string, { watermark: FileWatermark; sessionIds: string[] }>
+  /** sessionRef -> Set<filePath> */
+  readonly bySession: Map<string, Set<string>>
+}
+
 export class HarnessUsageLedger {
   private readonly recordsById = new Map<string, UsageLedgerRecord>()
   private readonly externalWatermarks = new Map<string, FileWatermark>()
+  private readonly memoryWatermarks = new Map<string, FileWatermark>()
+  private readonly finalizedExternalWorkers = new Set<string>()
+  private readonly codexIndices = new Map<string, CodexRootIndex>()
   private initialized = false
   private initPromise?: Promise<void>
+  private recalculatePromise?: Promise<HarnessUsageRecalculateResult>
   private writeTail: Promise<void> = Promise.resolve()
 
   constructor(private readonly ledgerDir: string) {}
 
-  async initialize(options?: { tracesDir?: string }): Promise<void> {
+  /**
+   * Loads persisted monthly ledger files (`events-*.jsonl` and `memory-*.jsonl`) asynchronously.
+   * Never scans historical `traces/` at startup to avoid blocking module registration or heartbeats.
+   */
+  async initialize(): Promise<void> {
     if (this.initialized) return
-    this.initPromise ??= this.initializeInner(options).finally(() => {
+    this.initPromise ??= this.initializeInner().finally(() => {
       this.initialized = true
     })
     await this.initPromise
   }
 
-  private async initializeInner(options?: { tracesDir?: string }): Promise<void> {
+  private async initializeInner(): Promise<void> {
     await fsp.mkdir(this.ledgerDir, { recursive: true, mode: 0o700 })
     const entries = await fsp.readdir(this.ledgerDir, { withFileTypes: true }).catch(() => [])
-    const files = entries
+    const eventFiles = entries
       .filter((e) => e.isFile() && /^events-\d{4}-\d{2}\.jsonl$/.test(e.name))
       .map((e) => path.join(this.ledgerDir, e.name))
       .sort()
 
-    for (const file of files) {
+    for (const file of eventFiles) {
       try {
-        forEachJsonlLineSync(file, (line) => {
-          const trimmed = line.trim()
-          if (!trimmed) return
-          try {
-            const parsed = JSON.parse(trimmed) as UsageLedgerRecord
-            if (parsed && parsed.v === 1 && typeof parsed.id === 'string' && typeof parsed.ts === 'string') {
-              this.recordsById.set(parsed.id, parsed)
-            }
-          } catch {
-            /* skip malformed line */
-          }
+        await forEachJsonlLineAsync(file, (line) => {
+          this.ingestPersistedLine(line)
         })
       } catch {
         /* ignore unreadable file */
       }
+      await yieldEventLoop()
     }
 
-    if (options?.tracesDir) {
-      await this.backfillFromTracesDir(options.tracesDir)
+    await this.syncMemoryLedgerFiles()
+  }
+
+  private ingestPersistedLine(line: string): boolean {
+    const trimmed = line.trim()
+    if (!trimmed) return false
+    try {
+      const parsed = JSON.parse(trimmed) as UsageLedgerRecord
+      if (parsed && parsed.v === 1 && typeof parsed.id === 'string' && typeof parsed.ts === 'string') {
+        const existing = this.recordsById.get(parsed.id)
+        if (!existing || parsed.total_tokens > existing.total_tokens) {
+          this.recordsById.set(parsed.id, parsed)
+          return true
+        }
+      }
+    } catch {
+      /* skip malformed line */
     }
+    return false
+  }
+
+  /**
+   * Incrementally loads `memory-YYYY-MM.jsonl` written by the independent `crabot-memory`
+   * Python process into memory without rewriting into `events-*.jsonl`.
+   */
+  async syncMemoryLedgerFiles(forceRescan = false): Promise<number> {
+    const entries = await fsp.readdir(this.ledgerDir, { withFileTypes: true }).catch(() => [])
+    const memoryFiles = entries
+      .filter((e) => e.isFile() && /^memory-\d{4}-\d{2}\.jsonl$/.test(e.name))
+      .map((e) => path.join(this.ledgerDir, e.name))
+      .sort()
+
+    let loaded = 0
+    for (const file of memoryFiles) {
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) continue
+      const prev = this.memoryWatermarks.get(file)
+      if (!forceRescan && prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) continue
+
+      try {
+        await forEachJsonlLineAsync(file, (line) => {
+          if (this.ingestPersistedLine(line)) loaded++
+        })
+        this.memoryWatermarks.set(file, { mtimeMs: stat.mtimeMs, size: stat.size })
+      } catch {
+        /* ignore unreadable memory ledger file */
+      }
+      await yieldEventLoop()
+    }
+    return loaded
   }
 
   /** Synchronously accepts an observed usage event and queues durable append. */
@@ -418,25 +539,66 @@ export class HarnessUsageLedger {
   }
 
   /**
-   * Idempotently backfills completed LLM calls from existing `$DATA_DIR/agent/traces`
-   * (`traces-v4` date directories & legacy trace JSONL files).
+   * Explicit on-demand historical recalculation (triggered via WebUI / Admin API).
+   * Cooperatively scans historical traces, memory ledger files, and external CLI workers
+   * with `setImmediate` yields so the Agent event loop remains responsive.
+   */
+  async recalculateFromHistory(options: {
+    readonly tracesDir?: string
+    readonly workers?: ReadonlyArray<LedgerWorker>
+    readonly externalOptions?: ExternalWorkerHarvestOptions
+  }): Promise<HarnessUsageRecalculateResult> {
+    if (this.recalculatePromise) {
+      return this.recalculatePromise
+    }
+    const run = async (): Promise<HarnessUsageRecalculateResult> => {
+      const startedAt = Date.now()
+      await this.initialize()
+      this.finalizedExternalWorkers.clear()
+      const memoryLoaded = await this.syncMemoryLedgerFiles(true)
+      const addedFromTraces = options.tracesDir
+        ? await this.backfillFromTracesDir(options.tracesDir)
+        : 0
+      const addedFromExternal = options.workers
+        ? await this.syncExternalHarnessWorkers(options.workers, {
+            ...options.externalOptions,
+            forceRescan: true,
+          })
+        : 0
+      await this.flush()
+      return {
+        added_from_traces: addedFromTraces,
+        added_from_external_workers: addedFromExternal,
+        memory_records_loaded: memoryLoaded,
+        total_records: this.recordsById.size,
+        duration_ms: Math.max(0, Date.now() - startedAt),
+      }
+    }
+    this.recalculatePromise = run().finally(() => {
+      this.recalculatePromise = undefined
+    })
+    return this.recalculatePromise
+  }
+
+  /**
+   * Cooperatively and idempotently backfills completed LLM calls from `$DATA_DIR/agent/traces`
+   * (`traces-v4` date directories & multi-trace historical archive JSONL files).
    */
   async backfillFromTracesDir(tracesDir: string): Promise<number> {
     const traceFiles = await collectJsonlFiles(tracesDir)
     let added = 0
     for (const filePath of traceFiles) {
-      added += this.backfillSingleTraceFile(filePath)
+      added += await this.backfillSingleTraceFile(filePath)
+      await yieldEventLoop()
     }
     return added
   }
 
-  private backfillSingleTraceFile(filePath: string): number {
-    if (!fs.existsSync(filePath)) return 0
-    let traceId = path.basename(filePath, '.jsonl')
-    let kind: string | undefined
-    let managerKey: string | undefined
-    let relatedTaskId: string | undefined
-    let triggerType: string | undefined
+  private async backfillSingleTraceFile(filePath: string): Promise<number> {
+    const stat = await fsp.stat(filePath).catch(() => null)
+    if (!stat || !stat.isFile()) return 0
+
+    const fallbackTraceId = path.basename(filePath, '.jsonl')
 
     interface ExtractedSpan {
       readonly id: string
@@ -455,10 +617,32 @@ export class HarnessUsageLedger {
       tool_calls: number
     }
 
-    const spansByKey = new Map<string, ExtractedSpan>()
-    const toolSpansByResponseId = new Map<string, Set<string>>()
+    interface TraceBucket {
+      readonly traceId: string
+      kind?: string
+      moduleId?: string
+      managerKey?: string
+      relatedTaskId?: string
+      triggerType?: string
+      readonly spansByKey: Map<string, ExtractedSpan>
+      readonly toolSpansByResponseId: Map<string, Set<string>>
+    }
 
-    const observeSpan = (span: Record<string, unknown>): void => {
+    const buckets = new Map<string, TraceBucket>()
+    const getBucket = (traceId: string): TraceBucket => {
+      let bucket = buckets.get(traceId)
+      if (!bucket) {
+        bucket = {
+          traceId,
+          spansByKey: new Map(),
+          toolSpansByResponseId: new Map(),
+        }
+        buckets.set(traceId, bucket)
+      }
+      return bucket
+    }
+
+    const observeSpan = (bucket: TraceBucket, span: Record<string, unknown>): void => {
       const spanType = span.type
       const status = span.status
       const details = (span.details && typeof span.details === 'object' ? span.details : {}) as Record<string, unknown>
@@ -467,9 +651,9 @@ export class HarnessUsageLedger {
         const respId = typeof details.response_id === 'string' ? details.response_id : undefined
         const spanId = typeof span.span_id === 'string' ? span.span_id : undefined
         if (respId && spanId) {
-          const set = toolSpansByResponseId.get(respId) ?? new Set<string>()
+          const set = bucket.toolSpansByResponseId.get(respId) ?? new Set<string>()
           set.add(spanId)
-          toolSpansByResponseId.set(respId, set)
+          bucket.toolSpansByResponseId.set(respId, set)
         }
         return
       }
@@ -481,7 +665,13 @@ export class HarnessUsageLedger {
       const requestId = typeof details.request_id === 'string' && details.request_id ? details.request_id : undefined
       const responseId = typeof details.response_id === 'string' && details.response_id ? details.response_id : undefined
       const spanId = typeof span.span_id === 'string' ? span.span_id : undefined
-      const dedupKey = requestId ? `req:${requestId}` : responseId ? `resp:${traceId}:${responseId}` : spanId ? `span:${traceId}:${spanId}` : undefined
+      const dedupKey = requestId
+        ? `req:${requestId}`
+        : responseId
+          ? `resp:${bucket.traceId}:${responseId}`
+          : spanId
+            ? `span:${bucket.traceId}:${spanId}`
+            : undefined
       if (!dedupKey) return
 
       const rawUsage = (details.usage && typeof details.usage === 'object' ? details.usage : undefined) as Record<string, unknown> | undefined
@@ -511,11 +701,11 @@ export class HarnessUsageLedger {
       const purpose: HarnessCallPurpose =
         rawPurpose === 'compaction' || rawPurpose === 'delegation_review' || rawPurpose === 'daily_reflection'
           ? rawPurpose
-          : triggerType === 'daily_reflection'
+          : bucket.triggerType === 'daily_reflection'
             ? 'daily_reflection'
             : 'inference'
 
-      const prev = spansByKey.get(dedupKey)
+      const prev = bucket.spansByKey.get(dedupKey)
       const modelId =
         (typeof details.model_id === 'string' && details.model_id) ||
         (typeof details.model === 'string' && details.model) ||
@@ -528,7 +718,7 @@ export class HarnessUsageLedger {
         (typeof span.started_at === 'string' && span.started_at) ||
         new Date().toISOString()
 
-      spansByKey.set(dedupKey, {
+      bucket.spansByKey.set(dedupKey, {
         id: dedupKey,
         ts,
         ...(typeof span.duration_ms === 'number' ? { duration_ms: span.duration_ms } : prev?.duration_ms !== undefined ? { duration_ms: prev.duration_ms } : {}),
@@ -547,7 +737,7 @@ export class HarnessUsageLedger {
     }
 
     try {
-      forEachJsonlLineSync(filePath, (line) => {
+      await forEachJsonlLineAsync(filePath, (line) => {
         const trimmed = line.trim()
         if (!trimmed) return
         let rec: Record<string, unknown>
@@ -556,58 +746,80 @@ export class HarnessUsageLedger {
         } catch {
           return
         }
-        if (typeof rec.trace_id === 'string') traceId = rec.trace_id
-        if (typeof rec.kind === 'string') kind = rec.kind
         const traceObj = (rec.trace && typeof rec.trace === 'object' ? rec.trace : undefined) as Record<string, unknown> | undefined
+        const lineTraceId =
+          (typeof rec.trace_id === 'string' && rec.trace_id) ||
+          (traceObj && typeof traceObj.trace_id === 'string' && traceObj.trace_id) ||
+          fallbackTraceId
+        const bucket = getBucket(lineTraceId)
+
+        if (typeof rec.kind === 'string') bucket.kind = rec.kind
+        if (typeof rec.module_id === 'string') bucket.moduleId = rec.module_id
+        if (typeof rec.manager_key === 'string') bucket.managerKey = rec.manager_key
+        if (typeof rec.related_task_id === 'string') bucket.relatedTaskId = rec.related_task_id
+        if (typeof rec.trigger_task_type === 'string') bucket.triggerType = rec.trigger_task_type
+        const topTrig = rec.trigger as Record<string, unknown> | undefined
+        if (topTrig && typeof topTrig.type === 'string' && !bucket.triggerType) bucket.triggerType = topTrig.type
+
         if (traceObj) {
-          if (typeof traceObj.manager_key === 'string') managerKey = traceObj.manager_key
-          if (typeof traceObj.related_task_id === 'string') relatedTaskId = traceObj.related_task_id
-          if (typeof traceObj.trigger_task_type === 'string') triggerType = traceObj.trigger_task_type
+          if (typeof traceObj.module_id === 'string') bucket.moduleId = traceObj.module_id
+          if (typeof traceObj.manager_key === 'string') bucket.managerKey = traceObj.manager_key
+          if (typeof traceObj.related_task_id === 'string') bucket.relatedTaskId = traceObj.related_task_id
+          if (typeof traceObj.trigger_task_type === 'string') bucket.triggerType = traceObj.trigger_task_type
           const trig = traceObj.trigger as Record<string, unknown> | undefined
-          if (trig && typeof trig.type === 'string' && !triggerType) triggerType = trig.type
+          if (trig && typeof trig.type === 'string' && !bucket.triggerType) bucket.triggerType = trig.type
           if (Array.isArray(traceObj.spans)) {
             for (const s of traceObj.spans) {
-              if (s && typeof s === 'object') observeSpan(s as Record<string, unknown>)
+              if (s && typeof s === 'object') observeSpan(bucket, s as Record<string, unknown>)
             }
           }
         }
+        if (Array.isArray(rec.spans)) {
+          for (const s of rec.spans) {
+            if (s && typeof s === 'object') observeSpan(bucket, s as Record<string, unknown>)
+          }
+        }
         if (rec.span && typeof rec.span === 'object') {
-          observeSpan(rec.span as Record<string, unknown>)
+          observeSpan(bucket, rec.span as Record<string, unknown>)
         }
       })
     } catch {
       return 0
     }
 
-    const actorKind: HarnessActorKind =
-      kind === 'manager_episode' || managerKey
-        ? 'manager'
-        : traceId.includes('subagent')
-          ? 'subagent'
-          : 'builtin_worker'
-
     let added = 0
-    for (const item of spansByKey.values()) {
-      const childTools = item.response_id ? (toolSpansByResponseId.get(item.response_id)?.size ?? 0) : 0
-      const ok = this.record({
-        id: item.id,
-        ts: item.ts,
-        ...(item.duration_ms !== undefined ? { duration_ms: item.duration_ms } : {}),
-        actor_kind: actorKind,
-        purpose: item.purpose,
-        ...(item.provider_id ? { provider_id: item.provider_id } : {}),
-        ...(item.format ? { format: item.format } : {}),
-        model_id: item.model_id,
-        ...(managerKey ? { manager_key: managerKey } : {}),
-        ...(actorKind !== 'manager' && relatedTaskId ? { worker_id: relatedTaskId } : {}),
-        input_tokens: item.input_tokens,
-        output_tokens: item.output_tokens,
-        cache_read_tokens: item.cache_read_tokens,
-        cache_creation_tokens: item.cache_creation_tokens,
-        usage_source: item.usage_source,
-        tool_calls: Math.max(item.tool_calls, childTools),
-      })
-      if (ok) added++
+    for (const bucket of buckets.values()) {
+      const actorKind: HarnessActorKind =
+        bucket.kind === 'manager_episode' || bucket.managerKey
+          ? 'manager'
+          : bucket.moduleId === 'sub-agent' ||
+              bucket.triggerType === 'sub_agent_call' ||
+              bucket.traceId.includes('subagent')
+            ? 'subagent'
+            : 'builtin_worker'
+
+      for (const item of bucket.spansByKey.values()) {
+        const childTools = item.response_id ? (bucket.toolSpansByResponseId.get(item.response_id)?.size ?? 0) : 0
+        const ok = this.record({
+          id: item.id,
+          ts: item.ts,
+          ...(item.duration_ms !== undefined ? { duration_ms: item.duration_ms } : {}),
+          actor_kind: actorKind,
+          purpose: item.purpose,
+          ...(item.provider_id ? { provider_id: item.provider_id } : {}),
+          ...(item.format ? { format: item.format } : {}),
+          model_id: item.model_id,
+          ...(bucket.managerKey ? { manager_key: bucket.managerKey } : {}),
+          ...(actorKind !== 'manager' && bucket.relatedTaskId ? { worker_id: bucket.relatedTaskId } : {}),
+          input_tokens: item.input_tokens,
+          output_tokens: item.output_tokens,
+          cache_read_tokens: item.cache_read_tokens,
+          cache_creation_tokens: item.cache_creation_tokens,
+          usage_source: item.usage_source,
+          tool_calls: Math.max(item.tool_calls, childTools),
+        })
+        if (ok) added++
+      }
     }
     return added
   }
@@ -615,6 +827,9 @@ export class HarnessUsageLedger {
   /**
    * Incrementally harvests token usage from external CLI workers (`claude-code` and `codex`)
    * explicitly spawned and tracked by Crabot's `WorkerHarness` in `LedgerStore`.
+   *
+   * Terminal incarnations already harvested are skipped on routine queries (bypassed when
+   * `options.forceRescan` is true during manual historical recalculation).
    */
   async syncExternalHarnessWorkers(
     workers: ReadonlyArray<LedgerWorker>,
@@ -629,11 +844,23 @@ export class HarnessUsageLedger {
     const codexHomeDir =
       options.codexHomeDir ??
       (process.env.CODEX_HOME ? process.env.CODEX_HOME : path.join(home, '.codex'))
+    const forceRescan = options.forceRescan === true
 
+    const codexRootsToRefresh = new Set<string>()
     let added = 0
     for (const worker of workers) {
+      const workerClosed = worker.task.status === 'closed'
       for (const inc of worker.incarnations) {
-        if (inc.impl === 'claude-code' && inc.session_ref && inc.workspace) {
+        if (inc.impl !== 'claude-code' && inc.impl !== 'codex') continue
+        if (!inc.session_ref) continue
+
+        const isTerminal = workerClosed || Boolean(inc.ended_at)
+        const incKey = `${worker.worker_id}:${inc.seq}:${inc.session_ref}:${inc.ended_at ?? ''}`
+        if (!forceRescan && isTerminal && this.finalizedExternalWorkers.has(incKey)) {
+          continue
+        }
+
+        if (inc.impl === 'claude-code' && inc.workspace) {
           const slugDir = path.join(claudeProjectsDir, projectSlug(inc.workspace))
           const mainFile = path.join(slugDir, `${inc.session_ref}.jsonl`)
           added += await this.harvestClaudeWorkerFile(mainFile, worker.worker_id, worker.manager_key, 'claude_code_worker')
@@ -649,21 +876,95 @@ export class HarnessUsageLedger {
               )
             }
           }
-        } else if (inc.impl === 'codex' && inc.session_ref) {
+          if (isTerminal) this.finalizedExternalWorkers.add(incKey)
+        } else if (inc.impl === 'codex') {
           const candidateRoots = [
             path.join(codexHomeDir, 'sessions'),
             ...(inc.workspace ? [path.join(inc.workspace, '.codex', 'sessions')] : []),
           ]
           for (const sessionsRoot of candidateRoots) {
-            const rolloutFiles = await findCodexRolloutsForSession(sessionsRoot, inc.session_ref)
+            if (!codexRootsToRefresh.has(sessionsRoot)) {
+              await this.refreshCodexRootIndex(sessionsRoot, forceRescan)
+              codexRootsToRefresh.add(sessionsRoot)
+            }
+            const rolloutFiles = this.lookupCodexRollouts(sessionsRoot, inc.session_ref)
             for (const rollout of rolloutFiles) {
               added += await this.harvestCodexWorkerFile(rollout, worker.worker_id, worker.manager_key)
             }
           }
+          if (isTerminal) this.finalizedExternalWorkers.add(incKey)
         }
       }
+      await yieldEventLoop()
     }
     return added
+  }
+
+  private async refreshCodexRootIndex(sessionsRoot: string, forceRescan: boolean): Promise<void> {
+    let index = this.codexIndices.get(sessionsRoot)
+    if (!index) {
+      index = { files: new Map(), bySession: new Map() }
+      this.codexIndices.set(sessionsRoot, index)
+    }
+
+    const files = await collectJsonlFiles(sessionsRoot)
+    const liveFiles = new Set(files)
+
+    // Evict removed files from index
+    for (const [trackedPath, meta] of index.files) {
+      if (!liveFiles.has(trackedPath)) {
+        for (const sid of meta.sessionIds) {
+          index.bySession.get(sid)?.delete(trackedPath)
+        }
+        index.files.delete(trackedPath)
+      }
+    }
+
+    for (const file of files) {
+      const stat = await fsp.stat(file).catch(() => null)
+      if (!stat || !stat.isFile()) continue
+      const existing = index.files.get(file)
+      if (!forceRescan && existing && existing.watermark.mtimeMs === stat.mtimeMs && existing.watermark.size === stat.size) {
+        continue
+      }
+
+      if (existing) {
+        for (const sid of existing.sessionIds) {
+          index.bySession.get(sid)?.delete(file)
+        }
+      }
+
+      const sessionIds = await extractCodexSessionIdsAsync(file)
+      index.files.set(file, {
+        watermark: { mtimeMs: stat.mtimeMs, size: stat.size },
+        sessionIds,
+      })
+      for (const sid of sessionIds) {
+        let set = index.bySession.get(sid)
+        if (!set) {
+          set = new Set<string>()
+          index.bySession.set(sid, set)
+        }
+        set.add(file)
+      }
+      await yieldEventLoop()
+    }
+  }
+
+  private lookupCodexRollouts(sessionsRoot: string, sessionRef: string): string[] {
+    const index = this.codexIndices.get(sessionsRoot)
+    if (!index) return []
+    const matched = new Set<string>()
+    const exact = index.bySession.get(sessionRef)
+    if (exact) {
+      for (const f of exact) matched.add(f)
+    }
+    for (const f of index.files.keys()) {
+      if (path.basename(f).includes(sessionRef)) {
+        matched.add(f)
+      }
+    }
+    return Array.from(matched)
   }
 
   private async harvestClaudeWorkerFile(
@@ -681,7 +982,7 @@ export class HarnessUsageLedger {
     let lineSeq = 0
 
     try {
-      forEachJsonlLineSync(filePath, (line) => {
+      await forEachJsonlLineAsync(filePath, (line) => {
         const trimmed = line.trim()
         if (!trimmed) return
         lineSeq++
@@ -793,13 +1094,16 @@ export class HarnessUsageLedger {
     let prevCumulativeGrossInput = 0
     let prevCumulativeCached = 0
     let prevCumulativeOutput = 0
-    const events: ObservedLlmUsageEvent[] = []
+    const tokenUsageRecordEvents: ObservedLlmUsageEvent[] = []
+    const tokenCountEvents: ObservedLlmUsageEvent[] = []
     const fallbackAssistantTexts: Array<{ seq: number; ts: string; text: string; tools: number }> = []
-    let pendingTools = 0
+    let pendingToolsForTur = 0
+    let pendingToolsForTc = 0
+    let pendingToolsForFallback = 0
     const fileTag = path.basename(filePath, '.jsonl')
 
     try {
-      forEachJsonlLineSync(filePath, (line) => {
+      await forEachJsonlLineAsync(filePath, (line) => {
         const trimmed = line.trim()
         if (!trimmed) return
         lineSeq++
@@ -821,11 +1125,13 @@ export class HarnessUsageLedger {
         if (recType === 'response_item') {
           const ptype = payload.type
           if (ptype === 'function_call' || ptype === 'custom_tool_call') {
-            pendingTools++
+            pendingToolsForTur++
+            pendingToolsForTc++
+            pendingToolsForFallback++
           } else if (ptype === 'agent_message' || (ptype === 'message' && payload.role === 'assistant')) {
             const text = typeof payload.content === 'string' ? payload.content : JSON.stringify(payload.content ?? '')
-            fallbackAssistantTexts.push({ seq: lineSeq, ts, text, tools: pendingTools })
-            pendingTools = 0
+            fallbackAssistantTexts.push({ seq: lineSeq, ts, text, tools: pendingToolsForFallback })
+            pendingToolsForFallback = 0
           }
           return
         }
@@ -839,7 +1145,7 @@ export class HarnessUsageLedger {
           const out = safeNonNegInt(u.output_tokens)
           const uid = typeof payload.response_id === 'string' ? payload.response_id : `tur-${lineSeq}`
           if (uncachedIn + cached + cacheCreate + out > 0) {
-            events.push({
+            tokenUsageRecordEvents.push({
               id: `ext:codex:${workerId}:${fileTag}:${uid}`,
               ts,
               actor_kind: 'codex_worker',
@@ -853,9 +1159,9 @@ export class HarnessUsageLedger {
               cache_read_tokens: cached,
               cache_creation_tokens: cacheCreate,
               usage_source: 'provider',
-              tool_calls: pendingTools,
+              tool_calls: pendingToolsForTur,
             })
-            pendingTools = 0
+            pendingToolsForTur = 0
           }
           return
         }
@@ -876,7 +1182,7 @@ export class HarnessUsageLedger {
             prevCumulativeOutput = Math.max(prevCumulativeOutput, cumOut)
             const uncachedIn = Math.max(0, deltaGrossIn - deltaCached)
             if (uncachedIn + deltaCached + deltaOut > 0) {
-              events.push({
+              tokenCountEvents.push({
                 id: `ext:codex:${workerId}:${fileTag}:cum-${cumGrossIn}-${cumOut}`,
                 ts,
                 actor_kind: 'codex_worker',
@@ -890,9 +1196,9 @@ export class HarnessUsageLedger {
                 cache_read_tokens: deltaCached,
                 cache_creation_tokens: 0,
                 usage_source: 'provider',
-                tool_calls: pendingTools,
+                tool_calls: pendingToolsForTc,
               })
-              pendingTools = 0
+              pendingToolsForTc = 0
             }
           } else if (lastU && typeof lastU === 'object') {
             const grossIn = safeNonNegInt(lastU.input_tokens)
@@ -900,7 +1206,7 @@ export class HarnessUsageLedger {
             const uncachedIn = Math.max(0, grossIn - cached)
             const out = safeNonNegInt(lastU.output_tokens)
             if (uncachedIn + cached + out > 0) {
-              events.push({
+              tokenCountEvents.push({
                 id: `ext:codex:${workerId}:${fileTag}:tc-${lineSeq}`,
                 ts,
                 actor_kind: 'codex_worker',
@@ -914,9 +1220,9 @@ export class HarnessUsageLedger {
                 cache_read_tokens: cached,
                 cache_creation_tokens: 0,
                 usage_source: 'provider',
-                tool_calls: pendingTools,
+                tool_calls: pendingToolsForTc,
               })
-              pendingTools = 0
+              pendingToolsForTc = 0
             }
           }
         }
@@ -925,26 +1231,29 @@ export class HarnessUsageLedger {
       return 0
     }
 
-    if (events.length === 0 && fallbackAssistantTexts.length > 0) {
-      for (const fb of fallbackAssistantTexts) {
-        events.push({
-          id: `ext:codex:${workerId}:${fileTag}:est-${fb.seq}`,
-          ts: fb.ts,
-          actor_kind: 'codex_worker',
-          purpose: 'inference',
-          format: 'openai-responses',
-          model_id: currentModel,
-          manager_key: managerKey,
-          worker_id: workerId,
-          input_tokens: 64,
-          output_tokens: estimateTextTokens(fb.text),
-          cache_read_tokens: 0,
-          cache_creation_tokens: 0,
-          usage_source: 'estimated',
-          tool_calls: fb.tools,
-        })
-      }
-    }
+    // Mutually exclusive: prefer structured `token_usage_record` when present to prevent
+    // double-counting when a rollout file emits both `token_usage_record` and `event_msg(token_count)`.
+    const events: ObservedLlmUsageEvent[] =
+      tokenUsageRecordEvents.length > 0
+        ? tokenUsageRecordEvents
+        : tokenCountEvents.length > 0
+          ? tokenCountEvents
+          : fallbackAssistantTexts.map((fb) => ({
+              id: `ext:codex:${workerId}:${fileTag}:est-${fb.seq}`,
+              ts: fb.ts,
+              actor_kind: 'codex_worker' as const,
+              purpose: 'inference' as const,
+              format: 'openai-responses',
+              model_id: currentModel,
+              manager_key: managerKey,
+              worker_id: workerId,
+              input_tokens: 64,
+              output_tokens: estimateTextTokens(fb.text),
+              cache_read_tokens: 0,
+              cache_creation_tokens: 0,
+              usage_source: 'estimated' as const,
+              tool_calls: fb.tools,
+            }))
 
     this.externalWatermarks.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size })
     let added = 0
@@ -961,7 +1270,8 @@ export class HarnessUsageLedger {
   querySummary(params: HarnessUsageQueryParams = {}): HarnessUsageSummary {
     const now = params.now ?? new Date()
     const timezone = params.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
-    const todayLocal = formatLocalDateAndHour(now.toISOString(), timezone)?.date ?? now.toISOString().slice(0, 10)
+    const dtf = getCachedDateTimeFormat(timezone)
+    const todayLocal = formatLocalDateAndHour(now.toISOString(), dtf)?.date ?? now.toISOString().slice(0, 10)
 
     const hasCustomStart = isDateString(params.start)
     const hasCustomEnd = isDateString(params.end)
@@ -1049,7 +1359,7 @@ export class HarnessUsageLedger {
     )
 
     for (const rec of this.recordsById.values()) {
-      const local = formatLocalDateAndHour(rec.ts, timezone)
+      const local = formatLocalDateAndHour(rec.ts, dtf)
       if (!local) continue
       if (startDate && local.date < startDate) continue
       if (endDate && local.date > endDate) continue
@@ -1151,7 +1461,6 @@ export class HarnessUsageLedger {
     const effectiveStart = startDate ?? (activeDatesSorted[0] ?? null)
     const effectiveEnd = endDate ?? (activeDatesSorted[activeDatesSorted.length - 1] ?? null)
 
-    // Fill daily series continuously for bounded windows (<= 370 days) so trend charts have clean x-axis
     const dailySeries: HarnessDailyUsagePoint[] = []
     if (effectiveStart && effectiveEnd && effectiveStart <= effectiveEnd) {
       const spanDays =
@@ -1309,7 +1618,7 @@ function deriveCollaborationPersona(input: {
   )
 
   const workerTokens = byActor
-    .filter((a) => a.actor_kind !== 'manager' && a.actor_kind !== 'system')
+    .filter((a) => a.actor_kind !== 'manager' && a.actor_kind !== 'system' && a.actor_kind !== 'memory')
     .reduce((sum, a) => sum + a.total_tokens, 0)
   const delegationRatio = totalTokens > 0 ? Number((workerTokens / totalTokens).toFixed(4)) : 0
   const toolDensity = Number((toolCallCount / callCount).toFixed(2))
@@ -1361,30 +1670,33 @@ async function collectJsonlFiles(dir: string): Promise<string[]> {
   return out
 }
 
-async function findCodexRolloutsForSession(sessionsRoot: string, sessionRef: string): Promise<string[]> {
-  const files = await collectJsonlFiles(sessionsRoot)
-  const matched: string[] = []
-  for (const file of files) {
-    if (path.basename(file).includes(sessionRef)) {
-      matched.push(file)
-      continue
-    }
-    // Check first line session_meta id/session_id
-    let hit = false
-    try {
-      const fd = fs.openSync(file, 'r')
+async function extractCodexSessionIdsAsync(filePath: string): Promise<string[]> {
+  const ids = new Set<string>()
+  let handle: fsp.FileHandle | undefined
+  try {
+    handle = await fsp.open(filePath, 'r')
+    const buf = Buffer.alloc(2048)
+    const { bytesRead } = await handle.read(buf, 0, 2048, 0)
+    const firstLine = buf.toString('utf8', 0, bytesRead).split('\n', 1)[0]?.trim() ?? ''
+    if (firstLine) {
       try {
-        const buf = Buffer.alloc(2048)
-        const n = fs.readSync(fd, buf, 0, 2048, 0)
-        const head = buf.toString('utf8', 0, n).split('\n', 1)[0] ?? ''
-        if (head.includes(sessionRef)) hit = true
-      } finally {
-        fs.closeSync(fd)
+        const parsed = JSON.parse(firstLine) as Record<string, unknown>
+        const payload = (parsed.payload && typeof parsed.payload === 'object'
+          ? parsed.payload
+          : undefined) as Record<string, unknown> | undefined
+        for (const candidate of [parsed.id, parsed.session_id, payload?.id, payload?.session_id]) {
+          if (typeof candidate === 'string' && candidate.trim()) {
+            ids.add(candidate.trim())
+          }
+        }
+      } catch {
+        /* ignore malformed header */
       }
-    } catch {
-      /* ignore */
     }
-    if (hit) matched.push(file)
+  } catch {
+    /* ignore unreadable file */
+  } finally {
+    await handle?.close().catch(() => {})
   }
-  return matched
+  return Array.from(ids)
 }

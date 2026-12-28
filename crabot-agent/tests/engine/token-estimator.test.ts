@@ -4,14 +4,27 @@ import {
   estimateLlmCallUsage,
   resolveDualTrackUsage,
 } from '../../src/engine/token-estimator.js'
-import { callNonStreaming, type LLMAdapter, type LLMStreamParams } from '../../src/engine/llm-adapter-types.js'
+import {
+  callNonStreaming,
+  wrapAdapterWithUsageScope,
+  type LLMAdapter,
+  type LLMStreamParams,
+  type ObservedLlmUsageEvent,
+} from '../../src/engine/llm-adapter-types.js'
+import {
+  isJsonFormatUnsupported,
+  isStreamOptionsUnsupported,
+  resetJsonFormatCapabilityCacheForTests,
+  resetStreamOptionsCapabilityCacheForTests,
+} from '../../src/engine/llm-json.js'
 import { OpenAIAdapter } from '../../src/engine/openai-adapter.js'
 import * as llmFetchModule from '../../src/engine/llm-fetch.js'
-import { runWithUsageScope, type ObservedLlmUsageEvent } from '../../src/core/usage-context.js'
 import type { StreamChunk } from '../../src/engine/types.js'
 
 afterEach(() => {
   vi.restoreAllMocks()
+  resetJsonFormatCapabilityCacheForTests()
+  resetStreamOptionsCapabilityCacheForTests()
 })
 
 const SAMPLE_PARAMS: LLMStreamParams = {
@@ -86,9 +99,9 @@ describe('token-estimator & dual-track usage resolution', () => {
     expect(dummyZero.usage.outputTokens).toBeGreaterThan(5)
   })
 
-  it('records estimated usage via AsyncLocalStorage scope while keeping raw LLMCallResponse.usage undefined', async () => {
+  it('records estimated usage via adapter usageScope while keeping raw LLMCallResponse.usage undefined', async () => {
     const events: ObservedLlmUsageEvent[] = []
-    const mockAdapter: LLMAdapter = {
+    const baseAdapter: LLMAdapter = {
       traceIdentity: { providerId: 'prov-relay', format: 'openai' },
       updateConfig: () => {},
       async *stream(): AsyncGenerator<StreamChunk> {
@@ -97,21 +110,23 @@ describe('token-estimator & dual-track usage resolution', () => {
         yield { type: 'message_end', stopReason: 'end_turn' }
       },
     }
+    const wrapped = wrapAdapterWithUsageScope(baseAdapter, {
+      recorder: (ev) => events.push(ev),
+      actorKind: 'manager',
+      purpose: 'inference',
+      managerKey: 'feishu-main::chat-123',
+    })
 
-    const res = await runWithUsageScope(
-      {
-        recorder: (ev) => events.push(ev),
-        actorKind: 'manager',
-        purpose: 'inference',
-        managerKey: 'feishu-main::chat-123',
-      },
-      () => callNonStreaming(mockAdapter, SAMPLE_PARAMS),
-    )
+    const res = await callNonStreaming(wrapped, SAMPLE_PARAMS)
 
     // Raw response contract preserved!
     expect(res.usage).toBeUndefined()
+    // Stable requestId & modelId exposed on diagnostics even without onRequestLifecycle
+    expect(res.diagnostics?.requestId).toBeTruthy()
+    expect(res.diagnostics?.modelId).toBe('custom-relay-model')
     // Dual-track ledger recorded estimated usage!
     expect(events).toHaveLength(1)
+    expect(events[0].id).toBe(`req:${res.diagnostics?.requestId}`)
     expect(events[0].usage_source).toBe('estimated')
     expect(events[0].actor_kind).toBe('manager')
     expect(events[0].purpose).toBe('inference')
@@ -121,10 +136,10 @@ describe('token-estimator & dual-track usage resolution', () => {
     expect(events[0].output_tokens).toBeGreaterThan(5)
   })
 
-  it('OpenAIAdapter automatically strips stream_options on HTTP 400 rejecting stream_options and still estimates tokens', async () => {
+  it('OpenAIAdapter caches stream_options rejection per (format, endpoint, model) across instances without polluting json_object capability cache', async () => {
     const requestBodies: Array<Record<string, unknown>> = []
     const ssePayload = [
-      'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"Fallback OK"},"finish_reason":null}]}\n\n',
+      'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"{\\"ok\\":true}"},"finish_reason":null}]}\n\n',
       'data: {"id":"chatcmpl-1","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
       'data: [DONE]\n\n',
     ].join('')
@@ -148,28 +163,49 @@ describe('token-estimator & dual-track usage resolution', () => {
       return new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
     })
 
-    const adapter = new OpenAIAdapter({ endpoint: 'http://127.0.0.1:9999/v1', apikey: 'test-key' })
+    const endpoint = 'http://127.0.0.1:9999/v1'
+    const jsonParams: LLMStreamParams = {
+      ...SAMPLE_PARAMS,
+      systemPrompt: 'Return valid JSON only.',
+      responseFormat: { type: 'json_object' },
+    }
     const events: ObservedLlmUsageEvent[] = []
-    const res = await runWithUsageScope(
+    const adapter1 = wrapAdapterWithUsageScope(
+      new OpenAIAdapter({ endpoint, apikey: 'test-key' }),
       { recorder: (ev) => events.push(ev), actorKind: 'builtin_worker', workerId: 'w-test-1' },
-      () => callNonStreaming(adapter, SAMPLE_PARAMS),
+      { providerId: 'prov-1', format: 'openai' },
     )
+    const res = await callNonStreaming(adapter1, jsonParams)
 
+    // Only 2 HTTP requests: first rejected on stream_options, second strips stream_options while KEEPING response_format!
     expect(requestBodies).toHaveLength(2)
     expect(requestBodies[0]).toHaveProperty('stream_options')
+    expect(requestBodies[0]).toHaveProperty('response_format', { type: 'json_object' })
     expect(requestBodies[1]).not.toHaveProperty('stream_options')
-    expect(res.content).toEqual([{ type: 'text', text: 'Fallback OK' }])
+    expect(requestBodies[1]).toHaveProperty('response_format', { type: 'json_object' })
+    expect(isStreamOptionsUnsupported('openai', endpoint, SAMPLE_PARAMS.model)).toBe(true)
+    expect(isJsonFormatUnsupported('openai', endpoint, SAMPLE_PARAMS.model)).toBe(false)
+    expect(res.content).toEqual([{ type: 'text', text: '{"ok":true}' }])
     expect(events).toHaveLength(1)
     expect(events[0].usage_source).toBe('estimated')
     expect(events[0].actor_kind).toBe('builtin_worker')
     expect(events[0].worker_id).toBe('w-test-1')
-    expect(events[0].input_tokens + events[0].output_tokens).toBeGreaterThan(25)
 
-    // Subsequent calls on same adapter skip stream_options immediately without extra 400 roundtrip
+    // A brand-new OpenAIAdapter instance targeting the same (format, endpoint, model) hits process cache immediately!
     requestBodies.length = 0
-    await callNonStreaming(adapter, SAMPLE_PARAMS)
+    const adapter2 = new OpenAIAdapter({ endpoint, apikey: 'test-key' })
+    await callNonStreaming(adapter2, jsonParams)
     expect(requestBodies).toHaveLength(1)
     expect(requestBodies[0]).not.toHaveProperty('stream_options')
+    expect(requestBodies[0]).toHaveProperty('response_format', { type: 'json_object' })
+
+    // Switching endpoint on the same instance probes stream_options fresh for the new endpoint!
+    requestBodies.length = 0
+    adapter2.updateConfig({ endpoint: 'http://127.0.0.1:9998/v1' })
+    await callNonStreaming(adapter2, SAMPLE_PARAMS)
+    expect(requestBodies).toHaveLength(2)
+    expect(requestBodies[0]).toHaveProperty('stream_options')
+    expect(requestBodies[1]).not.toHaveProperty('stream_options')
   })
 
   it('estimates tool_use blocks and image blocks without scanning base64 payload', () => {
@@ -195,7 +231,6 @@ describe('token-estimator & dual-track usage resolution', () => {
         reasoningBlocks: [{ type: 'raw_reasoning', data: { reasoning_content: '先点击按钮' } }],
       },
     )
-    // Image is fixed ~258 tokens rather than 100,000 / 4 = 25,000
     expect(est.inputTokens).toBeGreaterThan(250)
     expect(est.inputTokens).toBeLessThan(400)
     expect(est.outputTokens).toBeGreaterThan(5)

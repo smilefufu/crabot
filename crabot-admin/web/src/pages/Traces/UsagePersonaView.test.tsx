@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import i18n from '../../i18n'
 import { UsagePersonaView } from './UsagePersonaView'
@@ -83,14 +83,25 @@ const SAMPLE_SUMMARY: HarnessUsageSummary = {
     },
     {
       actor_kind: 'manager',
-      total_tokens: 65400,
-      input_tokens: 25000,
+      total_tokens: 60400,
+      input_tokens: 20000,
       output_tokens: 5400,
       cache_read_tokens: 30000,
       cache_creation_tokens: 5000,
-      call_count: 8,
+      call_count: 6,
       tool_call_count: 6,
-      share_ratio: 0.3528,
+      share_ratio: 0.3258,
+    },
+    {
+      actor_kind: 'memory',
+      total_tokens: 5000,
+      input_tokens: 5000,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      call_count: 2,
+      tool_call_count: 0,
+      share_ratio: 0.027,
     },
   ],
   by_channel: [
@@ -99,9 +110,10 @@ const SAMPLE_SUMMARY: HarnessUsageSummary = {
   daily_series: [
     {
       date: '2026-12-24',
+      // Peak day with 99% exact + 1% estimated — stacked bar heights must NOT exceed 100%!
       total_tokens: 165400,
-      exact_tokens: 165400,
-      estimated_tokens: 0,
+      exact_tokens: 164400,
+      estimated_tokens: 1000,
       input_tokens: 50000,
       output_tokens: 10400,
       cache_read_tokens: 100000,
@@ -141,27 +153,60 @@ const SAMPLE_SUMMARY: HarnessUsageSummary = {
 }
 
 describe('UsagePersonaView', () => {
+  let previousLanguage: string
+
   beforeEach(() => {
+    previousLanguage = i18n.language
     vi.restoreAllMocks()
   })
 
-  it('renders dual-track token metrics, persona card, model breakdown, and queries custom date ranges', async () => {
-    const spy = vi
+  afterEach(async () => {
+    if (i18n.language !== previousLanguage) {
+      await i18n.changeLanguage(previousLanguage)
+    }
+  })
+
+  it('renders dual-track metrics, clamps stacked daily bar heights to <= 100%, supports manual recalculate and custom date ranges', async () => {
+    const getSpy = vi
       .spyOn(agentObservabilityService, 'getHarnessUsage')
       .mockResolvedValue(SAMPLE_SUMMARY)
+    const recalcSpy = vi
+      .spyOn(agentObservabilityService, 'recalculateHarnessUsage')
+      .mockResolvedValue({
+        added_from_traces: 3,
+        added_from_external_workers: 1,
+        memory_records_loaded: 2,
+        total_records: 24,
+        duration_ms: 42,
+      })
 
-    render(<UsagePersonaView />)
+    const { container } = render(<UsagePersonaView />)
 
     await waitFor(() => {
       expect(screen.getAllByText('gemini-3.8-flash-high').length).toBeGreaterThan(0)
     })
 
-    expect(spy).toHaveBeenCalledWith({ period: '30d' })
+    expect(getSpy).toHaveBeenCalledWith({ period: '30d' })
     expect(screen.getByText('185.4K')).toBeTruthy()
     expect(screen.getByText('58.8%')).toBeTruthy()
     expect(screen.getByText('Local Antigravity Gateway')).toBeTruthy()
     expect(screen.getByText('custom-relay-no-usage')).toBeTruthy()
     expect(screen.getByText('23:00-01:00')).toBeTruthy()
+
+    // Peak day stacked bar invariant: exact + estimated height <= 100%
+    const firstDailyTrack = container.querySelectorAll('.usage-bars__track')[0]
+    const segments = Array.from(firstDailyTrack.querySelectorAll<HTMLElement>('[style*="height"]'))
+    expect(segments).toHaveLength(2)
+    const totalPct = segments.reduce((sum, el) => sum + Number.parseFloat(el.style.height), 0)
+    expect(totalPct).toBeLessThanOrEqual(100)
+
+    // Trigger manual historical recalculation
+    const recalcBtn = screen.getByRole('button', { name: /从历史数据重算|Recalculate from history/i })
+    fireEvent.click(recalcBtn)
+    await waitFor(() => {
+      expect(recalcSpy).toHaveBeenCalledTimes(1)
+      expect(getSpy).toHaveBeenCalledTimes(2)
+    })
 
     // Switch to custom start/end date range
     const startInput = screen.getByLabelText(/起始日期|Custom start date/i)
@@ -170,7 +215,7 @@ describe('UsagePersonaView', () => {
     fireEvent.change(endInput, { target: { value: '2026-12-25' } })
 
     await waitFor(() => {
-      expect(spy).toHaveBeenLastCalledWith({
+      expect(getSpy).toHaveBeenLastCalledWith({
         period: 'custom',
         start: '2026-12-01',
         end: '2026-12-25',
@@ -178,7 +223,7 @@ describe('UsagePersonaView', () => {
     })
   })
 
-  it('renders cleanly in English locale with zero stray CJK characters', async () => {
+  it('renders cleanly in English locale with memory actor and zero stray CJK characters', async () => {
     await i18n.changeLanguage('en')
     vi.spyOn(agentObservabilityService, 'getHarnessUsage').mockResolvedValue(SAMPLE_SUMMARY)
 
@@ -187,6 +232,7 @@ describe('UsagePersonaView', () => {
       expect(screen.getByText('Total Harness Tokens')).toBeTruthy()
     })
     expect(screen.getByText('Orchestrator Commander')).toBeTruthy()
+    expect(screen.getByText('Memory Module')).toBeTruthy()
     expect(/[\u4e00-\u9fff]/.test(container.textContent ?? '')).toBe(false)
   })
 })

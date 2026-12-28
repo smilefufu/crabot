@@ -68,7 +68,12 @@ import { SessionLaneRegistry } from './orchestration/session-lane.js'
 import { AgentHandler, type SdkEnvConfig, adapterFromSdkEnv } from './agent/agent-handler.js'
 import { thinkingParam, wrapAdapterWithUsageScope } from './engine/llm-adapter-types.js'
 import { defaultProviderConcurrencyGate } from './engine/provider-concurrency.js'
-import { HarnessUsageLedger, type HarnessUsageQueryParams, type HarnessUsageSummary } from './core/usage-ledger.js'
+import {
+  HarnessUsageLedger,
+  type HarnessUsageQueryParams,
+  type HarnessUsageRecalculateResult,
+  type HarnessUsageSummary,
+} from './core/usage-ledger.js'
 import { recordEngineLlmResponse, recordEngineToolLifecycle, recordSubAgentTurn } from './engine/sub-agent-trace.js'
 import type { PermissionDecision, ToolPermissionConfig, ToolDefinition as EngineToolDefinition } from './engine/types.js'
 import { filterToolsByPermission } from './engine/index.js'
@@ -1072,7 +1077,7 @@ export class UnifiedAgent extends ModuleBase {
       true,
     )
     this.usageLedger = new HarnessUsageLedger(getAgentUsageLedgerDir())
-    void this.usageLedger.initialize({ tracesDir: getAgentTraceDir() }).catch((err) => {
+    void this.usageLedger.initialize().catch((err) => {
       console.warn('[UnifiedAgent] usageLedger background init warning:', err instanceof Error ? err.message : String(err))
     })
     this.scheduleScriptRunner = new ScheduleScriptRunner({
@@ -1550,7 +1555,7 @@ export class UnifiedAgent extends ModuleBase {
       // LLM 重试期间配置热切换的通知源与代数探针（spec 2026-08-30-llm-retry-config-hotreload）
       onRuntimeConfigApplied: (listener) => this.addRuntimeConfigAppliedListener(listener),
       runtimeConfigAppliedGeneration: () => this.getRuntimeConfigAppliedGeneration(),
-      resolveBuiltinModelConfig: () => {
+      resolveBuiltinModelConfig: (ctx) => {
         const { sdkEnv, connInfo } = this.resolveBuiltinWorkerSdkEnv()
         return {
           adapter: wrapAdapterWithUsageScope(
@@ -1559,6 +1564,8 @@ export class UnifiedAgent extends ModuleBase {
               recorder: (ev) => { this.usageLedger.record(ev) },
               actorKind: 'builtin_worker',
               purpose: 'inference',
+              ...(ctx?.managerKey ? { managerKey: ctx.managerKey } : {}),
+              ...(ctx?.workerId ? { workerId: ctx.workerId } : {}),
             },
             { providerId: connInfo.provider_id, format: connInfo.format },
           ),
@@ -1832,6 +1839,7 @@ export class UnifiedAgent extends ModuleBase {
           recorder: (ev) => { this.usageLedger.record(ev) },
           actorKind: 'builtin_worker',
           purpose: 'inference',
+          ...(ctx.manager_key ? { managerKey: ctx.manager_key } : {}),
           workerId: ctx.worker_id,
         },
         { providerId: connInfo.provider_id, format: connInfo.format },
@@ -2369,6 +2377,7 @@ export class UnifiedAgent extends ModuleBase {
     this.registerMethod('list_workers_admin', this.handleListWorkersAdmin.bind(this))
     this.registerMethod('list_managers_admin', this.handleListManagersAdmin.bind(this))
     this.registerMethod('get_harness_usage_admin', this.handleGetHarnessUsageAdmin.bind(this))
+    this.registerMethod('recalculate_harness_usage_admin', this.handleRecalculateHarnessUsageAdmin.bind(this))
     this.registerMethod('get_workboard_admin', this.handleGetWorkboardAdmin.bind(this))
     this.registerMethod('change_workboard_admin', this.handleChangeWorkboardAdmin.bind(this))
     this.registerMethod('list_worker_implementation_status', this.handleListWorkerImplementationStatus.bind(this))
@@ -5091,7 +5100,12 @@ export class UnifiedAgent extends ModuleBase {
   private async queryHarnessUsageSummary(
     params?: Pick<HarnessUsageQueryParams, 'period' | 'start' | 'end'>,
   ): Promise<HarnessUsageSummary> {
-    await this.usageLedger.initialize({ tracesDir: getAgentTraceDir() })
+    await this.usageLedger.initialize()
+    try {
+      await this.usageLedger.syncMemoryLedgerFiles()
+    } catch {
+      /* memory ledger sync is best-effort and must never fail usage reads */
+    }
     if (this.managerStack) {
       try {
         const allWorkers = await this.managerStack.ledger.listAllWorkers()
@@ -5114,6 +5128,16 @@ export class UnifiedAgent extends ModuleBase {
     end?: string
   }): Promise<HarnessUsageSummary> {
     return this.queryHarnessUsageSummary(params)
+  }
+
+  private async handleRecalculateHarnessUsageAdmin(): Promise<HarnessUsageRecalculateResult> {
+    const workers = this.managerStack
+      ? (await this.managerStack.ledger.listAllWorkers().catch(() => [])).map((entry) => entry.worker)
+      : []
+    return this.usageLedger.recalculateFromHistory({
+      tracesDir: getAgentTraceDir(),
+      workers,
+    })
   }
 
   /**

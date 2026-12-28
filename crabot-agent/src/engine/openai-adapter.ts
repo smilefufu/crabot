@@ -12,7 +12,14 @@ const MAX_DIAGNOSTIC_BYTES = 256 * 1024
 import { withStreamTimeout } from './stream-timeout.js'
 import { fetchLlm } from './llm-fetch.js'
 import { buildPromptCacheKey } from './prompt-cache-key.js'
-import { fetchWithJsonFormatFallback, hasJsonPromptHint, isJsonFormatUnsupported } from './llm-json.js'
+import {
+  fetchWithJsonFormatFallback,
+  hasJsonPromptHint,
+  isJsonFormatUnsupported,
+  isStreamOptionsRejectionError,
+  isStreamOptionsUnsupported,
+  markStreamOptionsUnsupported,
+} from './llm-json.js'
 
 // --- OpenAI Message Types ---
 
@@ -237,7 +244,6 @@ function flushTaggedThinking(state: TaggedThinkingState): TaggedThinkingOutput {
 
 export class OpenAIAdapter implements LLMAdapter {
   private config: LLMAdapterConfig
-  private omitStreamOptions = false
 
   constructor(config: LLMAdapterConfig, private readonly format: 'openai' | 'gemini' = 'openai') {
     this.config = config
@@ -259,12 +265,13 @@ export class OpenAIAdapter implements LLMAdapter {
     const messages = normalizeMessagesForOpenAI(params.messages)
     const tools = params.tools.map(toOpenAITool)
 
+    const includeStreamOptions = !isStreamOptionsUnsupported(this.format, this.config.endpoint, params.model)
     const body: Record<string, unknown> = {
       model: params.model,
       ...(params.maxTokens !== undefined ? { max_tokens: params.maxTokens } : {}),
       messages: [{ role: 'system', content: params.systemPrompt }, ...messages],
       stream: true,
-      ...(!this.omitStreamOptions ? { stream_options: { include_usage: true } } : {}),
+      ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
     }
 
     if (this.format === 'openai') {
@@ -285,32 +292,53 @@ export class OpenAIAdapter implements LLMAdapter {
       !isJsonFormatUnsupported(this.format, this.config.endpoint, params.model) &&
       hasJsonPromptHint(params.systemPrompt, params.messages)
 
-    const { response, consumedErrorText } = await fetchWithJsonFormatFallback({
-      format: this.format,
-      endpoint: this.config.endpoint,
-      model: params.model,
-      enabled: useJsonFormat,
-      signal: params.signal,
-      sendRequest: (withJsonFormat) => {
-        const requestBody = withJsonFormat
-          ? { ...body, response_format: { type: 'json_object' } }
-          : body
-        return fetchLlm(`${this.config.endpoint}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${this.config.apikey}`,
-          },
-          body: JSON.stringify(requestBody),
-          signal: params.signal,
-        })
-      },
-    })
+    const sendWithBody = (baseBody: Record<string, unknown>) =>
+      fetchWithJsonFormatFallback({
+        format: this.format,
+        endpoint: this.config.endpoint,
+        model: params.model,
+        enabled: useJsonFormat,
+        signal: params.signal,
+        sendRequest: (withJsonFormat) => {
+          const requestBody = withJsonFormat
+            ? { ...baseBody, response_format: { type: 'json_object' } }
+            : baseBody
+          return fetchLlm(`${this.config.endpoint}/chat/completions`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${this.config.apikey}`,
+            },
+            body: JSON.stringify(requestBody),
+            signal: params.signal,
+          })
+        },
+      })
+
+    let { response, consumedErrorText } = await sendWithBody(body)
 
     if (!response.ok) {
       const errorText = consumedErrorText ?? (await response.text())
-      const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
-      throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
+      if (
+        includeStreamOptions &&
+        !params.signal?.aborted &&
+        isStreamOptionsRejectionError(response.status, errorText)
+      ) {
+        const { stream_options: _omitted, ...bodyWithoutStreamOptions } = body
+        const retryResult = await sendWithBody(bodyWithoutStreamOptions)
+        response = retryResult.response
+        consumedErrorText = retryResult.consumedErrorText
+        if (response.ok) {
+          markStreamOptionsUnsupported(this.format, this.config.endpoint, params.model)
+        } else {
+          const retryErrorText = consumedErrorText ?? (await response.text())
+          const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
+          throw new HttpResponseError(response.status, retryErrorText, 'openai-adapter', retryAfter)
+        }
+      } else {
+        const retryAfter = parseRetryAfterMs(response.headers.get('retry-after'))
+        throw new HttpResponseError(response.status, errorText, 'openai-adapter', retryAfter)
+      }
     }
 
     if (!response.body) {

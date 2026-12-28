@@ -13,8 +13,7 @@ import { createAdapter } from '../../engine/llm-adapter.js'
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { resolveImageFromPaths } from '../../agent/media-resolver.js'
-import { thinkingParam, wrapAdapterWithUsageScope } from '../../engine/llm-adapter-types.js'
-import type { UsageRecorder } from '../../core/usage-context.js'
+import { thinkingParam, wrapAdapterWithUsageScope, type UsageRecorder } from '../../engine/llm-adapter-types.js'
 import { spawnPersistentAgent } from '../../engine/bg-entities/bg-agent.js'
 import type { BgEntityRegistry } from '../../engine/bg-entities/registry.js'
 import type { BgAgentRegistryRecord, BgShellRegistryRecord } from '../../engine/bg-entities/types.js'
@@ -288,6 +287,7 @@ export class BuiltinSubagentRunner {
                 recorder: this.usageRecorder,
                 actorKind: 'subagent',
                 purpose: 'inference',
+                ...(worker.manager_key ? { managerKey: worker.manager_key } : {}),
                 workerId: worker.worker_id,
               },
               {

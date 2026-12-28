@@ -15,7 +15,7 @@ import { ManagerWorkboardStore } from './workboard-store.js'
 import { requestSourceFor } from './conversation-request-store.js'
 import { RequestManagerToolScope, requestMemoryScopes } from './tools/request-tool-scope.js'
 import { buildManagerToolFace, type ToolFaceDeps } from './tools/tool-face.js'
-import { INSPECT_CRABOT_DOMAIN_VIEWS } from './tools/crabot-info.js'
+import { requiredDomainForInspectCrabotView } from './tools/crabot-info.js'
 import type { CliDomain } from '../types.js'
 import { readObservation, observationFile, executionObservation, persistObservation, requestObservation } from '../permissions/execution-observation.js'
 import { checkProjectFileAccess } from './tools/project-doc-tools.js'
@@ -149,6 +149,7 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
       memoryServer: host.memoryServerFor(memory),
       callAdmin: async (method, params) => { await recheck?.(); return host.callAdmin(method, params) },
       getRuntimeConfigSummary: host.getRuntimeConfigSummary,
+      ...(host.getUsageSummary ? { getUsageSummary: host.getUsageSummary } : {}),
       externalMcpTools: host.managerMcpToolsFor?.(mcpContext),
       authorizeExternalMcpTool: async tool => {
         const current = recheck ? await recheck() : actor
@@ -198,11 +199,13 @@ export function createConversationRequestLoop(context: RequestRunContext, deps: 
         return denied('PERMISSION_DENIED', `执行 ${name} 需要 cli_access.${domain}='write' 权限`)
       }
     }
-    if (name === 'inspect_crabot' && typeof input.view === 'string' && (INSPECT_CRABOT_DOMAIN_VIEWS as readonly string[]).includes(input.view)) {
-      const domain = input.view as CliDomain
-      const access = actor.resolved.cli_access[domain]
-      if (access !== 'read' && access !== 'write') {
-        return denied('PERMISSION_DENIED', `查询 ${domain} 域需要 cli_access.${domain} 读取或写入权限`)
+    if (name === 'inspect_crabot' && typeof input.view === 'string') {
+      const domain = requiredDomainForInspectCrabotView(input.view)
+      if (domain) {
+        const access = actor.resolved.cli_access[domain]
+        if (access !== 'read' && access !== 'write') {
+          return denied('PERMISSION_DENIED', `查询 ${input.view} 视图需要 cli_access.${domain} 读取或写入权限`)
+        }
       }
     }
     // Preserve configured query/label scopes without changing Memory's coarse visibility policy.

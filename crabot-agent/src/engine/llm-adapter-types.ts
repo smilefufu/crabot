@@ -7,7 +7,6 @@ import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
 import { type LLMJsonResponseFormat, parseLlmJson } from './llm-json.js'
 import { resolveDualTrackUsage } from './token-estimator.js'
-import { getCurrentUsageScope, type UsageExecutionScope } from '../core/usage-context.js'
 import {
   CONNECTION_RECOVERY_MAX_ELAPSED_MS,
   DEFAULT_MAX_RETRIES,
@@ -198,6 +197,52 @@ export interface LLMConfigSwap {
   readonly thinking?: LLMThinkingConfig
 }
 
+export type HarnessActorKind =
+  | 'manager'
+  | 'builtin_worker'
+  | 'subagent'
+  | 'claude_code_worker'
+  | 'codex_worker'
+  | 'memory'
+  | 'system'
+
+export type HarnessCallPurpose =
+  | 'inference'
+  | 'compaction'
+  | 'delegation_review'
+  | 'daily_reflection'
+  | 'memory'
+  | 'helper'
+
+export interface ObservedLlmUsageEvent {
+  readonly id: string
+  readonly ts: string
+  readonly duration_ms?: number
+  readonly actor_kind: HarnessActorKind
+  readonly purpose: HarnessCallPurpose
+  readonly provider_id?: string
+  readonly format?: string
+  readonly model_id: string
+  readonly manager_key?: string
+  readonly worker_id?: string
+  readonly input_tokens: number
+  readonly output_tokens: number
+  readonly cache_read_tokens: number
+  readonly cache_creation_tokens: number
+  readonly usage_source: 'provider' | 'estimated'
+  readonly tool_calls: number
+}
+
+export type UsageRecorder = (event: ObservedLlmUsageEvent) => void
+
+export interface UsageExecutionScope {
+  readonly recorder?: UsageRecorder
+  readonly actorKind?: HarnessActorKind
+  readonly purpose?: HarnessCallPurpose
+  readonly managerKey?: string
+  readonly workerId?: string
+}
+
 export interface LLMAdapter {
   /** 调用方从连接快照显式选取的安全标识，不能包含 endpoint 或 credential。 */
   readonly traceIdentity?: { readonly providerId?: string; readonly format?: string }
@@ -211,32 +256,64 @@ export interface LLMAdapter {
   updateConfig(config: Partial<LLMAdapterConfig>): void
 }
 
+export interface AdapterDecoration {
+  readonly traceIdentity?: { readonly providerId?: string; readonly format?: string }
+  readonly usageScope?: UsageExecutionScope
+  readonly onRequestLifecycle?: (event: LLMRequestEvent) => void
+  readonly stream?: (params: LLMStreamParams) => AsyncGenerator<StreamChunk>
+  readonly updateConfig?: (config: Partial<LLMAdapterConfig>) => void
+}
+
+function mergeUsageScope(
+  base: UsageExecutionScope | undefined,
+  override: UsageExecutionScope | undefined,
+): UsageExecutionScope | undefined {
+  if (!override) return base
+  if (!base) return override
+  return {
+    recorder: override.recorder ?? base.recorder,
+    actorKind: override.actorKind ?? base.actorKind,
+    purpose: override.purpose ?? base.purpose,
+    managerKey: override.managerKey ?? base.managerKey,
+    workerId: override.workerId ?? base.workerId,
+  }
+}
+
+/**
+ * 统一 LLMAdapter 装饰入口：确保任何行为包装（日志观察、消息投影、用量作用域叠加）
+ * 都确定性透传 traceIdentity、usageScope 与 onRequestLifecycle，杜绝手写对象字面量漏字段。
+ */
+export function decorateAdapter(adapter: LLMAdapter, decoration: AdapterDecoration): LLMAdapter {
+  const mergedScope = mergeUsageScope(adapter.usageScope, decoration.usageScope)
+  const mergedTraceIdentity = decoration.traceIdentity ?? adapter.traceIdentity
+  let lifecycleOverride = decoration.onRequestLifecycle
+  return {
+    ...(mergedTraceIdentity ? { traceIdentity: mergedTraceIdentity } : {}),
+    ...(mergedScope ? { usageScope: mergedScope } : {}),
+    get onRequestLifecycle() {
+      return lifecycleOverride ?? adapter.onRequestLifecycle
+    },
+    set onRequestLifecycle(handler) {
+      if (decoration.onRequestLifecycle !== undefined) {
+        lifecycleOverride = handler
+      } else {
+        adapter.onRequestLifecycle = handler
+      }
+    },
+    stream: decoration.stream ?? ((params) => adapter.stream(params)),
+    updateConfig: decoration.updateConfig ?? ((config) => adapter.updateConfig(config)),
+  }
+}
+
 export function wrapAdapterWithUsageScope(
   adapter: LLMAdapter,
   scope: UsageExecutionScope,
   traceIdentity?: { readonly providerId?: string; readonly format?: string },
 ): LLMAdapter {
-  const mergedScope: UsageExecutionScope = adapter.usageScope
-    ? {
-        recorder: scope.recorder ?? adapter.usageScope.recorder,
-        actorKind: scope.actorKind ?? adapter.usageScope.actorKind,
-        purpose: scope.purpose ?? adapter.usageScope.purpose,
-        managerKey: scope.managerKey ?? adapter.usageScope.managerKey,
-        workerId: scope.workerId ?? adapter.usageScope.workerId,
-      }
-    : scope
-  return {
-    traceIdentity: traceIdentity ?? adapter.traceIdentity,
-    usageScope: mergedScope,
-    get onRequestLifecycle() {
-      return adapter.onRequestLifecycle
-    },
-    set onRequestLifecycle(handler) {
-      adapter.onRequestLifecycle = handler
-    },
-    stream: (params) => adapter.stream(params),
-    updateConfig: (config) => adapter.updateConfig(config),
-  }
+  return decorateAdapter(adapter, {
+    usageScope: scope,
+    ...(traceIdentity ? { traceIdentity } : {}),
+  })
 }
 
 export interface LLMAdapterConfig {
@@ -378,9 +455,10 @@ async function withStreamConsumptionRetry(
     startedAt ??= Date.now()
     const attemptStart = Date.now()
     requestAttempt++
+    const attemptRequestId = randomUUID()
     const observer = currentAdapter.onRequestLifecycle
     const request: LLMRequestEvent | undefined = observer || params.onRequestLifecycle ? {
-      requestId: randomUUID(), callId, attempt: requestAttempt,
+      requestId: attemptRequestId, callId, attempt: requestAttempt,
       providerId: currentAdapter.traceIdentity?.providerId,
       format: currentAdapter.traceIdentity?.format,
       model: currentRequestParams.model,
@@ -452,9 +530,8 @@ async function withStreamConsumptionRetry(
         ...(result.usage ? { usage: { ...result.usage } } : {}),
       } : undefined
       if (completed) observe(completed)
-      const alsScope = getCurrentUsageScope()
       const adpScope = currentAdapter.usageScope
-      const usageRecorder = alsScope?.recorder ?? adpScope?.recorder
+      const usageRecorder = adpScope?.recorder
       if (usageRecorder) {
         try {
           const dual = resolveDualTrackUsage(
@@ -462,18 +539,17 @@ async function withStreamConsumptionRetry(
             { systemPrompt: params.systemPrompt, messages: params.messages, tools: params.tools },
             result,
           )
-          const effectiveRequestId = completed?.requestId ?? `${callId}:${requestAttempt}`
           usageRecorder({
-            id: `req:${effectiveRequestId}`,
+            id: `req:${attemptRequestId}`,
             ts: new Date(endedAtMs).toISOString(),
             duration_ms: Math.max(0, endedAtMs - attemptStart),
-            actor_kind: alsScope?.actorKind ?? adpScope?.actorKind ?? 'system',
-            purpose: alsScope?.purpose ?? adpScope?.purpose ?? 'inference',
+            actor_kind: adpScope.actorKind ?? 'system',
+            purpose: adpScope.purpose ?? 'inference',
             ...(currentAdapter.traceIdentity?.providerId ? { provider_id: currentAdapter.traceIdentity.providerId } : {}),
             ...(currentAdapter.traceIdentity?.format ? { format: currentAdapter.traceIdentity.format } : {}),
             model_id: currentRequestParams.model,
-            ...((alsScope?.managerKey ?? adpScope?.managerKey) ? { manager_key: alsScope?.managerKey ?? adpScope?.managerKey } : {}),
-            ...((alsScope?.workerId ?? adpScope?.workerId) ? { worker_id: alsScope?.workerId ?? adpScope?.workerId } : {}),
+            ...(adpScope.managerKey ? { manager_key: adpScope.managerKey } : {}),
+            ...(adpScope.workerId ? { worker_id: adpScope.workerId } : {}),
             input_tokens: dual.usage.inputTokens,
             output_tokens: dual.usage.outputTokens,
             cache_read_tokens: dual.usage.cacheReadTokens ?? 0,
@@ -497,6 +573,8 @@ async function withStreamConsumptionRetry(
           retries: attempt,
           firstChunkMs,
           chunkCount,
+          requestId: attemptRequestId,
+          modelId: currentRequestParams.model,
           ...(completed ? { request: completed } : {}),
         },
       }

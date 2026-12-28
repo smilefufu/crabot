@@ -5,9 +5,11 @@ import ast
 import json
 import logging
 import re
-from typing import List, Dict, Any, Optional
+import time
+from typing import List, Dict, Any, Optional, Tuple
 
 from .._config_ref import get_llm_config
+from .usage_ledger import record_memory_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -152,14 +154,23 @@ class LLMClient:
 
         last_err: Optional[Exception] = None
         for attempt in range(max_retries):
+            started_monotonic = time.monotonic()
             try:
                 if self._format == "anthropic":
-                    content = await self._call_anthropic(client, messages, temperature, needs_json=response_format is not None)
+                    content, raw_usage = await self._call_anthropic(client, messages, temperature, needs_json=response_format is not None)
                 elif self._format == "openai-responses":
-                    content = await self._call_responses(client, messages, temperature, needs_json=response_format is not None)
+                    content, raw_usage = await self._call_responses(client, messages, temperature, needs_json=response_format is not None)
                 else:
                     # 'openai' 和 'gemini' 都走 OpenAI Chat Completions
-                    content = await self._call_openai(client, messages, temperature, response_format)
+                    content, raw_usage = await self._call_openai(client, messages, temperature, response_format)
+                record_memory_llm_usage(
+                    fmt=self._format,
+                    model_id=self.model,
+                    messages=messages,
+                    output_text=content,
+                    raw_usage=raw_usage,
+                    started_monotonic=started_monotonic,
+                )
                 return content
             except LLMResponseIncompleteError as e:
                 # 同输入重跑还是会被同样原因截断，提前抛出避免无意义的 3 次重试
@@ -194,7 +205,7 @@ class LLMClient:
         messages: List[Dict[str, str]],
         temperature: float,
         response_format: Optional[Dict[str, str]],
-    ) -> str:
+    ) -> Tuple[str, Any]:
         kwargs: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
@@ -217,7 +228,7 @@ class LLMClient:
             kwargs.pop("response_format", None)
             resp = await client.chat.completions.create(**kwargs)
             self._mark_json_format_unsupported(cap_key)
-        return resp.choices[0].message.content or ""
+        return resp.choices[0].message.content or "", getattr(resp, "usage", None)
 
     async def _call_anthropic(
         self,
@@ -225,7 +236,7 @@ class LLMClient:
         messages: List[Dict[str, str]],
         temperature: float,
         needs_json: bool = False,
-    ) -> str:
+    ) -> Tuple[str, Any]:
         # 从 messages 中分离 system prompt 和 user messages
         system_prompt = ""
         user_messages = []
@@ -249,10 +260,11 @@ class LLMClient:
             kwargs["system"] = system_prompt
 
         resp = await client.messages.create(**kwargs)
+        raw_usage = getattr(resp, "usage", None)
         for block in resp.content:
             if block.type == "text":
-                return block.text
-        return ""
+                return block.text, raw_usage
+        return "", raw_usage
 
     async def _call_responses(
         self,
@@ -260,7 +272,7 @@ class LLMClient:
         messages: List[Dict[str, str]],
         temperature: float,
         needs_json: bool = False,
-    ) -> str:
+    ) -> Tuple[str, Any]:
         """OpenAI Responses API 调用（流式）。
 
         ChatGPT Codex 后端**强制要求 stream=true**（非流式直接 400 "Stream must be set to true"），
@@ -328,7 +340,7 @@ class LLMClient:
             kwargs["include"] = ["reasoning.encrypted_content"]
             kwargs["extra_headers"] = {"ChatGPT-Account-Id": self._account_id}
 
-        async def _consume(req_kwargs: Dict[str, Any]) -> str:
+        async def _consume(req_kwargs: Dict[str, Any]) -> Tuple[str, Any]:
             # 手动迭代终态事件——不能用 get_final_response()，SDK 只把 response.completed
             # 写入 _completed_response，遇 incomplete/failed 抛通用 RuntimeError 把真因丢了。
             terminal: Optional[tuple[str, Any]] = None  # (kind, payload)，三种终态互斥
@@ -362,7 +374,7 @@ class LLMClient:
                 raise LLMResponseFailedError(code, message)
             if kind == "incomplete":
                 raise LLMResponseIncompleteError(payload)
-            return getattr(payload, "output_text", "") or ""
+            return getattr(payload, "output_text", "") or "", getattr(payload, "usage", None)
 
         try:
             return await _consume(kwargs)

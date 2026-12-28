@@ -1733,6 +1733,7 @@ export class WorkerHarness {
           (impl === 'builtin'
             ? await this.deps.builtinSpawnDefaults?.({
                 worker_id: workerId,
+                manager_key: p.managerKey,
                 workspace,
                 origin: p.origin,
                 goal: p.goal,
@@ -1744,6 +1745,7 @@ export class WorkerHarness {
         if (preparedThread?.writeContextFile) await preparedThread.writeContextFile()
         const spec: SpawnSpec = {
           worker_id: workerId,
+          manager_key: p.managerKey,
           incarnation_id: incarnationId,
           prompt,
           workspace_git: gitContext,
@@ -3062,6 +3064,7 @@ export class WorkerHarness {
       const builtin = targetImpl === 'builtin'
         ? await this.deps.builtinSpawnDefaults?.({
             worker_id: worker.worker_id,
+            manager_key: worker.manager_key,
             workspace,
             origin: worker.origin,
             goal: worker.task.goal,
@@ -3138,6 +3141,7 @@ export class WorkerHarness {
         this.assertSynchronousInputDeadline(item.deadline_at ? Date.parse(item.deadline_at) : undefined, item.delivery_id)
         const spec: SpawnSpec = {
           worker_id: worker.worker_id,
+          manager_key: worker.manager_key,
           incarnation_id: incarnationId,
           prompt: appendWorkspaceGitObservation(prompt, workspaceGit),
           workspace_git: gitContext,
@@ -3979,6 +3983,7 @@ export class WorkerHarness {
       if (targetImpl === 'builtin') {
         builtinInjection = await this.deps.builtinSpawnDefaults?.({
           worker_id: worker.worker_id,
+          manager_key: worker.manager_key,
           workspace,
           origin: worker.origin,
           goal: worker.task.goal,
@@ -4078,6 +4083,7 @@ export class WorkerHarness {
       deadlineItem?.onDispatch?.('entered')
       newHandle = await newAdapter.spawn({
         worker_id: worker.worker_id,
+        manager_key: worker.manager_key,
         incarnation_id: targetIncarnationId,
         prompt: appendWorkspaceGitObservation(prompt, targetGit),
         workspace_git: targetGitContext,

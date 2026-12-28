@@ -38,6 +38,25 @@
   color: var(--text-primary);
 }
 
+.usage-persona__action-btn:disabled {
+  cursor: wait;
+  opacity: 0.6;
+}
+
+.usage-persona__recalc-notice {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 12px;
+  padding: 8px 12px;
+}
+
+.usage-persona__recalc-notice.is-error {
+  border-color: var(--danger, #ef4444);
+  color: var(--danger, #ef4444);
+}
+
 .usage-persona__preset-btn.is-active {
   background: var(--primary-subtle);
   border-color: var(--primary);

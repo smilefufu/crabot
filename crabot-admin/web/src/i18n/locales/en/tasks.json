@@ -767,6 +767,10 @@
     "precisionExactNote": "All tokens come from native usage metrics reported directly by model providers.",
     "precisionDualTrackNote": "Provider exact {{exact}} · Local estimated {{estimated}} for calls without usage ({{ratio}} exact coverage). Call counts, tool calls, and active days are 100% exact.",
     "selfCognitionHint": "Connected to CRABOT self-cognition (inspect_crabot view=usage): ask in Chat to schedule daily/weekly usage digests or generate an interactive Wrapped report anytime.",
+    "recalculate": "Recalculate from history",
+    "recalculating": "Recalculating...",
+    "recalculateDone": "Recalculation finished: +{{traces}} from traces, +{{external}} from external workers, +{{memory}} from memory ({{total}} total records).",
+    "recalculateFailed": "Recalculation failed: {{error}}",
     "presets": {
       "today": "Today",
       "7d": "Last 7d",
@@ -849,6 +853,7 @@
       "subagent": "Subagent",
       "claude_code_worker": "Claude Code Worker",
       "codex_worker": "Codex Worker",
+      "memory": "Memory Module",
       "system": "System Helper"
     }
   }

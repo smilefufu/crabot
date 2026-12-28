@@ -34,7 +34,7 @@ import type { WorkerHarness } from '../../workers/harness/harness'
 import type { CancelPendingDelegationResult } from '../delegation-review.js'
 import {
   buildCrabotInfoTools,
-  INSPECT_CRABOT_DOMAIN_VIEWS,
+  requiredDomainForInspectCrabotView,
   type InspectCrabotUsageParams,
   type ManagerScheduleToolsContext,
   type ManagerSelfManagementContext,
@@ -734,11 +734,12 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     } else if (original.name === 'inspect_crabot') {
       policy = { ...policy, async check(input) {
         const view = typeof input?.view === 'string' ? input.view : ''
-        if (!(INSPECT_CRABOT_DOMAIN_VIEWS as readonly string[]).includes(view)) return allowed
-        const access = principal()?.cli_access[view as CliDomain]
+        const domain = requiredDomainForInspectCrabotView(view)
+        if (!domain) return allowed
+        const access = principal()?.cli_access[domain]
         return access === 'read' || access === 'write'
           ? allowed
-          : denied('PERMISSION_DENIED', `查询 ${view} 域需要 cli_access.${view} 读取或写入权限`)
+          : denied('PERMISSION_DENIED', `查询 ${view} 视图需要 cli_access.${domain} 读取或写入权限`)
       } }
     } else if (original.name === 'manage_mcp' || original.name === 'manage_skill' || original.name === 'undo_crabot_change') {
       const domain: CliDomain = original.name === 'manage_mcp' ? 'mcp' : original.name === 'manage_skill' ? 'skill' : 'undo'
