@@ -1,5 +1,10 @@
 # Crabot 项目进度
 
+### LLM 流式等待阶段对齐、超时/连接恢复收敛与单次 JSON 输出兼容（2026-12-27 至 12-28，PR #320 / #322 已合并）
+
+- **流式等待阶段对齐与超时/连接恢复分层（PR [#322](https://github.com/smilefufu/crabot/pull/322)）**：squash merge `6a461763`（`@claude` Approve [run `52268685069`](https://github.com/smilefufu/crabot/actions/runs/52268685069) 后自动合并），依据 `crabot-docs` `a4959c1`（Spec `2026-12-28-llm-stream-timeout-and-retry-convergence-design.md`、`protocol-agent-v3.md` `v3.23.34` §11）：① `withStreamTimeout` 在 `message_start` 等纯握手元事件下保持 `600s` `ttfb` 阶段（直至首个实质进展 chunk 才切入 `120s` `idle`），对齐 `AnthropicAdapter` SDK `timeout = STREAM_TTFB_MS` 并补齐 Anthropic thinking、OpenAI Responses reasoning 与 Gemini 有效帧的 `heartbeat` 保活（排除空 `ping`/`keepalive`），修复本地模型慢 prefill 误触发 `idle` 超时；② 将 `StreamTimeoutError`（`ttfb`/`idle`）、`UND_ERR_HEADERS_TIMEOUT`、`UND_ERR_BODY_TIMEOUT` 与 `APIConnectionTimeoutError` 移出 `isConnectionRecoveryError`（不再误报 `"模型连接暂时不稳定，正在自动重试。"`；未换配时首响应超时 0 次重试直败、`idle` 超时最多 `bounded_retry` 1 次，换配仍即时热切重试）；③ 主链路真实断流 `connection_recovery` 增加单代配置 `15 分钟` 累计窗口上限，其余 7 处旁路单次调用统一收紧为 `maxRetries: 1, disableConnectionRecovery: true`（连同 `delegation-review` 共 8 处）。非阻塞观察项（`@claude` 提示）：`UND_ERR_BODY_TIMEOUT` 当前按协议归入首响应超时 0 次重试；观测指标 `firstChunkMs` 记在首个 `message_start` 握手帧。
+- **单次 LLM JSON 输出两层兼容方案（PR [#320](https://github.com/smilefufu/crabot/pull/320)）**：squash merge `74ebd477`（`@claude` Approve [run `52075587002`](https://github.com/smilefufu/crabot/actions/runs/52075587002) 后自动合并），依据 `crabot-docs` `d092616`（Spec `2026-12-27-llm-json-output-compatibility-design.md`），统一在 `crabot-agent`（6 处单次 JSON 请求）与 `crabot-memory`（`LLMClient.chat(json_mode=True)` + `json_utils.py`）落地「Layer 1 原生 `response_format` / `responseMimeType` JSON 约束（不支持时单次无状态回退）+ Layer 2 `jsonrepair` 本地确定性语法容错修复（零额外 LLM 修复调用）」。
+
 ### 国际化 Phase 2：动态元数据、后端错误文案与双语 IM Slash 指令（2026-12-22 至 12-23，PR #315 已合并）
 
 - PR [#315](https://github.com/smilefufu/crabot/pull/315)（squash merge `1a142c5a`，`@claude` Approve [run `51243806118`](https://github.com/smilefufu/crabot/actions/runs/51243806118) 后自动合并）：依据 `crabot-docs` `a429e63`（Spec `2026-12-22-i18n-phase2-design.md`、`protocol-admin.md` v0.5.31、`crabot-module-spec.md` v0.2.2、`protocol-channel.md` v0.1.16），完成 D1–D7（D2/D3/D6 选项 A）：
@@ -71,16 +76,10 @@
 - 验收：安装后 4 条记录均带完整证明；`taskkill /F` 杀 MM 留下 4 条带证明残留，`crabot start -d` 非交互自动清除全部记录并启动成功，四模块 running、Admin 200。
 - 已知既有失败：`module-manager-ipc` 的 “pins local control calls…” 在主干的当前环境同样失败（pinned control 复核），与本次无关。
 
-### 通用 Channel Onboarding 协议与近期通道修复（2026-12-14 至 12-15，PR #303 已合并）
+### 通用 Channel Onboarding 与官方签名 Registry 归档（2026-12-13 至 12-15，PR #300 / #303 已合并）
 
-- PR [#303](https://github.com/smilefufu/crabot/pull/303)（merge `ad72a86f`，`@claude` Approve 后自动合并）：依据 `crabot-docs` `702dd71`（Spec `2026-12-15-generic-channel-onboarding-design.md`、`crabot-module-spec v0.2.1`、`base-protocol v0.2.19`、`protocol-admin v0.5.25`），升级 `onboarding_methods[].params_schema` 前后端渲染/校验与 `finishResult.authorized_identity` 通用自动认主及 fail-closed 冲突保护，移除 `crabot-admin` 飞书硬编码并迁移主仓 `crabot-channel-feishu`（0.1.4 已发布 npm 并同步 npmmirror）。
-- 同步收口前序渠道修复：进页自动刷新官方目录与查更横幅（`8b002fb8`）、`CordisChannelHost` shutdown 退出与停机超时对齐（`eb9e97b4`）、直接回复/引用 Crabot 跳过 `group_attention` 120s 延迟（`0092f143`、`protocol-agent-v3` v3.23.24）。
-
-### 官方签名 Channel Registry 与通用渠道接入（2026-12-13，PR #300，已合并）
-
-- Spec `crabot-docs/superpowers/specs/2026-12-13-official-channel-registry-design.md`、协议 `protocol-admin.md` **v0.5.22**（§3.11）与 `protocol-channel.md` **v0.1.11**（`crabot-docs` `77c3203`）；合并 commit `26680457`（`@claude` Approve 后自动合并）。
-- 核心实现：新增签名目录包源 `registry/channel-registry.json` 与签名/校验打包工具 `scripts/pack-channel-registry.mjs`（Ed25519 双公钥 + `serial` 防回滚 + 密钥/版本吊销）；`crabot-admin` 实现 `ChannelRegistryClient`（后台拉取与签名校验）、`ChannelPackageStore` 兼容线版本查询/激活指针/升级/回滚，以及基于 `crabot-module.yaml` `x-runtime-path` 的通用配置回写；`crabot-core` 为 Channel 宿主进程收口环境变量白名单避免泄露非关联密钥；Admin Web 支持通用官方目录与版本升级/回滚展示。
-- **运营发包与全链路实测（2026-12-14，已完成）**：`crabot-channel-feishu@0.1.3`（PR #302 Thread 支持）、`crabot-channel-slack@0.1.5`（PR #302 Thread 支持）、独立仓 `crabot-channel-matrix@0.1.0`（`protocol-channel.md` v0.1.12 对齐）与签名目录包 `@crabot/channel-registry@0.1.0`（`serial: 1`，`key-2026-primary`）均已发布至 npmjs.org 并同步 `npmmirror`；已通过真实 `ChannelRegistryStore.refresh()` + `ChannelPackageStore.ensure()` 实网拉取验签、发现 `channel-matrix` 并安装激活 `crabot-channel-matrix@0.1.0`，同时核验 `feishu@0.1.3` / `slack@0.1.5` 解析正常。
+- **通用 Channel Onboarding 与渠道收敛（PR [#303](https://github.com/smilefufu/crabot/pull/303)，`ad72a86f`）**：依据 `crabot-docs` `702dd71`，落地 `onboarding_methods[].params_schema`、`finishResult.authorized_identity` 自动认主与 fail-closed 冲突保护，迁移 `crabot-channel-feishu@0.1.4` 并同步收口官方目录刷新（`8b002fb8`）、`CordisChannelHost` 退出超时（`eb9e97b4`）与直接回复跳过 `group_attention` 120s 延迟（`0092f143`）。
+- **官方签名 Channel Registry（PR [#300](https://github.com/smilefufu/crabot/pull/300)，`26680457`）**：依据 `crabot-docs` `77c3203`，上线 Ed25519 双公钥签名目录 `@crabot/channel-registry@0.1.0` 与 `ChannelRegistryClient`/`ChannelPackageStore`、`x-runtime-path` 配置回写及宿主 env 白名单，并完成 `feishu@0.1.3` / `slack@0.1.5` / `matrix@0.1.0` 双源发包与实网安装验签（相关源码目录随后已由 PR #316 迁至 `crabot-official-channels`）。
 
 ### v2026.12.13.1 / 0.9.0-rc.5 Windows 增量发包（2026-12-13，已公开发包与下载页上线）
 
