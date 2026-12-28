@@ -4,6 +4,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import {
   ModuleBase,
@@ -145,4 +146,26 @@ test('shares proxyManager singleton, preserves subclass-safe RpcError/RpcCallErr
   }
 
   assert.equal('registerSensitiveRpcMatcher' in sdkNs, false)
+})
+
+test('supports CommonJS createRequire resolve and require() from host and channel plugins', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crabot-channel-sdk-cjs-'))
+  try {
+    const scopeDir = path.join(tmpDir, 'node_modules', '@crabot')
+    await fs.mkdir(scopeDir, { recursive: true })
+    await fs.symlink(pkgDir, path.join(scopeDir, 'channel-sdk'))
+    await fs.writeFile(
+      path.join(tmpDir, 'package.json'),
+      JSON.stringify({ name: 'cjs-plugin-fixture', version: '0.0.0' }),
+    )
+    const req = createRequire(path.join(tmpDir, 'package.json'))
+    const resolved = req.resolve('@crabot/channel-sdk')
+    assert.ok(resolved.endsWith(path.join('dist', 'index.js')), `unexpected resolved path: ${resolved}`)
+    const loaded = req('@crabot/channel-sdk')
+    assert.equal(typeof loaded.ModuleBase, 'function')
+    assert.equal(typeof loaded.MediaFetchManager, 'function')
+    assert.equal(typeof loaded.mountChannel, 'function')
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
 })

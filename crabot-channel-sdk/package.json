@@ -1,6 +1,6 @@
 {
   "name": "@crabot/channel-sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Minimal public SDK for Crabot channel plugins",
   "type": "module",
   "main": "dist/index.js",
@@ -8,7 +8,8 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     }
   },
   "files": [
