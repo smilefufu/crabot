@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { createHash } from 'node:crypto'
+import control from '../../scripts/lib/runtime-control.cjs'
 import { verifyReleasePackage } from '../../scripts/lib/release-package.mjs'
 
 const repo = resolve(fileURLToPath(new URL('../..', import.meta.url)))
@@ -17,6 +18,7 @@ const version = filename.match(/^crabot-(.+)-(?:darwin|linux|windows)-(?:x64|arm
 if (!version) throw new Error(`Invalid test archive: ${filename}`)
 const windows = process.platform === 'win32'
 const legacyVersion = 'v2026.10.12.4'
+const hasLegacyPublicPackage = !(windows && process.arch === 'arm64')
 const legacyFilename = filename.replace(version, legacyVersion)
 const fixture = await fs.mkdtemp(join(tmpdir(), 'ci-i-'))
 const home = join(fixture, 'h 空')
@@ -97,16 +99,18 @@ main
     }
   }
 }
+async function rpc(port, method) {
+  if (control.hasRuntimeControl(data)) return control.callRuntimeControl(data,
+    { target: port, source: 'release-acceptance', method, params: {} }, { timeoutMs: 5000 })
+  const response = await fetch(`http://127.0.0.1:${port}/${method}`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000),
+  })
+  const result = await response.json()
+  if (!response.ok || result.success !== true) throw new Error(`${port}/${method}: ${JSON.stringify(result)}`)
+  return result.data
+}
 let ownedRuntimePids = []
 async function assertServicesStarted() {
-  const rpc = async (port, method) => {
-    const response = await fetch(`http://127.0.0.1:${port}/${method}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(5000),
-    })
-    const result = await response.json()
-    if (!response.ok || result.success !== true) throw new Error(`${port}/${method}: ${JSON.stringify(result)}`)
-    return result.data
-  }
   // An empty instance retries its missing model configuration for 60s before degraded registration.
   const deadline = Date.now() + 120_000
   let reason
@@ -140,10 +144,12 @@ async function stopAndAssert() {
 }
 let started = false
 try {
-  for (const suffix of ['', '.sha256']) {
-    const response = await fetch(`https://github.com/smilefufu/crabot/releases/download/${legacyVersion}/${legacyFilename}${suffix}`, { signal: AbortSignal.timeout(900_000) })
-    if (!response.ok) throw new Error(`legacy public asset download failed: ${response.status}`)
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(legacyArchive + suffix))
+  if (hasLegacyPublicPackage) {
+    for (const suffix of ['', '.sha256']) {
+      const response = await fetch(`https://github.com/smilefufu/crabot/releases/download/${legacyVersion}/${legacyFilename}${suffix}`, { signal: AbortSignal.timeout(900_000) })
+      if (!response.ok) throw new Error(`legacy public asset download failed: ${response.status}`)
+      await pipeline(Readable.fromWeb(response.body), createWriteStream(legacyArchive + suffix))
+    }
   }
   await install('latest', windows)
   if ((await fs.readFile(join(product, 'VERSION'), 'utf8')).trim() !== version) throw new Error('installer did not write the verified version')
@@ -158,8 +164,8 @@ try {
   started = true
   await run(process.execPath, [join(product, 'cli.mjs'), 'start', '-d'])
   await assertServicesStarted()
-  const health = await fetch('http://127.0.0.1:19000/health', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json())
-  if (health.data?.status !== 'healthy') throw new Error(`installed MM health: ${JSON.stringify(health)}`)
+  const health = await rpc(19000, 'health')
+  if (health.status !== 'healthy') throw new Error(`installed MM health: ${JSON.stringify(health)}`)
   let runningRejected = false
   try { await install() } catch { runningRejected = true }
   if (!runningRejected) throw new Error('installer did not report rejection of the running instance')
@@ -185,33 +191,35 @@ try {
   const uiStatus = JSON.parse(await fs.readFile(join(data, 'admin/upgrade-status.json'), 'utf8'))
   if (uiStatus.phase !== 'done' || uiStatus.to_version !== version) throw new Error(`UI upgrade failed: ${JSON.stringify(uiStatus)}`)
   await assertServicesStarted()
-  const uiHealth = await fetch('http://127.0.0.1:19000/health', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).then(r => r.json())
-  if (uiHealth.data?.status !== 'healthy') throw new Error(`UI upgrade core health: ${JSON.stringify(uiHealth)}`)
+  const uiHealth = await rpc(19000, 'health')
+  if (uiHealth.status !== 'healthy') throw new Error(`UI upgrade core health: ${JSON.stringify(uiHealth)}`)
   await stopAndAssert()
   started = false
-  // Main installer must accept the real old public package without future Cua helpers.
-  product = join(home, 'old')
-  env.CRABOT_CI_PRODUCT = product
-  env.CRABOT_INSTALL_DIR = product
-  await install(legacyVersion)
-  await verifyReleasePackage(product, legacyVersion)
-  await run(process.execPath, [join(product, 'cli.mjs'), '--help'])
-  if (windows) {
-    // The shipped old Windows CLI is immutable; verify its rejected path and installer repair.
-    let oldCliRejected = false
-    try { await run(process.execPath, ['--import', pathToFileURL(proxy).href, join(product, 'cli.mjs'), 'upgrade', '--yes']) } catch { oldCliRejected = true }
-    if (!oldCliRejected) throw new Error('expected the old Windows CLI to reject its unsupported platform')
-    await install()
-  } else {
-    await run(process.execPath, ['--import', pathToFileURL(proxy).href, join(product, 'cli.mjs'), 'upgrade', '--yes'])
+  if (hasLegacyPublicPackage) {
+    // Main installer must accept the real old public package without future Cua helpers.
+    product = join(home, 'old')
+    env.CRABOT_CI_PRODUCT = product
+    env.CRABOT_INSTALL_DIR = product
+    await install(legacyVersion)
+    await verifyReleasePackage(product, legacyVersion)
+    await run(process.execPath, [join(product, 'cli.mjs'), '--help'])
+    if (windows) {
+      // The shipped old Windows CLI is immutable; verify its rejected path and installer repair.
+      let oldCliRejected = false
+      try { await run(process.execPath, ['--import', pathToFileURL(proxy).href, join(product, 'cli.mjs'), 'upgrade', '--yes']) } catch { oldCliRejected = true }
+      if (!oldCliRejected) throw new Error('expected the old Windows CLI to reject its unsupported platform')
+      await install()
+    } else {
+      await run(process.execPath, ['--import', pathToFileURL(proxy).href, join(product, 'cli.mjs'), 'upgrade', '--yes'])
+    }
+    if ((await fs.readFile(join(product, 'VERSION'), 'utf8')).trim() !== version) throw new Error('legacy recovery did not commit target version')
+    if (createHash('sha256').update(await fs.readFile(sentinel)).digest('hex') !== before) throw new Error('legacy installation/upgrade changed user data')
+    started = true
+    await run(process.execPath, [join(product, 'cli.mjs'), 'start', '-d'])
+    await assertServicesStarted()
+    await stopAndAssert()
+    started = false
   }
-  if ((await fs.readFile(join(product, 'VERSION'), 'utf8')).trim() !== version) throw new Error('legacy recovery did not commit target version')
-  if (createHash('sha256').update(await fs.readFile(sentinel)).digest('hex') !== before) throw new Error('legacy installation/upgrade changed user data')
-  started = true
-  await run(process.execPath, [join(product, 'cli.mjs'), 'start', '-d'])
-  await assertServicesStarted()
-  await stopAndAssert()
-  started = false
   badChecksum = true
   let rejected = false
   try { await install() } catch { rejected = true }
@@ -226,7 +234,7 @@ try {
     }
     await run(process.execPath, [join(repo, 'cli.mjs'), '--help'])
   }
-  console.log(JSON.stringify({ platform: `${process.platform}-${process.arch}`, version, realInstaller: true, initialEntry: windows ? "irm|iex" : "bash", coreHealth: health.data.status, runningReinstallRejected: true, reinstallPreservesData: true, cliUpgradePreservesData: true, uiUpgradeStatus: uiStatus.phase, realLegacyPackageInstalled: legacyVersion, legacyRecoveryPreservesData: true, badChecksumRejected: true, requests: requests.length }))
+  console.log(JSON.stringify({ platform: `${process.platform}-${process.arch}`, version, realInstaller: true, initialEntry: windows ? "irm|iex" : "bash", coreHealth: health.status, runningReinstallRejected: true, reinstallPreservesData: true, cliUpgradePreservesData: true, uiUpgradeStatus: uiStatus.phase, realLegacyPackageInstalled: hasLegacyPublicPackage ? legacyVersion : null, legacyRecoveryPreservesData: hasLegacyPublicPackage, badChecksumRejected: true, requests: requests.length }))
 } catch (error) {
   console.error(`Installer acceptance failed: ${error.message}`)
   for (const name of ['supervisor.boot.log', 'mm.stderr.log', 'mm.stdout.log']) {
