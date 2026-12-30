@@ -10,7 +10,7 @@
   - `linux-x64` Desktop（`Crabot-0.9.0-rc.7-linux-amd64-candidate.deb`，`910,277,560` B，sha256 `16484927c1e833ea6da69cbc80a11087c9130c5f0b377471cad3de1befac690a`）→ 原生 CI [52464533757](https://github.com/smilefufu/crabot/actions/runs/52464533757) 通过；
   - 5 平台 CLI 归档（`crabot-v2026.12.29.1-{darwin-arm64,darwin-x64,linux-x64,windows-x64,windows-arm64}`）→ 原生 CI [52464498564](https://github.com/smilefufu/crabot/actions/runs/52464498564) 通过。
 - 汇总校验 run [52488604529](https://github.com/smilefufu/crabot/actions/runs/52488604529) 通过；发布编排保留在 `origin/release/verify-v2026.12.29.1`（`77333c7e3`）；tag 触发的冗余 `release.yml`（[52489803441](https://github.com/smilefufu/crabot/actions/runs/52489803441)）已取消，其中先行覆盖的 `linux-x64` CLI 压缩包已通过 [52652327989](https://github.com/smilefufu/crabot/actions/runs/52652327989) 还原为 `52464498564` 验收通过的精确包（`399,868,245` B，sha256 `e5a24cd4fa6c83c9b3a76ed6e7d11002a4c88ec0c5e1a7a671d0308c7fbc42d7`）；`/releases/latest` 及全 11 项主资产匿名 HTTP `HEAD` 实测 `200 OK` 且 `Content-Length` 完全一致。
-- **后续待办**：按需将 5 个桌面安装包上传 `cdn.wowpy.cn` 并同步更新官网 `crab.vongcloud.com` 下载清单（`releases.json`）。
+- **官网同步与后续待办**：`https://crab.vongcloud.com/`（访客首页）与 `https://crab.vongcloud.com/download/` 已通过 `/srv/crabot-download/releases/20261230-0.9.0-rc.7` 原子切换上线 `v2026.12.29.1`（`0.9.0-rc.7` 全 5 平台 GitHub 直链先行，保留 9 条既有历史 `cdn.wowpy.cn` 绑定与回退目录 `20261221-0.9.0-rc.6`；`verify.cjs` 17/17、`verify-root.py` 及外部 HTTPS `200` + SHA-256 全项通过）；待 5 个 `0.9.0-rc.7` 桌面包上传 `cdn.wowpy.cn` 后经全量流式 SHA-256 核验再补 `domestic_url`。
 
 ### LLM 流式等待阶段对齐、超时/连接恢复收敛与单次 JSON 输出兼容（2026-12-27 至 12-28，PR #320 / #322 已合并）
 
