@@ -30,11 +30,16 @@ on:
         description: 'Successful desktop-manual-installers.yml run ID for linux-x64'
         type: string
         required: true
+      restore_cli_linux_only:
+        description: 'Restore exact verified release-cli-linux-x64 artifact from cli_linux_run onto published release'
+        type: boolean
+        default: false
 permissions:
   contents: write
   actions: read
 jobs:
   stage:
+    if: inputs.restore_cli_linux_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -193,3 +198,48 @@ jobs:
           name: 0.9.0-rc.7-release-verification
           path: release-out/0.9.0-rc.7-verification.json
           if-no-files-found: error
+  restore-cli-linux:
+    if: inputs.restore_cli_linux_only == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-cli-linux-x64
+          run-id: ${{ inputs.cli_linux_run }}
+          github-token: ${{ github.token }}
+          path: restore-linux-cli
+      - name: Verify exact 399868245-byte checksum and clobber onto v2026.12.29.1
+        shell: bash
+        run: |
+          cd restore-linux-cli
+          ls -la
+          sha256sum -c crabot-v2026.12.29.1-linux-x64.tar.gz.sha256
+          test "$(stat -c%s crabot-v2026.12.29.1-linux-x64.tar.gz)" = "399868245"
+          gh release upload v2026.12.29.1 \
+            crabot-v2026.12.29.1-linux-x64.tar.gz \
+            crabot-v2026.12.29.1-linux-x64.tar.gz.sha256 \
+            --clobber --repo smilefufu/crabot
+      - name: Anonymous HTTP HEAD verification of /releases/latest and all 11 primary assets
+        shell: bash
+        run: |
+          eff=$(curl -sIL -o /dev/null -w "%{url_effective} %{http_code}" https://github.com/smilefufu/crabot/releases/latest)
+          echo "latest: $eff"
+          test "$eff" = "https://github.com/smilefufu/crabot/releases/tag/v2026.12.29.1 200"
+          gh release view v2026.12.29.1 --repo smilefufu/crabot --json assets | python3 -c '
+          import json, sys, subprocess
+          assets = json.load(sys.stdin)["assets"]
+          assert len(assets) == 21, len(assets)
+          primary = [a for a in assets if not a["name"].endswith(".sha256")]
+          assert len(primary) == 11, len(primary)
+          for a in primary:
+              url = "https://github.com/smilefufu/crabot/releases/download/v2026.12.29.1/" + a["name"]
+              hdrs = subprocess.check_output(["curl", "-sIL", "--retry", "3", "--max-time", "15", url], text=True)
+              blocks = [b for b in hdrs.strip().split("\r\n\r\n") if b.strip()] or [b for b in hdrs.strip().split("\n\n") if b.strip()]
+              last = blocks[-1].splitlines()
+              cl = next((line.split(":", 1)[1].strip() for line in last[1:] if line.lower().startswith("content-length:")), None)
+              assert " 200" in last[0] and int(cl) == a["size"], (a["name"], last[0], cl, a["size"])
+              print("OK 200", a["name"], "size=" + str(cl))
+          '
