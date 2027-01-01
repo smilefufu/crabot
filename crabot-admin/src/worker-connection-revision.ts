@@ -9,6 +9,7 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { writeFileDurable } from 'crabot-shared'
 
 export class WorkerConnectionRevisionSigner {
   private key: Buffer | null = null
@@ -30,10 +31,7 @@ export class WorkerConnectionRevisionSigner {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       const generated = randomBytes(32)
-      await fs.mkdir(path.dirname(this.keyPath), { recursive: true, mode: 0o700 })
-      const tmpPath = `${this.keyPath}.tmp-${process.pid}`
-      await fs.writeFile(tmpPath, generated, { mode: 0o600 })
-      await fs.rename(tmpPath, this.keyPath)
+      await writeFileDurable(this.keyPath, generated, { mode: 0o600, ensureDirMode: 0o700 })
       this.key = generated
       return generated
     }

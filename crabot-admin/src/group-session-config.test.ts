@@ -40,10 +40,10 @@ describe('group session permission persistence', () => {
   it('cannot overwrite the source when backup/report creation fails', async () => {
     const data = JSON.stringify([legacy])
     await fs.writeFile(file, data)
-    const writeFile = fs.writeFile.bind(fs)
-    vi.spyOn(fs, 'writeFile').mockImplementation(async (destination, ...args) => {
-      if (String(destination).endsWith('report.json')) throw new Error('disk full')
-      return writeFile(destination, ...args)
+    const open = fs.open.bind(fs)
+    vi.spyOn(fs, 'open').mockImplementation(async (destination, ...args) => {
+      if (String(destination).includes('report.json')) throw new Error('disk full')
+      return open(destination, ...args)
     })
     await expect(loadGroupSessionConfigs(file)).rejects.toThrow('disk full')
     expect(await fs.readFile(file, 'utf8')).toBe(data)

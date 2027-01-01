@@ -3,6 +3,7 @@ import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
 import { AsyncMutex } from '../async-mutex.js'
 import { WORKER_UI_CONTROL_KEYS, type IncarnationId, type WorkerImplId, type WorkerUiActionDescriptor } from '../types.js'
+import { writeFileDurable } from 'crabot-shared'
 import type { ManagerKey } from './ledger-types.js'
 
 export type WorkerUiActionId = string
@@ -30,15 +31,7 @@ interface SnapshotFile {
 }
 
 async function writeAtomic(path: string, contents: string): Promise<void> {
-  const temporary = join(dirname(path), `.${randomUUID()}.tmp`)
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  try {
-    await fs.writeFile(temporary, contents, { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(temporary, path)
-  } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(path, contents, { encoding: 'utf8', mode: 0o600, ensureDirMode: 0o700 })
 }
 
 /** A captured unknown UI may be answered once, and only while its incarnation remains current. */

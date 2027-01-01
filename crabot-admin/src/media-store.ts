@@ -7,6 +7,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { durableRename, writeFileDurable } from 'crabot-shared'
 import type { MediaItem, MediaStoreConfig, MediaUsage } from './types.js'
 
 interface MediaIndexEntry {
@@ -60,11 +61,7 @@ export class MediaStore {
   }
 
   private async atomicWrite(filePath: string, content: string): Promise<void> {
-    // tmp 名带随机后缀：并发 saveIndex 时共享固定 tmp 名会让先 rename 的一方
-    // 把另一方的 tmp 抢走（ENOENT），调用方平白收到失败
-    const tmp = `${filePath}.${crypto.randomUUID()}.tmp`
-    await fs.writeFile(tmp, content, 'utf-8')
-    await fs.rename(tmp, filePath)
+    await writeFileDurable(filePath, content, { encoding: 'utf-8' })
   }
 
   private async saveIndex(): Promise<void> {
@@ -105,7 +102,7 @@ export class MediaStore {
       created_at: new Date().toISOString(),
     }
     const absPath = this.filePathOf(entry)
-    await fs.writeFile(absPath, buf)
+    await writeFileDurable(absPath, buf)
     this.index.set(id, entry)
     await this.saveIndex()
     return { id, abs_path: path.resolve(absPath), item: this.toItem(entry) }
@@ -130,9 +127,8 @@ export class MediaStore {
       size: buf.length,
       created_at: new Date().toISOString(),
     }
-    await fs.mkdir(stagingDir, { recursive: true, mode: 0o700 })
     const stagedPath = path.join(stagingDir, `${plannedId}${entry.ext}`)
-    await fs.writeFile(stagedPath, buf, { mode: 0o600 })
+    await writeFileDurable(stagedPath, buf, { mode: 0o600, ensureDirMode: 0o700 })
     return { planned_id: plannedId, staged_path: stagedPath, entry, media_url: this.toItem(entry).media_url }
   }
 
@@ -147,7 +143,7 @@ export class MediaStore {
     const finalPath = this.filePathOf(entry)
     const stagedExists = await fs.access(stagedPath).then(() => true).catch(() => false)
     if (stagedExists) {
-      await fs.rename(stagedPath, finalPath)
+      await durableRename(stagedPath, finalPath)
     } else {
       const finalExists = await fs.access(finalPath).then(() => true).catch(() => false)
       if (!finalExists) throw new Error(`staged media missing: ${stagedPath}`)

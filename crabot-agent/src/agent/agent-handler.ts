@@ -532,12 +532,17 @@ export class AgentHandler {
    * releases recovered worker-owned shell exits without waiting on agent startup.
    */
   async releaseRecoveredWorkerEntityExits(): Promise<void> {
-    for (const record of await this.bgRegistry.list({ type: 'agent' })) {
-      if (record.owner.worker_id && record.spawned_by_task_id === record.owner.worker_id && record.exit_notification?.status === 'pending') {
-        this.queuedWorkerEntityExits.push({ worker_id: record.owner.worker_id, entity_id: record.entity_id })
+    try {
+      for (const record of await this.bgRegistry.list({ type: 'agent' })) {
+        if (record.owner.worker_id && record.spawned_by_task_id === record.owner.worker_id && record.exit_notification?.status === 'pending') {
+          this.queuedWorkerEntityExits.push({ worker_id: record.owner.worker_id, entity_id: record.entity_id })
+        }
       }
+    } catch (error) {
+      console.error('[AgentHandler] Failed to scan recovered background agents; opening routing gate anyway:', error)
+    } finally {
+      this.workerEntityExitRoutingReady = true
     }
-    this.workerEntityExitRoutingReady = true
     const recovered = this.queuedWorkerEntityExits.splice(0)
     const workerIds = new Set<string>()
     for (const info of recovered) {

@@ -362,7 +362,11 @@
       "restartFailed": "重启失败: {{error}}",
       "logTitle": "日志：{{id}}",
       "close": "关闭",
-      "logEmpty": "（日志为空）"
+      "logEmpty": "（日志为空）",
+      "storageWarningTitle": "检测到存储文件损坏（通常由异常断电引起）",
+      "storageWarningQuarantined": "模块 {{moduleId}}：已自动隔离损坏文件 {{path}}（{{kind}}），已使用空状态恢复运行。",
+      "storageWarningFailedClosed": "模块 {{moduleId}}：损坏文件 {{path}}（{{kind}}）已阻断读取并保留原文件，请检查后恢复。",
+      "storageWarningQuarantinePath": "隔离副本：{{quarantinePath}}"
     },
     "plugins": {
       "sectionTitle": "可安装的协作插件",

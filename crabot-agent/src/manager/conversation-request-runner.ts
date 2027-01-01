@@ -2,7 +2,7 @@ import type { VoicePendingResult } from './voice-output.js'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { sha256CanonicalJson } from 'crabot-shared'
+import { sha256CanonicalJson, writeJsonDurable } from 'crabot-shared'
 import { AsyncMutex } from '../workers/async-mutex.js'
 import type { HarnessEvent, HarnessEventDelivery, ActivityContextAdmissionReceipt } from '../workers/harness/worker-events.js'
 import type { VoiceReplyContext } from 'crabot-shared'
@@ -390,11 +390,6 @@ export class ConversationRequestRunner {
   }
 
   private async writeJsonAtomic(file: string, value: unknown): Promise<void> {
-    const temporary = `${file}.${randomUUID()}.tmp`
-    try {
-      const handle = await fs.open(temporary, 'wx', 0o600)
-      try { await handle.writeFile(JSON.stringify(value)); await handle.sync() } finally { await handle.close() }
-      await fs.rename(temporary, file)
-    } finally { await fs.rm(temporary, { force: true }) }
+    await writeJsonDurable(file, value, { spaces: 0, mode: 0o600 })
   }
 }

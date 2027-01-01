@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { ChannelMessage, Friend } from '../types.js'
 import { AsyncMutex } from '../workers/async-mutex.js'
+import { writeJsonDurable } from 'crabot-shared'
 import { encodeSegment } from '../workers/harness/ledger-store.js'
 import type { ManagerKey } from './types.js'
 import type { TrustedHumanInput } from './trusted-human-input.js'
@@ -220,12 +221,6 @@ export class TrustedHumanInputStore {
   }
   private async write(key: ManagerKey, state: State): Promise<void> {
     this.invalidateCache(key)
-    const target = this.file(key), temporary = `${target}.${randomUUID()}.tmp`
-    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
-    try {
-      const handle = await fs.open(temporary, 'wx', 0o600)
-      try { await handle.writeFile(JSON.stringify(state)); await handle.sync() } finally { await handle.close() }
-      await fs.rename(temporary, target)
-    } catch (error) { await fs.rm(temporary, { force: true }).catch(() => undefined); throw error }
+    await writeJsonDurable(this.file(key), state, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

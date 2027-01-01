@@ -50,6 +50,7 @@ import { authorizeTool, roleAuthorization } from '../../permissions/tool-authori
  * 的磁盘状态。
  */
 import { promises as fs } from 'fs'
+import { writeJsonDurable } from 'crabot-shared'
 import { assertInputDeliveryActive } from '../input-delivery-control.js'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
@@ -978,11 +979,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
           throw new Error(`BuiltinWorkerAdapter.kill: incarnation ${h.worker_id}#${h.seq} needs startup reconciliation`)
         }
         if (meta.state === 'exited') return
-        const temporary = join(dir, `.meta-${h.seq}.json.tmp-${randomUUID()}`)
-        try {
-          await fs.writeFile(temporary, JSON.stringify({ ...meta, state: 'exited', ended_reason: 'killed' }), 'utf-8')
-          await fs.rename(temporary, metaPath)
-        } finally { await fs.rm(temporary, { force: true }) }
+        await writeJsonDurable(metaPath, { ...meta, state: 'exited', ended_reason: 'killed' }, { spaces: 0 })
         try { this.deps.onStateChange?.(h, 'exited', { endReason: 'killed' }) }
         catch (error) { console.error(`[BuiltinWorkerAdapter] stop callback failed for ${h.worker_id}:`, error) }
         return
@@ -1079,9 +1076,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
         if (meta.state !== 'running' && !(meta.query_id && meta.state === 'idle')) continue
 
         const updated = { ...meta, state: 'exited', ended_reason: 'crashed' }
-        const tmpPath = join(dir, `.meta-${seq}.json.tmp-${randomUUID()}`)
-        await fs.writeFile(tmpPath, JSON.stringify(updated), 'utf-8')
-        await fs.rename(tmpPath, metaPath)
+        await writeJsonDurable(metaPath, updated, { spaces: 0 })
         const tipNodeId = typeof meta.tip_node_id === 'string' ? meta.tip_node_id : ''
         orphans.push({ worker_id, seq, impl: 'builtin', session_ref: tipNodeId })
       }
@@ -1862,9 +1857,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
   /** spawn 时把 per-worker 上下文原子落盘（tmp + rename，与 writeMeta 同款）。 */
   private async persistContext(dir: string, context: BuiltinRuntimeContext): Promise<void> {
     const path = join(dir, CONTEXT_FILE)
-    const tmpPath = join(dir, `.${CONTEXT_FILE}.tmp-${randomUUID()}`)
-    await fs.writeFile(tmpPath, JSON.stringify(context), 'utf-8')
-    await fs.rename(tmpPath, path)
+    await writeJsonDurable(path, context, { spaces: 0 })
   }
 
   /** 读 per-worker 上下文：内存缓存优先，缺失时回落到磁盘（进程重启后走的就是这条）。 */
@@ -2003,9 +1996,7 @@ export class BuiltinWorkerAdapter implements WorkerAdapter {
       ...(outcome !== undefined ? { outcome } : {}),
     }
     const metaPath = join(instance.dir, `meta-${instance.seq}.json`)
-    const tmpPath = join(instance.dir, `.meta-${instance.seq}.json.tmp-${randomUUID()}`)
-    await fs.writeFile(tmpPath, JSON.stringify(meta), 'utf-8')
-    await fs.rename(tmpPath, metaPath)
+    await writeJsonDurable(metaPath, meta, { spaces: 0 })
   }
 }
 

@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import { promisify } from 'node:util'
+import { writeFileDurable } from 'crabot-shared'
 
 import type { MCPServerConfig } from '../../types.js'
 
@@ -242,13 +243,5 @@ export async function assertWorkspaceFilesUntracked(
 }
 
 export async function writeSensitiveFileAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = path.join(path.dirname(filePath), `.${path.basename(filePath)}.tmp-${randomUUID()}`)
-  try {
-    await fs.writeFile(tmpPath, content, { encoding: 'utf-8', mode: 0o600 })
-    await fs.chmod(tmpPath, 0o600)
-    await fs.rename(tmpPath, filePath)
-  } catch (err) {
-    await fs.rm(tmpPath, { force: true }).catch(() => undefined)
-    throw err
-  }
+  await writeFileDurable(filePath, content, { encoding: 'utf-8', mode: 0o600 })
 }

@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { assertVoiceUuid, validateVoiceDeviceOwner, validateVoiceOwnerActivation, validateVoiceOwnerSaved,
+import { assertVoiceUuid, validateVoiceDeviceOwner, validateVoiceOwnerActivation, validateVoiceOwnerSaved, writeJsonDurable,
   type VoiceDeviceOwner, type VoiceOwnerActivation, type VoiceOwnerSaved } from 'crabot-shared'
 
 export type VoiceOwnerActivationRecord = {
@@ -152,16 +152,7 @@ export class VoiceOwnerStore {
       const next = structuredClone(this.state)
       const result = change(next)
       if (JSON.stringify(next) !== JSON.stringify(this.state)) {
-        await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 })
-        const temporary = `${this.filename}.${randomUUID()}.tmp`
-        try {
-          const handle = await fs.open(temporary, 'wx', 0o600)
-          try { await handle.writeFile(JSON.stringify(next)); await handle.sync() } finally { await handle.close() }
-          await fs.rename(temporary, this.filename)
-        } catch (error) {
-          await fs.rm(temporary, { force: true }).catch(() => undefined)
-          throw error
-        }
+        await writeJsonDurable(this.filename, next, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
         this.state = next
       }
       return structuredClone(result)

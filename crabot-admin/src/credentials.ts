@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto'
 import * as fs from 'node:fs/promises'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
+import { renameWithRetry, syncDirectory, writeJsonDurable } from 'crabot-shared'
 
 const scryptAsync = promisify(crypto.scrypt) as (
   password: string | Buffer,
@@ -157,18 +158,39 @@ export async function readCredentials(dataDir: string): Promise<Credentials | nu
 }
 
 export async function writeCredentials(dataDir: string, c: Credentials): Promise<void> {
+  const target = path.join(dataDir, FILE_NAME)
+  if (process.platform !== 'win32') {
+    await writeJsonDurable(target, c, { spaces: 2, mode: 0o600 })
+    return
+  }
   await fs.mkdir(dataDir, { recursive: true })
   const tmp = path.join(dataDir, `${FILE_NAME}.tmp.${crypto.randomUUID()}`)
-  const target = path.join(dataDir, FILE_NAME)
   let created = false
-  try { await writePrivateCandidate(tmp, c); created = true; await fs.rename(tmp, target) }
-  finally { if (created) await fs.rm(tmp, { force: true }) }
+  try {
+    await writePrivateCandidate(tmp, c)
+    created = true
+    await renameWithRetry(tmp, target)
+  } finally {
+    if (created) await fs.rm(tmp, { force: true }).catch(() => {})
+  }
 }
 
 async function writePrivateCandidate(file: string, credentials: Credentials): Promise<void> {
   const text = JSON.stringify(credentials, null, 2)
-  if (process.platform === 'win32') require('../../scripts/lib/process-identity.cjs').writePrivateFile(file, text)
-  else await fs.writeFile(file, text, { flag: 'wx', mode: 0o600 })
+  if (process.platform === 'win32') {
+    require('../../scripts/lib/process-identity.cjs').writePrivateFile(file, text)
+    const handle = await fs.open(file, 'r+')
+    try { await handle.sync() } finally { await handle.close() }
+  } else {
+    const handle = await fs.open(file, 'wx', 0o600)
+    try {
+      await handle.writeFile(text, 'utf8')
+      await handle.chmod(0o600)
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+  }
 }
 
 /** Publish a first human password atomically without overwriting a concurrent writer. */
@@ -179,7 +201,13 @@ export async function createCredentialsIfAbsent(dataDir: string, credentials: Cr
   try {
     await writePrivateCandidate(temporary, credentials)
     created = true
-    try { await fs.link(temporary, path.join(dataDir, FILE_NAME)); return true }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error }
-  } finally { if (created) await fs.rm(temporary, { force: true }) }
+    try {
+      await fs.link(temporary, path.join(dataDir, FILE_NAME))
+      await syncDirectory(dataDir)
+      return true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+      throw error
+    }
+  } finally { if (created) await fs.rm(temporary, { force: true }).catch(() => {}) }
 }

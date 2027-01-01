@@ -1,5 +1,12 @@
 import fs from 'node:fs/promises'
-import { RpcError, generateTimestamp, isStoragePermission } from 'crabot-shared'
+import {
+  RpcError,
+  generateTimestamp,
+  isStoragePermission,
+  readJsonDurable,
+  writeJsonDurable,
+  type DurableReadCorruptionEvent,
+} from 'crabot-shared'
 import { CLI_DOMAINS, TOOL_CATEGORIES, type GroupSessionPermissionConfig } from './types.js'
 
 export interface GroupSessionConfigRecord {
@@ -45,24 +52,24 @@ export function parseGroupSessionConfigRecord(value: unknown): GroupSessionConfi
 
 export async function quarantineGroupSessionConfigs(filePath: string, records: unknown[], source: 'startup' | 'import'): Promise<void> {
   const directory = await fs.mkdtemp(`${filePath}.quarantine-`)
-  await fs.writeFile(`${directory}/records.json`, JSON.stringify(records, null, 2), { mode: 0o600 })
-  await fs.writeFile(`${directory}/report.json`, JSON.stringify({
+  await writeJsonDurable(`${directory}/records.json`, records, { spaces: 2, mode: 0o600 })
+  await writeJsonDurable(`${directory}/report.json`, {
     source, created_at: generateTimestamp(), isolated_count: records.length,
     reason: 'Missing verified channel/session identity or invalid group permission config; excluded from authorization. Re-save on a verified group.',
-  }, null, 2), { mode: 0o600 })
+  }, { spaces: 2, mode: 0o600 })
   console.warn(`[Admin] Isolated ${records.length} session permission record(s): ${directory}`)
 }
 
-export async function loadGroupSessionConfigs(filePath: string): Promise<Map<string, GroupSessionPermissionConfig>> {
-  let data: string
-  try {
-    data = await fs.readFile(filePath, 'utf-8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
-    throw error
-  }
-  const records: unknown = JSON.parse(data)
-  if (!Array.isArray(records)) throw new Error('Invalid session permission store')
+export async function loadGroupSessionConfigs(
+  filePath: string,
+  options?: { onWarning?: (event: DurableReadCorruptionEvent) => void },
+): Promise<Map<string, GroupSessionPermissionConfig>> {
+  const records = await readJsonDurable<unknown[]>(filePath, {
+    onCorrupt: 'throw',
+    onWarning: options?.onWarning,
+    validate: Array.isArray,
+  })
+  if (records === undefined) return new Map()
   const configs = new Map<string, GroupSessionPermissionConfig>()
   const isolated: unknown[] = []
   for (const raw of records) {
@@ -73,8 +80,7 @@ export async function loadGroupSessionConfigs(filePath: string): Promise<Map<str
   if (isolated.length > 0) {
     // Preserve evidence before replacing the active store. Failures must abort startup.
     await quarantineGroupSessionConfigs(filePath, isolated, 'startup')
-    await fs.writeFile(`${filePath}.tmp`, JSON.stringify(serializeGroupSessionConfigs(configs), null, 2), { mode: 0o600 })
-    await fs.rename(`${filePath}.tmp`, filePath)
+    await writeJsonDurable(filePath, serializeGroupSessionConfigs(configs), { spaces: 2, mode: 0o600 })
   }
   return configs
 }

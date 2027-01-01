@@ -18,6 +18,7 @@
 import { promises as fs } from 'fs'
 import { join, dirname } from 'path'
 import { createHash, randomUUID } from 'crypto'
+import { writeFileDurable, writeJsonDurable } from 'crabot-shared'
 import { encodeSegment, decodeSegment } from '../workers/harness/ledger-store.js'
 import type { ManagerKey } from '../workers/harness/ledger-types.js'
 import type { ChannelMessage } from '../types.js'
@@ -62,10 +63,7 @@ export interface OutboundDeliveryRecord {
 }
 
 async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
-  await fs.writeFile(tmpPath, JSON.stringify(data), { mode: 0o600 })
-  await fs.rename(tmpPath, path)
+  await writeJsonDurable(path, data, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
 }
 
 export class AdminChatCorrelationStore {
@@ -250,10 +248,10 @@ export class AdminChatCorrelationStore {
     const settled = wakes.filter((wake) => wake.status === 'settled').slice(-100)
     const compacted = [...pending, ...settled]
     const wakesPath = this.wakesPath(managerKey)
-    await fs.mkdir(dirname(wakesPath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${wakesPath}.tmp-${randomUUID()}`
-    await fs.writeFile(tmpPath, compacted.map((wake) => JSON.stringify(wake)).join('\n') + '\n', { mode: 0o600 })
-    await fs.rename(tmpPath, wakesPath)
+    await writeFileDurable(wakesPath, compacted.map((wake) => JSON.stringify(wake)).join('\n') + '\n', {
+      mode: 0o600,
+      ensureDirMode: 0o700,
+    })
   }
 
   /** 启动重放：所有未结算 wake（settled 不重放）。同一 request ID 只恢复一次（按序去重）。 */

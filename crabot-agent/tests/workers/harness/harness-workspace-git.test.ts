@@ -73,7 +73,7 @@ beforeEach(async () => {
   harness = makeHarness()
 })
 
-afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
+afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
 
 describe('Harness workspace Git contract', () => {
   it('uses only the bound read-only channel for baseline and Manager refresh, including revocation before return', async () => {

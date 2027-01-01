@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { sha256CanonicalJson } from 'crabot-shared'
+import { sha256CanonicalJson, writeJsonDurable } from 'crabot-shared'
 import { AsyncMutex } from '../workers/async-mutex.js'
 import { encodeSegment } from '../workers/harness/ledger-store.js'
 import { assertRequestPermissionSources, type ConversationRequestSource, type ResolveRequestPermissionSourcesResult } from './request-permission-sources.js'
@@ -195,12 +195,6 @@ export class ConversationRequestStore {
   }
   private async write(key: ManagerKey, state: State): Promise<void> {
     this.invalidateCache(key)
-    const target = this.file(key), temporary = `${target}.${randomUUID()}.tmp`
-    await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
-    try {
-      const handle = await fs.open(temporary, 'wx', 0o600)
-      try { await handle.writeFile(JSON.stringify(state)); await handle.sync() } finally { await handle.close() }
-      await fs.rename(temporary, target)
-    } catch (error) { await fs.rm(temporary, { force: true }).catch(() => undefined); throw error }
+    await writeJsonDurable(this.file(key), state, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

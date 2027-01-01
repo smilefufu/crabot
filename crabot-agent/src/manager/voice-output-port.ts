@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { VoiceOutputParams, VoiceOutputResult, VoiceOutputState, VoicePlaybackReceipt } from 'crabot-shared'
+import { writeJsonDurableSync, type VoiceOutputParams, type VoiceOutputResult, type VoiceOutputState, type VoicePlaybackReceipt } from 'crabot-shared'
 import { findVoiceDelivery, type VoiceDeliveryRecord, type VoiceOutputPort } from './voice-output.js'
 import { appendVoiceText, finishVoicePlayback } from './voice-output-flow.js'
 
@@ -106,15 +106,8 @@ export function voiceOutputPort(directory: string, isVoice: () => boolean,
       serial = operation.catch(() => undefined); return operation
     } } : {}), save(record) {
     validate(record)
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const filename = path.join(directory, record.playback_id + '.json'), temp = filename + '.' + randomUUID() + '.tmp'
-    let descriptor: number | undefined
-    try {
-      descriptor = fs.openSync(temp, 'wx', 0o600)
-      fs.writeFileSync(descriptor, JSON.stringify({ storage_version: 3, delivery: record }))
-      fs.fsyncSync(descriptor); fs.closeSync(descriptor); descriptor = undefined
-      fs.renameSync(temp, filename)
-    } finally { if (descriptor !== undefined) fs.closeSync(descriptor); fs.rmSync(temp, { force: true }) }
+    const filename = path.join(directory, record.playback_id + '.json')
+    writeJsonDurableSync(filename, { storage_version: 3, delivery: record }, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   } }
   return port
 }

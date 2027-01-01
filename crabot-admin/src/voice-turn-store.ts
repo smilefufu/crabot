@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { validateVoiceAgentContext, type VoiceAgentContext, type VoiceAgentManagementReadyPayload, type VoiceGuidedEnrollment } from 'crabot-shared'
+import { validateVoiceAgentContext, writeJsonDurable, type VoiceAgentContext, type VoiceAgentManagementReadyPayload, type VoiceGuidedEnrollment } from 'crabot-shared'
 import { voiceSessionId, sha256CanonicalJson, validateSubmitVoiceTurn, validateVoiceManagementRequest, assertVoiceUuid, validateVoiceOwnerActivation, type VoiceOwnerActivation, type Friend, type SubmitVoiceTurnParams, type SyncVoiceTerminalParams, type VoiceTerminalContact, type VoiceCatalog, type VoiceEnrollmentTask, type VoiceManagementRequest, type VoiceManagementResult, type VoiceRegistration, type VoiceReplyContext, type VoiceTurnAuthorizedPayload, type VoiceTurnResult } from 'crabot-shared'
 
 type StoredPayload = Omit<VoiceTurnAuthorizedPayload, 'reply_context'>
@@ -386,9 +386,6 @@ export class VoiceTurnStore {
     return operation
   }
   private async persist(state: State): Promise<void> {
-    await fs.mkdir(path.dirname(this.filename), { recursive: true })
-    const tmp = this.filename + '.' + randomUUID() + '.tmp'
-    try { await fs.writeFile(tmp, JSON.stringify(state), { mode: 0o600 }); await fs.rename(tmp, this.filename) }
-    finally { await fs.rm(tmp, { force: true }) }
+    await writeJsonDurable(this.filename, state, { spaces: 0, mode: 0o600 })
   }
 }

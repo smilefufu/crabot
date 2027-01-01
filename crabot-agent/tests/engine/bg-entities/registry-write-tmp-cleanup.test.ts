@@ -1,19 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import fsp from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { BgEntityRegistry } from '../../../src/engine/bg-entities/registry'
 import type { BgShellRegistryRecord } from '../../../src/engine/bg-entities/types'
-
-vi.mock('../../../src/core/atomic-file', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/core/atomic-file')>()
-  return {
-    ...actual,
-    renameWithRetry: vi.fn(async () => {
-      throw Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' })
-    }),
-  }
-})
 
 function makeShellRecord(): BgShellRegistryRecord {
   return {
@@ -42,17 +33,21 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.restoreAllMocks()
   rmSync(tmpDir, { recursive: true, force: true })
   delete process.env.CRABOT_AGENT_DATA_DIR
 })
 
 describe('BgEntityRegistry 原子写失败清理', () => {
   it('rename 最终失败时删除本次 tmp，并保持失败语义', async () => {
+    vi.spyOn(fsp, 'rename').mockRejectedValue(
+      Object.assign(new Error('EPERM: operation not permitted, rename'), { code: 'EPERM' }),
+    )
     const registry = new BgEntityRegistry()
 
     await expect(registry.register(makeShellRecord())).rejects.toThrow(/EPERM/)
 
     const entries = readdirSync(path.join(tmpDir, 'bg-entities'))
-    expect(entries.filter((name) => name.includes('.tmp.'))).toEqual([])
+    expect(entries.filter((name) => name.includes('.tmp'))).toEqual([])
   })
 })

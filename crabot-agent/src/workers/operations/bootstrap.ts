@@ -11,6 +11,7 @@
 
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { writeJsonDurable } from 'crabot-shared'
 import type { CLIWorkerImplId } from '../types.js'
 import type { ActivationRegistry, VerificationRecord } from '../activation-registry.js'
 
@@ -101,9 +102,6 @@ export class GrandfatherBootstrapStore {
   }
 
   private async persist(): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${this.filePath}.tmp-${process.pid}`
-    await fs.writeFile(tmpPath, JSON.stringify(this.current), { mode: 0o600 })
-    await fs.rename(tmpPath, this.filePath)
+    await writeJsonDurable(this.filePath, this.current, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

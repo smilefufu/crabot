@@ -12,6 +12,7 @@ import {
 } from './channel-catalog.js'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { durableRename, writeJsonDurable } from 'crabot-shared'
 
 export const CHANNEL_NPM_REGISTRY = 'https://registry.npmmirror.com'
 const DEFAULT_METADATA_TIMEOUT_MS = 15_000
@@ -183,13 +184,7 @@ export class ChannelPackageStore {
         plugins: { ...state.plugins, [packageName]: record },
       }
       const target = this.activeStatePath()
-      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
-      try {
-        await fs.writeFile(tmp, JSON.stringify(next, null, 2), 'utf8')
-        await fs.rename(tmp, target)
-      } finally {
-        await fs.rm(tmp, { force: true })
-      }
+      await writeJsonDurable(target, next, { spaces: 2 })
     })
     this.activeStateWrites = operation.catch(() => {})
     return operation
@@ -410,8 +405,8 @@ export class ChannelPackageStore {
       const metadata = yaml.load(await fs.readFile(path.join(packageDirectory, 'crabot-module.yaml'), 'utf8')) as { onboarding_methods?: { handler: string }[] }
       const handlers = JSON.stringify((metadata.onboarding_methods ?? []).map(method => method.handler))
       await execute(process.execPath, ['-e', check, packageDirectory, handlers, String(expectedHostApi)], { cwd: stage, env, timeout: 15000, maxBuffer: 65536, windowsHide: true })
-      await fs.writeFile(path.join(stage, 'installation.json'), JSON.stringify({ ...definition, registry, download_origins: [...downloads] }))
-      await fs.rename(stage, destination)
+      await writeJsonDurable(path.join(stage, 'installation.json'), { ...definition, registry, download_origins: [...downloads] }, { spaces: 0 })
+      await durableRename(stage, destination)
       console.log(`[ChannelPackageStore] Installed ${definition.name}@${definition.version}`)
       return (await this.installed(definition))!
     } catch (cause) {

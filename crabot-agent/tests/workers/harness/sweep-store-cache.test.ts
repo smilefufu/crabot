@@ -23,7 +23,7 @@ afterEach(async () => {
 })
 
 describe('sweep store versioned caches', () => {
-  it('NativeActivityStore caches pending notifications, isolates clones, and fails closed on corrupt JSON', async () => {
+  it('NativeActivityStore caches pending notifications, isolates clones, and quarantines corrupt JSON cleanly', async () => {
     const store = new NativeActivityStore(root)
     const workerId = 'w-native-1'
     await store.commitObservation({
@@ -74,11 +74,15 @@ describe('sweep store versioned caches', () => {
     await fs.utimes(file, stat.atime, new Date(stat.mtimeMs + 2_000))
     expect((await store.pending(workerId))[0]?.preview).toBe('ext!')
 
-    // Corrupt JSON fails closed and does not poison cache.
+    // Corrupt B-class JSON auto-quarantines cleanly without poisoning cache, and recovers on subsequent write.
     await fs.writeFile(file, '{bad-json', 'utf8')
-    await expect(store.pending(workerId)).rejects.toThrow()
-    await fs.writeFile(file, raw, 'utf8')
-    expect(await store.pending(workerId)).toEqual([])
+    await expect(store.pending(workerId)).resolves.toEqual([])
+    const entries = await fs.readdir(join(root, workerId))
+    const quarantine = entries.find((name) => name.startsWith('native-activity.json.corrupt.'))
+    expect(quarantine).toBeDefined()
+    expect(await fs.readFile(join(root, workerId, quarantine!), 'utf8')).toBe('{bad-json')
+    await fs.writeFile(file, JSON.stringify(parsed, null, 2) + '\n', 'utf8')
+    expect((await store.pending(workerId))[0]?.preview).toBe('ext!')
   })
 
   it('WorkerControlOperationStore caches per-worker operations & notifications safely', async () => {

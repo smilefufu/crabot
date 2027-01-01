@@ -1,7 +1,14 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { AudioModelReference, AudioServiceCapability, AudioServiceConnection, AudioServiceProvider, VoiceInstanceConfig } from 'crabot-shared'
+import {
+  writeJsonDurable,
+  type AudioModelReference,
+  type AudioServiceCapability,
+  type AudioServiceConnection,
+  type AudioServiceProvider,
+  type VoiceInstanceConfig,
+} from 'crabot-shared'
 
 type State = { providers: AudioServiceProvider[]; configs: Record<string, VoiceInstanceConfig> }
 export type AudioServicePublic = Omit<AudioServiceProvider, 'api_key'> & { has_api_key: boolean }
@@ -110,12 +117,7 @@ export class AudioServiceRegistry {
     const pending = this.serial.then(async () => {
       const state = structuredClone(this.state)
       const result = update(state)
-      await fs.mkdir(path.dirname(this.filename), { recursive: true })
-      const tmp = this.filename + '.' + randomUUID() + '.tmp'
-      try {
-        await fs.writeFile(tmp, JSON.stringify(state), { mode: 0o600 })
-        await fs.rename(tmp, this.filename)
-      } finally { await fs.rm(tmp, { force: true }) }
+      await writeJsonDurable(this.filename, state, { spaces: 0, mode: 0o600 })
       this.state = state
       return result
     })

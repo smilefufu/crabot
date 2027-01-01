@@ -5,13 +5,14 @@
  * Chrome 在任务之间保持运行，通过 `./crabot stop` 清理。
  */
 
-import fs from 'fs/promises'
-import { existsSync } from 'fs'
-import path from 'path'
-import net from 'net'
-import os from 'os'
-import { spawn, execSync } from 'child_process'
-import type { ChildProcess } from 'child_process'
+import fs from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import path from 'node:path'
+import net from 'node:net'
+import os from 'node:os'
+import { spawn, execSync } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+import { writeFileDurable, writeJsonDurable } from 'crabot-shared'
 
 export interface BrowserConfig {
   profile_mode: 'isolated' | 'user'
@@ -84,13 +85,12 @@ export class BrowserManager {
   }
 
   async saveConfig(config: BrowserConfig): Promise<void> {
-    await fs.mkdir(path.dirname(this.configPath), { recursive: true })
     // Store base port without offset
     const toStore: BrowserConfig = {
       ...config,
       cdp_port: config.cdp_port - this.portOffset,
     }
-    await fs.writeFile(this.configPath, JSON.stringify(toStore, null, 2), 'utf-8')
+    await writeJsonDurable(this.configPath, toStore, { spaces: 2 })
   }
 
   // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import { promises as fs } from 'node:fs'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import { AsyncMutex } from '../async-mutex.js'
+import { writeJsonDurable } from 'crabot-shared'
 import { buildChildEnv } from '../../core/runtime-env.js'
 import type { LedgerStore } from './ledger-store.js'
 import type { LedgerWorker, ManagedWorktreeRecord, ManagerKey } from './ledger-types.js'
@@ -217,14 +218,8 @@ async function writeOwnerMarkerAtomic(gitDir: string, marker: WorktreeOwnerMarke
     return existing.worker_id === marker.worker_id
   }
   const markerPath = path.join(gitDir, OWNER_MARKER_FILENAME)
-  const tmpPath = path.join(gitDir, `.${OWNER_MARKER_FILENAME}.${randomUUID()}.tmp`)
-  try {
-    await fs.writeFile(tmpPath, JSON.stringify(marker, null, 2), { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(tmpPath, markerPath)
-    return true
-  } finally {
-    await fs.unlink(tmpPath).catch(() => {})
-  }
+  await writeJsonDurable(markerPath, marker, { spaces: 2, mode: 0o600 })
+  return true
 }
 
 /**

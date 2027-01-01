@@ -803,8 +803,13 @@ describe('request spawn binds before any carrier side effect', () => {
     expect((await harness.spawnRequestWorker(params, caller)).status).toBe('spawned')
   })
   it('preserves a failed half-written binding and refuses to restart its original plan', async () => {
-    const write = fs.writeFile.bind(fs)
-    const fail = vi.spyOn(fs, 'writeFile').mockImplementation(async (file, ...args) => { if (String(file).includes('.context.json.tmp-')) throw new Error('context write failed'); return (write as any)(file, ...args) })
+    const open = fs.open.bind(fs)
+    const fail = vi.spyOn(fs, 'open').mockImplementation(async (file, ...args) => {
+      if (String(file).includes('context.json.') && String(file).endsWith('.tmp')) {
+        throw new Error('context write failed')
+      }
+      return (open as any)(file, ...args)
+    })
     await expect(harness.spawnRequestWorker(params, caller)).rejects.toThrow('context write failed')
     fail.mockRestore()
     await expect(harness.spawnRequestWorker(params, caller)).rejects.toThrow(/binding|context/i)

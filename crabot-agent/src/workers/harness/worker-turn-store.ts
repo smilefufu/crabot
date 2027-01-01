@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto'
 import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
 import { AsyncMutex } from '../async-mutex.js'
+import { writeFileDurable } from 'crabot-shared'
 import type { IncarnationEndReason, IncarnationId, WorkerContractState, WorkerImplId, WorkspaceGitCheck } from '../types.js'
 import type { ManagerKey } from './ledger-types.js'
 
@@ -37,15 +38,7 @@ interface TurnFile {
 }
 
 async function writeAtomic(path: string, contents: string): Promise<void> {
-  const tmp = join(dirname(path), `.${randomUUID()}.tmp`)
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  try {
-    await fs.writeFile(tmp, contents, { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(tmp, path)
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(path, contents, { encoding: 'utf8', mode: 0o600, ensureDirMode: 0o700 })
 }
 
 /**

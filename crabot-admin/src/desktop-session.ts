@@ -3,6 +3,7 @@ import { promises as fs, realpathSync } from 'node:fs'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
 import { DesktopSessionRequestSchema, DesktopErrorCodeSchema, LoopbackAdminOriginSchema, type DesktopSessionResponse } from 'crabot-client'
+import { writeFileDurable } from 'crabot-shared'
 
 const identity = require('../../scripts/lib/process-identity.cjs')
 const transport = require('../../scripts/lib/local-auth-transport.cjs')
@@ -62,14 +63,15 @@ export class DesktopSessions {
       void this.handshake(socket, peer)
     }, () => { void this.close().catch(() => {}) })
     const discovery = path.join(this.options.dataRoot, 'desktop-session.json')
-    const temporary = discovery + '.tmp-' + randomUUID()
     try {
-      await fs.writeFile(temporary, JSON.stringify({ schema_version: 1, instance_id: runtime.instance_id,
-        generation: runtime.generation, server, socket_address: address, admin_url: this.options.adminUrl }) + '\n', { flag: 'wx', mode: 0o600 })
-      await fs.rename(temporary, discovery)
+      await writeFileDurable(
+        discovery,
+        JSON.stringify({ schema_version: 1, instance_id: runtime.instance_id,
+          generation: runtime.generation, server, socket_address: address, admin_url: this.options.adminUrl }) + '\n',
+        { mode: 0o600 },
+      )
       this.discovery = discovery
     } catch (error) { await this.close(); throw error }
-    finally { await fs.rm(temporary, { force: true }) }
     return true
   }
 

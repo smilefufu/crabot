@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import type { Onboarder, OnboarderBeginResult, OnboarderFinishResult, FriendId, ModuleId } from 'crabot-shared'
+import { writeJsonDurable, type Onboarder, type OnboarderBeginResult, type OnboarderFinishResult, type FriendId, type ModuleId } from 'crabot-shared'
 import type { ChannelManager } from './channel-manager.js'
 import { buildOnboardFinishResponse } from './onboard-finish-response.js'
 interface OnboardingMaster { friend_id: FriendId; display_name: string }
@@ -55,11 +55,7 @@ export class SlackOnboardingSessions {
     if (!(await this.receipt(id))?.completed) onboarder.cancel(id)
   }
   private async save(id: string, value: Receipt): Promise<void> {
-    const file = this.file(id)
-    await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 })
-    const tmp = `${file}.${randomUUID()}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(value), { flag: 'wx', mode: 0o600 })
-    await fs.rename(tmp, file)
+    await writeJsonDurable(this.file(id), value, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
   async finish(owner: string | undefined, id: string, name: string, onboarder: Onboarder, channels: ChannelManager): Promise<unknown> {
     await this.assertOwner(owner, id)

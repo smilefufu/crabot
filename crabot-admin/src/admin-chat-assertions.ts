@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { generateId } from 'crabot-shared'
+import { generateId, writeJsonDurable } from 'crabot-shared'
 
 const AUDIENCE = 'crabot-agent'
 const PURPOSE = 'admin_chat'
@@ -169,10 +169,7 @@ export class AdminChatAssertions {
     const current = this.now().getTime()
     this.consumed[assertionId] = expiresAt
     for (const [id, expiry] of Object.entries(this.consumed)) if (Date.parse(expiry) <= current) delete this.consumed[id]
-    await fs.mkdir(this.dataDir, { recursive: true })
-    const temporary = `${this.filePath}.tmp-${generateId()}`
-    await fs.writeFile(temporary, JSON.stringify(this.consumed), { mode: 0o600 })
-    await fs.rename(temporary, this.filePath)
+    await writeJsonDurable(this.filePath, this.consumed, { spaces: 0, mode: 0o600 })
   }
 
   private async serialize<T>(action: () => Promise<T>): Promise<T> {

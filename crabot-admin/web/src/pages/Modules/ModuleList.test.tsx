@@ -6,9 +6,16 @@ import { ModuleList } from './ModuleList'
 import { legacyArchiveService } from '../../services/legacy-archive'
 import { channelService } from '../../services/channel'
 
+import { api } from '../../services/api'
+
 vi.mock('../../services/legacy-archive')
 vi.mock('../../services/channel')
-vi.mock('../../services/api', () => ({ api: { get: vi.fn().mockResolvedValue({ modules: [] }) } }))
+vi.mock('../../services/api', () => ({
+  api: {
+    get: vi.fn().mockResolvedValue({ modules: [] }),
+    listModules: vi.fn().mockResolvedValue({ modules: [] }),
+  },
+}))
 vi.mock('../../components/Layout/MainLayout', () => ({
   MainLayout: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
@@ -251,6 +258,44 @@ describe('ModuleList (P6-D)', () => {
     expect(await within(region).findByRole('alert')).toHaveTextContent('刷新官方渠道目录失败')
     expect(within(region).getByText('已安装插件均为最新兼容版本')).toBeInTheDocument()
     expect(channelService.checkPluginUpdates).toHaveBeenCalledWith(undefined, { force: true })
+  })
+
+  it('当 /api/modules 返回 storage_warnings 时渲染异常断电存储告警横幅；无告警时不渲染', async () => {
+    vi.mocked(api.listModules).mockResolvedValueOnce({ modules: [] })
+    const { unmount } = render(<MemoryRouter><ModuleList /></MemoryRouter>)
+    await waitFor(() => expect(api.listModules).toHaveBeenCalledTimes(1))
+    expect(screen.queryByText(/检测到存储文件损坏/)).toBeNull()
+    unmount()
+
+    vi.mocked(api.listModules).mockResolvedValueOnce({
+      modules: [
+        { module_id: 'crabot-agent', module_type: 'agent', status: 'running', pid: 4321, port: 19002 },
+      ],
+      storage_warnings: [
+        {
+          module_id: 'crabot-agent',
+          path: 'agent/bg-entities/registry.json',
+          kind: 'corrupt_zero_filled',
+          action: 'quarantined',
+          quarantine_path: 'agent/bg-entities/registry.json.corrupt.20270101T000000Z',
+          recorded_at: '2027-01-01T00:00:00.000Z',
+        },
+        {
+          module_id: 'crabot-admin',
+          path: 'admin/friends.json',
+          kind: 'corrupt_json',
+          action: 'failed_closed',
+          recorded_at: '2027-01-01T00:01:00.000Z',
+        },
+      ],
+    })
+
+    render(<MemoryRouter><ModuleList /></MemoryRouter>)
+    const banner = await screen.findByRole('alert')
+    expect(banner).toHaveTextContent('检测到存储文件损坏')
+    expect(banner).toHaveTextContent('agent/bg-entities/registry.json')
+    expect(banner).toHaveTextContent('agent/bg-entities/registry.json.corrupt.20270101T000000Z')
+    expect(banner).toHaveTextContent('admin/friends.json')
   })
 
 })

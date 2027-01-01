@@ -10,6 +10,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { writeFileDurable } from 'crabot-shared'
 
 export class RuntimeFileSet implements AsyncDisposable {
   private constructor(private readonly dir: string) {}
@@ -24,10 +25,7 @@ export class RuntimeFileSet implements AsyncDisposable {
     try {
       for (const [relative, content] of Object.entries(files)) {
         const target = set.resolve(relative)
-        await fs.mkdir(path.dirname(target), { recursive: true, mode: 0o700 })
-        const tmpPath = `${target}.tmp-${randomUUID()}`
-        await fs.writeFile(tmpPath, content, { mode: 0o600 })
-        await fs.rename(tmpPath, target)
+        await writeFileDurable(target, content, { mode: 0o600, ensureDirMode: 0o700 })
       }
     } catch (error) {
       await set.dispose()

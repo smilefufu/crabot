@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import i18n from '../../i18n'
 import { legacyArchiveService, type LegacyAgentArchiveSummary } from '../../services/legacy-archive'
 import { channelService } from '../../services/channel'
-import { api } from '../../services/api'
+import { api, type StorageCorruptionWarning } from '../../services/api'
 import { MainLayout } from '../../components/Layout/MainLayout'
 import { Card } from '../../components/Common/Card'
 import { Button } from '../../components/Common/Button'
@@ -168,6 +168,7 @@ export const ModuleList: React.FC = () => {
   const [runningModules, setRunningModules] = useState<RunningModule[]>([])
   const [runningLoading, setRunningLoading] = useState(false)
   const [logModal, setLogModal] = useState<{ id: string; content: string } | null>(null)
+  const [storageWarnings, setStorageWarnings] = useState<StorageCorruptionWarning[]>([])
   const mountedRef = useRef(true)
   const updateCheckSeqRef = useRef(0)
 
@@ -181,6 +182,7 @@ export const ModuleList: React.FC = () => {
     try {
       const result = await api.listModules()
       setRunningModules(result.modules)
+      setStorageWarnings(Array.isArray(result.storage_warnings) ? result.storage_warnings : [])
     } catch {
       // 静默失败，不影响主列表
     } finally {
@@ -441,6 +443,47 @@ export const ModuleList: React.FC = () => {
             {runningLoading ? t('modules.running.refreshing') : t('modules.running.refresh')}
           </Button>
         </div>
+        {storageWarnings.length > 0 && (
+          <div
+            role="alert"
+            style={{
+              marginBottom: '1rem',
+              padding: '0.875rem 1rem',
+              borderRadius: '8px',
+              border: '1px solid var(--color-warning, #f59e0b)',
+              background: 'rgba(245, 158, 11, 0.1)',
+              color: 'var(--text-primary)',
+            }}
+          >
+            <div style={{ fontWeight: 600, marginBottom: '0.35rem' }}>
+              {t('modules.running.storageWarningTitle')}
+            </div>
+            <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.875rem' }}>
+              {storageWarnings.map((warning) => (
+                <li key={`${warning.module_id}:${warning.path}:${warning.recorded_at}`} style={{ marginBottom: '0.25rem' }}>
+                  <span>
+                    {warning.action === 'quarantined'
+                      ? t('modules.running.storageWarningQuarantined', {
+                          moduleId: warning.module_id,
+                          path: warning.path,
+                          kind: warning.kind,
+                        })
+                      : t('modules.running.storageWarningFailedClosed', {
+                          moduleId: warning.module_id,
+                          path: warning.path,
+                          kind: warning.kind,
+                        })}
+                  </span>
+                  {warning.quarantine_path && (
+                    <div style={{ color: 'var(--text-secondary)', fontSize: '0.8rem' }}>
+                      {t('modules.running.storageWarningQuarantinePath', { quarantinePath: warning.quarantine_path })}
+                    </div>
+                  )}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div style={{ overflowX: 'auto' }}>
           <table className="table" style={{ width: '100%', borderCollapse: 'collapse' }}>
             <thead>

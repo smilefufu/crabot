@@ -9,9 +9,16 @@ import { finishResourceScope, resourceFailure } from '../tool-resource-scope.js'
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { isAgentBuiltinShellDomain, sha256CanonicalJson, type AgentBuiltinShellRequest, type AgentBuiltinShellResult,
-  type WorkerProcessIdentity } from 'crabot-shared'
-import { renameWithRetry } from '../../core/atomic-file.js'
+import {
+  isAgentBuiltinShellDomain,
+  readJsonDurable,
+  sha256CanonicalJson,
+  writeJsonDurable,
+  type AgentBuiltinShellRequest,
+  type AgentBuiltinShellResult,
+  type DurableReadCorruptionEvent,
+  type WorkerProcessIdentity,
+} from 'crabot-shared'
 import { captureHeadlessNativeProcesses } from '../../workers/headless-native-processes.js'
 import { ExecutionAdmissions } from '../../core/execution-admissions.js'
 import { getBgEntitiesRegistryPath } from '../../core/data-paths'
@@ -87,6 +94,17 @@ interface ShellProcessBinding {
   removed: boolean
 }
 
+function isValidRegistryFile(value: unknown): value is RegistryFile {
+  return Boolean(
+    value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && (value as RegistryFile).entities
+    && typeof (value as RegistryFile).entities === 'object'
+    && !Array.isArray((value as RegistryFile).entities),
+  )
+}
+
 function indexByWorkerId(file: RegistryFile): Map<string, BgEntityRecord[]> {
   const byWorkerId = new Map<string, BgEntityRecord[]>()
   for (const record of Object.values(file.entities)) {
@@ -111,9 +129,14 @@ export class BgEntityRegistry {
   private readonly managedShells = new Map<string, () => Promise<boolean>>()
   /** 按文件版本校验的解析快照；读与写都经 mutex 串行，rename 时进程内不存在读句柄。 */
   private cache?: { version: string; file: RegistryFile; byWorkerId: Map<string, BgEntityRecord[]> }
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(private readonly registryPath: string = getBgEntitiesRegistryPath(),
     private readonly resolveManagedShellRpc?: () => ManagedBuiltinShellRpc | undefined) {}
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
 
   // -------------------------------------------------------------------------
   // Public API
@@ -732,8 +755,15 @@ export class BgEntityRegistry {
     if (this.cache?.version === version) return this.cache.file
     this.cache = undefined
 
-    const raw = await fs.readFile(this.registryPath, 'utf8')
-    const file = JSON.parse(raw) as RegistryFile
+    const file = await readJsonDurable<RegistryFile>(this.registryPath, {
+      onCorrupt: 'quarantine',
+      validate: isValidRegistryFile,
+      onWarning: this.onWarning,
+    })
+    if (!file) {
+      this.cache = undefined
+      return { entities: {} }
+    }
     // 读取期间文件被替换则不发布缓存；本次仍按已读内容返回，与既有严格读取一致。
     this.cache = (await this.registryFileVersion()) === version
       ? { version, file, byWorkerId: indexByWorkerId(file) }
@@ -748,23 +778,16 @@ export class BgEntityRegistry {
         const raw = await fs.readFile(this.registryPath, 'utf8')
         return JSON.parse(raw) as RegistryFile
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { entities: {} }
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          return { entities: {} }
+        }
         throw error
       }
     })
   }
 
   private async writeAtomic(file: RegistryFile): Promise<void> {
-    await fs.mkdir(path.dirname(this.registryPath), { recursive: true })
-
-    const tmp = `${this.registryPath}.tmp.${process.pid}.${Date.now()}`
-    try {
-      await fs.writeFile(tmp, JSON.stringify(file, null, 2), 'utf8')
-      await renameWithRetry(tmp, this.registryPath)
-    } catch (error) {
-      await fs.rm(tmp, { force: true }).catch(() => undefined)
-      throw error
-    }
+    await writeJsonDurable(this.registryPath, file, { spaces: 2 })
     this.cache = undefined
   }
 

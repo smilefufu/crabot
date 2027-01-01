@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
+import { writeFileDurable } from 'crabot-shared'
 import type { IncarnationId } from '../types.js'
 
 const HANDOFF_SUMMARY_MAX_CHARS = 8_000
@@ -37,15 +38,7 @@ function packagePath(workersDir: string, workerId: string, packageId: string): s
 }
 
 async function writeAtomic(path: string, contents: string): Promise<void> {
-  const tmp = join(dirname(path), `.${randomUUID()}.tmp`)
-  await fs.mkdir(dirname(path), { recursive: true })
-  try {
-    await fs.writeFile(tmp, contents, { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(tmp, path)
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(path, contents, { encoding: 'utf8', mode: 0o600 })
 }
 
 export async function writeHandoffPackage(params: {

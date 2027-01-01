@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { canonicalizeJson, sha256CanonicalJson } from 'crabot-shared'
+import { canonicalizeJson, sha256CanonicalJson, writeJsonDurable } from 'crabot-shared'
 import type { WorkspaceManager } from './harness/workspace-manager.js'
 import { isManagerKey, type LedgerStore } from './harness/ledger-store.js'
 import type { LedgerWorker, ManagerKey, TaskPriority, TaskStatus } from './harness/ledger-types.js'
@@ -494,10 +494,7 @@ async function assertDirectory(path: string): Promise<void> {
 }
 
 async function writeAtomic(path: string, value: unknown): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true })
-  const temp = join(dirname(path), `.tmp-${randomUUID()}.json`)
-  await fs.writeFile(temp, JSON.stringify(value, null, 2), 'utf8')
-  await fs.rename(temp, path)
+  await writeJsonDurable(path, value, { spaces: 2 })
 }
 
 function optionalIso(value: unknown, label: string): string | undefined {

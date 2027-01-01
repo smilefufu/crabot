@@ -14,6 +14,7 @@
 import { promises as fs } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
+import { writeJsonDurable } from 'crabot-shared'
 
 export type ChatDeliveryJournalState = 'prepared' | 'committing' | 'committed' | 'rolled_back'
 
@@ -45,10 +46,7 @@ export interface ChatDeliveryJournalRecord {
 }
 
 async function writeJsonAtomic(path: string, data: unknown): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
-  await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), { mode: 0o600 })
-  await fs.rename(tmpPath, path)
+  await writeJsonDurable(path, data, { spaces: 2, mode: 0o600, ensureDirMode: 0o700 })
 }
 
 export class ChatDeliveryJournalStore {

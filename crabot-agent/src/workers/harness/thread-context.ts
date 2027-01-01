@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { AsyncMutex } from '../async-mutex.js'
+import { writeFileDurable } from 'crabot-shared'
 import type { WorkerImplId } from '../types.js'
 import type { ExecutableIncarnation, LedgerWorker } from './ledger-types.js'
 
@@ -125,16 +126,7 @@ function isCursorRecord(raw: unknown): raw is WorkerThreadCursor {
 }
 
 async function writeAtomicText(filePath: string, content: string): Promise<void> {
-  const dir = dirname(filePath)
-  const tmp = join(dir, `.${randomUUID()}.tmp`)
-  await fs.mkdir(dir, { recursive: true })
-  try {
-    await fs.writeFile(tmp, content, { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(tmp, filePath)
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(filePath, content, { encoding: 'utf8', mode: 0o600 })
 }
 
 async function pathExists(filePath: string): Promise<boolean> {

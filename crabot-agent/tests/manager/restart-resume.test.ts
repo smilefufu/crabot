@@ -67,7 +67,7 @@ describe('Manager restart continuation', () => {
     await vi.waitFor(async () => {
       checkpoint = await store.loadCheckpoint(KEY)
       expect(checkpoint && predicate(checkpoint)).toBe(true)
-    })
+    }, { timeout: 5_000 })
     return checkpoint!
   }
 
@@ -264,7 +264,9 @@ describe('Manager restart continuation', () => {
     if (kind === 'queued-schedule') expect(requests.join('\n')).toContain('QUEUED_NEW_WAKE')
     if (kind === 'daily-human') expect(requests[0]).not.toContain('PRESERVE_NEW_WAKE')
     expect(write).toHaveBeenCalledOnce()
-    expect(await store.loadCheckpoint(KEY)).toBeUndefined()
+    await vi.waitFor(async () => {
+      expect(await store.loadCheckpoint(KEY)).toBeUndefined()
+    }, { timeout: 5_000 })
   })
 
   it('restores a group with many image references as one image without rewriting durable history', async () => {

@@ -12,6 +12,7 @@
 
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { writeJsonDurable } from 'crabot-shared'
 import type {
   WorkerImplId,
   WorkerImplementationConfig,
@@ -214,9 +215,6 @@ export class WorkerImplementationStore {
   }
 
   private async persist(config: WorkerImplementationConfig): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${this.filePath}.tmp-${crypto.randomUUID()}`
-    await fs.writeFile(tmpPath, JSON.stringify(config, null, 2), { mode: 0o600 })
-    await fs.rename(tmpPath, this.filePath)
+    await writeJsonDurable(this.filePath, config, { spaces: 2, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

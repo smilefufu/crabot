@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, openSync } from 'node:fs'
+import { existsSync, readFileSync, mkdirSync, openSync } from 'node:fs'
 import { join } from 'node:path'
+import { writeJsonDurableSync } from 'crabot-shared'
 import type { UpgradeStatus, VersionState } from './types.js'
 
 export const DESKTOP_UPGRADE_REASON = '请在 Crabot 桌面应用中检查与安装更新。'
@@ -37,13 +38,12 @@ export function canUpgrade(state: VersionState): { ok: boolean; reason?: string 
  * 2. 快速双击在 ui-upgrade.mjs 写 status 前并发 spawn 第二个升级进程。
  */
 export function writeUpgradeStarting(dataDir: string, fromVersion?: string | null): void {
-  mkdirSync(dataDir, { recursive: true })
   const status: UpgradeStatus = {
     phase: 'upgrading',
     started_at: new Date().toISOString(),
     from_version: fromVersion ?? undefined,
   }
-  writeFileSync(join(dataDir, 'upgrade-status.json'), JSON.stringify(status, null, 2))
+  writeJsonDurableSync(join(dataDir, 'upgrade-status.json'), status, { spaces: 2 })
 }
 
 /**

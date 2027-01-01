@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
+import { writeJsonDurable } from 'crabot-shared'
 
 interface ReceiptFile<T> {
   version: 1
@@ -81,13 +82,5 @@ export async function readReceiptFile<T>(path: string): Promise<T[]> {
 }
 
 export async function writeReceiptFile<T>(path: string, receipts: T[]): Promise<void> {
-  await fs.mkdir(dirname(path), { recursive: true })
-  const tmpPath = join(dirname(path), `.${randomUUID()}.tmp.json`)
-  try {
-    await fs.writeFile(tmpPath, JSON.stringify({ version: 1, receipts }, null, 2), 'utf8')
-    await fs.rename(tmpPath, path)
-  } catch (error) {
-    await fs.unlink(tmpPath).catch(() => undefined)
-    throw error
-  }
+  await writeJsonDurable(path, { version: 1, receipts }, { spaces: 2 })
 }

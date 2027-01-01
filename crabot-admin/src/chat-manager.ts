@@ -7,7 +7,7 @@ import path from 'node:path'
 import { IncomingMessage } from 'node:http'
 import { Socket } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
-import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, type RpcClient, type TaskId,
+import { generateId, generateTimestamp, RpcError, sha256CanonicalJson, writeFileDurable, writeJsonDurable, type RpcClient, type TaskId,
   EXECUTION_PROTECTION_UNAVAILABLE, EXECUTION_PROTECTION_RETRY_MESSAGE, isExecutionProtectionUnavailable } from 'crabot-shared'
 import { createHash } from 'node:crypto'
 import { ChatClientMessageSchema } from 'crabot-client'
@@ -152,9 +152,7 @@ export class ChatManager {
    * 原子写入文件：先写临时文件，再 rename（避免进程被杀时文件损坏）
    */
   private async atomicWriteFile(filePath: string, content: string): Promise<void> {
-    const tempPath = `${filePath}.tmp`
-    await fs.writeFile(tempPath, content, 'utf-8')
-    await fs.rename(tempPath, filePath)
+    await writeFileDurable(filePath, content, { encoding: 'utf-8' })
   }
 
   async saveData(): Promise<void> {
@@ -347,10 +345,7 @@ export class ChatManager {
 
   private async writeInboundJournal(record: InboundDispatchJournalRecord): Promise<void> {
     const filePath = this.inboundJournalPath(record.request_id)
-    await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${filePath}.tmp-${generateId()}`
-    await fs.writeFile(tmpPath, JSON.stringify(record), { mode: 0o600 })
-    await fs.rename(tmpPath, filePath)
+    await writeJsonDurable(filePath, record, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 
   /**

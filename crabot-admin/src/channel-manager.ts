@@ -4,6 +4,7 @@
  * 负责 Channel 实现（Implementation）、实例（Instance）和配置（Config）的管理
  */
 
+import crypto from 'node:crypto'
 import fs from 'fs/promises'
 import fsSync from 'fs'
 import path from 'path'
@@ -11,7 +12,7 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import yaml from 'js-yaml'
 import semver from 'semver'
-import { generateTimestamp, RpcError, RpcCallError, type RpcClient, type SupportedLocale, validateInstanceId, voiceSetupStatus, type VoiceSetupMetadata } from 'crabot-shared'
+import { generateTimestamp, readJsonDurable, renameWithRetry, RpcError, RpcCallError, writeFileDurable, type DurableReadCorruptionEvent, type RpcClient, type SupportedLocale, validateInstanceId, voiceSetupStatus, type VoiceSetupMetadata } from 'crabot-shared'
 import type {
   ChannelImplementation,
   ChannelPluginCatalogEntry,
@@ -117,6 +118,12 @@ export class ChannelManager {
     this.catalogRefreshCooldownMs = options.catalogRefreshCooldownMs ?? DEFAULT_CATALOG_REFRESH_COOLDOWN_MS
     this.updateCheckCooldownMs = options.updateCheckCooldownMs ?? DEFAULT_UPDATE_CHECK_COOLDOWN_MS
     this.now = options.now ?? (() => Date.now())
+  }
+
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   async initialize(): Promise<void> {
@@ -1271,27 +1278,33 @@ export class ChannelManager {
   }
 
   private async loadImplementations(): Promise<void> {
-    try {
-      const data = await fs.readFile(this.implementationsFilePath, 'utf-8')
-      const items = JSON.parse(data) as ChannelImplementation[]
+    const items = await readJsonDurable<ChannelImplementation[]>(this.implementationsFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: Array.isArray,
+    })
+    if (items) {
       for (const item of items) {
         this.implementations.set(item.id, item)
       }
       console.log(`[ChannelManager] Loaded ${this.implementations.size} implementations`)
-    } catch {
+    } else {
       console.log('[ChannelManager] No existing implementations data')
     }
   }
 
   private async loadInstances(): Promise<void> {
-    try {
-      const data = await fs.readFile(this.instancesFilePath, 'utf-8')
-      const items = JSON.parse(data) as ChannelInstance[]
+    const items = await readJsonDurable<ChannelInstance[]>(this.instancesFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: Array.isArray,
+    })
+    if (items) {
       for (const item of items) {
         this.instances.set(item.id, item)
       }
       console.log(`[ChannelManager] Loaded ${this.instances.size} instances`)
-    } catch {
+    } else {
       console.log('[ChannelManager] No existing instances data')
     }
     for (const instance of this.instances.values()) if (instance.implementation_id === 'channel-voice') {
@@ -1307,26 +1320,33 @@ export class ChannelManager {
    * 原子写入文件：先写临时文件，再 rename（避免进程被杀时文件损坏）
    */
   private async atomicWriteFile(filePath: string, content: string, mode?: number): Promise<void> {
-    const tempPath = `${filePath}.tmp`
-    try {
-      if (mode === 0o600 && process.platform === 'win32') {
-        // Establish the ACL on an empty temporary file before writing Slack credentials.
-        await fs.writeFile(tempPath, '', { mode })
-        const execute = promisify(execFile)
-        const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT
-        if (!systemRoot) throw new Error('Cannot locate native Windows ACL tools')
-        const system32 = path.join(systemRoot, 'System32')
-        const { stdout } = await execute(path.join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true, timeout: 5000 })
-        const sid = stdout.match(/S-1-5-[0-9-]+/)?.[0]
-        if (!sid) throw new Error('Cannot establish private Slack credential permissions')
-        await execute(path.join(system32, 'icacls.exe'), [tempPath, '/reset'], { windowsHide: true, timeout: 5000 })
-        await execute(path.join(system32, 'icacls.exe'), [tempPath, '/inheritance:r', '/grant:r', `*${sid}:F`], { windowsHide: true, timeout: 5000 })
-      }
-      await fs.writeFile(tempPath, content, { encoding: 'utf-8', mode })
-      if (mode !== undefined) await fs.chmod(tempPath, mode)
-      await fs.rename(tempPath, filePath)
+    if (mode !== 0o600 || process.platform !== 'win32') {
+      await writeFileDurable(filePath, content, { ...(mode !== undefined ? { mode } : {}) })
+      return
     }
-    finally { await fs.rm(tempPath, { force: true }) }
+    const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`
+    try {
+      // Establish the ACL on an empty temporary file before writing Slack credentials.
+      await fs.writeFile(tempPath, '', { mode })
+      const execute = promisify(execFile)
+      const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT
+      if (!systemRoot) throw new Error('Cannot locate native Windows ACL tools')
+      const system32 = path.join(systemRoot, 'System32')
+      const { stdout } = await execute(path.join(system32, 'whoami.exe'), ['/user', '/fo', 'csv', '/nh'], { windowsHide: true, timeout: 5000 })
+      const sid = stdout.match(/S-1-5-[0-9-]+/)?.[0]
+      if (!sid) throw new Error('Cannot establish private Slack credential permissions')
+      await execute(path.join(system32, 'icacls.exe'), [tempPath, '/reset'], { windowsHide: true, timeout: 5000 })
+      await execute(path.join(system32, 'icacls.exe'), [tempPath, '/inheritance:r', '/grant:r', `*${sid}:F`], { windowsHide: true, timeout: 5000 })
+      const handle = await fs.open(tempPath, 'r+')
+      try {
+        await handle.writeFile(content, 'utf-8')
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+      await renameWithRetry(tempPath, filePath)
+    }
+    finally { await fs.rm(tempPath, { force: true }).catch(() => {}) }
   }
 
   private async saveImplementations(): Promise<void> {

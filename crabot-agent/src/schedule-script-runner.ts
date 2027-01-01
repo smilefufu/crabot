@@ -2,7 +2,7 @@ import { execFile, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, type AgentScheduleScriptDomain, type AgentScheduleScriptOutcome,
+import { isAgentScheduleScriptDomain, isAgentScheduleScriptOutcome, syncDirectory, writeFileDurable, type AgentScheduleScriptDomain, type AgentScheduleScriptOutcome,
   type AgentScheduleScriptRequest, type AgentScheduleScriptResult } from 'crabot-shared'
 
 import { buildChildEnv } from './core/runtime-env.js'
@@ -679,14 +679,9 @@ export class ScheduleScriptRunner {
         try { await file.writeFile(body); await file.sync() } finally { await file.close() }
         await fs.link(temporary, target)
         await fs.unlink(temporary)
-        if (process.platform !== 'win32') {
-          const directory = await fs.open(this.deps.markerDir, 'r')
-          try { await directory.sync() } finally { await directory.close() }
-        }
+        await syncDirectory(this.deps.markerDir)
       } else {
-        await fs.writeFile(temporary, body, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-        await fs.rename(temporary, target)
-        await fs.chmod(target, 0o600)
+        await writeFileDurable(target, body, { encoding: 'utf8', mode: 0o600, ensureDirMode: 0o700 })
       }
     } catch (error) {
       await fs.unlink(temporary).catch(() => {})

@@ -3,6 +3,7 @@ import { promises as fs, type Dirent } from 'fs'
 import { dirname, join } from 'path'
 
 import { AsyncMutex } from '../async-mutex.js'
+import { durableRename, writeFileDurable } from 'crabot-shared'
 import type { WorkspaceInstructionSnapshot } from '../types.js'
 
 export type { WorkspaceInstructionSnapshot } from '../types.js'
@@ -40,15 +41,7 @@ function mutexFor(workspaceRoot: string): AsyncMutex {
 }
 
 async function writeAtomic(path: string, contents: string): Promise<void> {
-  const tmp = join(dirname(path), `.${randomUUID()}.tmp`)
-  await fs.mkdir(dirname(path), { recursive: true })
-  try {
-    await fs.writeFile(tmp, contents, { encoding: 'utf-8', mode: 0o600 })
-    await fs.rename(tmp, path)
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(path, contents, { encoding: 'utf-8', mode: 0o600 })
 }
 
 async function inspectInstructionEntry(path: string, name: string): Promise<InstructionEntry> {
@@ -155,11 +148,11 @@ async function migrateLegacyClaudeBridge(workspaceRoot: string, authorize?: (fil
   const claudePath = join(workspaceRoot, 'CLAUDE.md')
   const backup = join(workspaceRoot, `.CLAUDE.md.crabot-migrate-${randomUUID()}`)
   if (authorize) { await authorize(claudePath, true); await authorize(backup, true) }
-  await fs.rename(claudePath, backup)
+  await durableRename(claudePath, backup)
   try {
     await createRelativeLink('AGENTS.md', claudePath, authorize)
   } catch (error) {
-    await fs.rename(backup, claudePath)
+    await durableRename(backup, claudePath)
     throw error
   }
   await fs.rm(backup)

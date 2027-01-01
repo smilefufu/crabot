@@ -1,5 +1,5 @@
 import { randomUUID } from 'crypto'
-import { canonicalizeJson, isStoragePermission } from 'crabot-shared'
+import { canonicalizeJson, isStoragePermission, writeJsonDurable } from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex.js'
 import { assertConversationRequestBinding } from './request-binding.js'
 import type { ConversationRequestBinding } from '../../manager/conversation-request.js'
@@ -150,20 +150,15 @@ export class WorkerContextStore {
     if (!mutex) { mutex = new AsyncMutex(); this.locks.set(workerId, mutex) }
     const captured = structuredClone(context)
     return mutex.run(async () => {
-      const path = this.pathFor(workerId), dir = join(this.workersDir, workerId)
-      const tmpPath = join(dir, `.${CONTEXT_FILE}.tmp-${randomUUID()}`)
+      const path = this.pathFor(workerId)
       const normalized = normalizeContextForWrite(captured, path), previous = await this.read(workerId)
       if (previous?.request && canonicalizeJson(previous.request) !== canonicalizeJson(normalized.request ?? null)) throw new Error('Worker request binding is immutable')
       if (previous && !previous.request && normalized.request) throw new Error('Cannot attach request authority to a historical Worker context')
-      await fs.mkdir(dir, { recursive: true })
-      try {
-        await fs.writeFile(tmpPath, JSON.stringify(normalized), normalized.request ? { encoding: 'utf8', mode: 0o600 } : 'utf-8')
-        await fs.rename(tmpPath, path)
-        return normalized
-      } catch (err) {
-        await fs.rm(tmpPath, { force: true }).catch(() => undefined)
-        throw err
-      }
+      await writeJsonDurable(path, normalized, {
+        spaces: 0,
+        ...(normalized.request ? { mode: 0o600 } : {}),
+      })
+      return normalized
     })
   }
 
