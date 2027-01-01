@@ -130,10 +130,19 @@ describe('PortAllocator persistence during startup', () => {
     const writing = new Promise<void>(resolve => { entered = resolve })
     const held = new Promise<void>(resolve => { release = resolve })
     const completed = new Promise<void>(resolve => { finish = resolve })
-    vi.spyOn(fs, 'writeFile').mockImplementation(async (target, content) => {
-      writeFileSync(target as string, '[')
-      entered(); await held
-      writeFileSync(target as string, content as string); finish()
+    const origOpen = fs.open.bind(fs)
+    vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+      const handle = await origOpen(target, flags as any, mode)
+      if (!String(target).endsWith('.tmp')) return handle
+      const origWrite = handle.writeFile.bind(handle)
+      handle.writeFile = async (content: any, ...rest: any[]) => {
+        await origWrite('[', ...rest)
+        entered(); await held
+        await handle.truncate(0)
+        await handle.write(String(content), 0, 'utf8')
+        finish()
+      }
+      return handle
     })
     allocator.allocate('crabot-agent')
     await writing
@@ -156,9 +165,16 @@ describe('PortAllocator persistence during startup', () => {
     const held = new Promise<void>(resolve => { release = resolve })
     vi.spyOn(fs, 'mkdir').mockResolvedValue(undefined)
     let writes = 0
-    vi.spyOn(fs, 'writeFile').mockImplementation(async (target, content) => {
-      if (++writes === 1) { entered(); await held }
-      writeFileSync(target as string, content as string)
+    const origOpen = fs.open.bind(fs)
+    vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+      const handle = await origOpen(target, flags as any, mode)
+      if (!String(target).endsWith('.tmp')) return handle
+      const origWrite = handle.writeFile.bind(handle)
+      handle.writeFile = async (content: any, ...rest: any[]) => {
+        if (++writes === 1) { entered(); await held }
+        return origWrite(content, ...rest)
+      }
+      return handle
     })
     allocator.allocate('admin-web'); await writing
     allocator.allocate('crabot-agent')
@@ -194,8 +210,17 @@ describe('PortAllocator persistence during startup', () => {
     let entered!: () => void, release!: () => void
     const writing = new Promise<void>(resolve => { entered = resolve })
     const held = new Promise<void>(resolve => { release = resolve })
-    const write = fs.writeFile.bind(fs)
-    vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => { entered(); await held; return write(...args) })
+    const origOpen = fs.open.bind(fs)
+    vi.spyOn(fs, 'open').mockImplementation(async (target, flags, mode) => {
+      const handle = await origOpen(target, flags as any, mode)
+      if (!String(target).endsWith('.tmp')) return handle
+      const origWrite = handle.writeFile.bind(handle)
+      handle.writeFile = async (...args: any[]) => {
+        entered(); await held
+        return (origWrite as (...a: any[]) => Promise<void>)(...args)
+      }
+      return handle
+    })
     mm.portAllocator.allocate('admin-web'); await writing
     let stopped = false
     const stop = mm.stop().then(() => { stopped = true })

@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { AsyncMutex } from '../workers/async-mutex.js'
+import { writeFileDurable } from 'crabot-shared'
 import type { ManagerKey } from '../workers/harness/ledger-types.js'
 
 export type PersistedPrincipalBinding = {
@@ -104,11 +105,8 @@ export class PrincipalBindingStore {
   }
 
   private async write(): Promise<void> {
-    await fs.mkdir(dirname(this.filePath), { recursive: true })
     const contents = JSON.stringify({ bindings: [...this.bindings.values()] }, null, 2)
-    const temporary = join(dirname(this.filePath), `.tmp-${randomUUID()}.json`)
-    await fs.writeFile(temporary, contents, { mode: 0o600 })
-    await fs.rename(temporary, this.filePath)
+    await writeFileDurable(this.filePath, contents, { mode: 0o600 })
   }
 }
 

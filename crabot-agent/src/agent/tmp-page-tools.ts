@@ -6,6 +6,7 @@ import net from 'node:net'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import type { ToolCallResult, ToolDefinition } from '../engine/types.js'
+import { writeFileDurable } from 'crabot-shared'
 import { byteLength, truncateUtf8 } from '../engine/byte-cap.js'
 import { buildChildEnv } from '../core/runtime-env.js'
 import { assertHostExecutionAllowed } from '../engine/execution-protection.js'
@@ -95,9 +96,7 @@ function pageUrl(base: string, pageId: string): string {
 }
 
 async function writeAtomic(filePath: string, content: string): Promise<void> {
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(tmpPath, content, 'utf8')
-  await rename(tmpPath, filePath)
+  await writeFileDurable(filePath, content, { encoding: 'utf8' })
 }
 
 async function readMeta(dir: string): Promise<TmpPageMeta | undefined> {

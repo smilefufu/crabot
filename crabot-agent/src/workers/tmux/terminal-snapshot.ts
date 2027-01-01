@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
 import * as fs from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
+import { writeFileDurable } from 'crabot-shared'
 
 export interface FinalTerminalSnapshot {
   text: string
@@ -27,22 +27,11 @@ export async function writeFinalTerminalSnapshot(
 ): Promise<FinalTerminalSnapshot | undefined> {
   const normalized = normalizeTerminalText(text)
   if (!normalized) return undefined
-  await fs.mkdir(dir, { recursive: true })
   const target = terminalSnapshotPath(dir, seq)
-  const temporary = join(dir, `.${basename(target)}.${randomUUID()}.tmp`)
-  const handle = await fs.open(temporary, 'wx', 0o600)
-  try {
-    await handle.writeFile(JSON.stringify({ text: normalized, captured_at: capturedAt }) + '\n', 'utf-8')
-    await handle.sync()
-  } finally {
-    await handle.close()
-  }
-  try {
-    await fs.rename(temporary, target)
-  } catch (error) {
-    await fs.rm(temporary, { force: true }).catch(() => {})
-    throw error
-  }
+  await writeFileDurable(target, JSON.stringify({ text: normalized, captured_at: capturedAt }) + '\n', {
+    encoding: 'utf-8',
+    mode: 0o600,
+  })
   return { text: normalized, captured_at: capturedAt }
 }
 

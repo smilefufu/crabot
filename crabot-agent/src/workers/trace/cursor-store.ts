@@ -11,7 +11,12 @@ import { promises as fs } from 'fs'
 import { join } from 'path'
 import { createHash, randomBytes } from 'crypto'
 import type { WorkerImplId } from '../types.js'
-import { RpcError } from 'crabot-shared'
+import {
+  readJsonDurable,
+  RpcError,
+  writeJsonDurable,
+  type DurableReadCorruptionEvent,
+} from 'crabot-shared'
 
 export const TRACE_CURSOR_FORMAT_VERSION = 1
 
@@ -97,8 +102,13 @@ export class TraceCursorStore {
   private readonly records = new Map<string, TraceCursorRecord>()
   private loaded = false
   private writeTail: Promise<void> = Promise.resolve()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(private readonly dir: string) {}
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
 
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return
@@ -113,20 +123,27 @@ export class TraceCursorStore {
     for (const entry of entries) {
       if (!entry.endsWith('.json')) continue
       try {
-        const raw = JSON.parse(await fs.readFile(join(this.dir, entry), 'utf-8')) as TraceCursorRecord
-        if (raw.format_version !== TRACE_CURSOR_FORMAT_VERSION || typeof raw.token !== 'string') continue
-        this.records.set(raw.token, raw)
+        const raw = await readJsonDurable<TraceCursorRecord>(join(this.dir, entry), {
+          onCorrupt: 'quarantine',
+          validate: (value): value is TraceCursorRecord =>
+            Boolean(
+              value
+              && typeof value === 'object'
+              && !Array.isArray(value)
+              && (value as TraceCursorRecord).format_version === TRACE_CURSOR_FORMAT_VERSION
+              && typeof (value as TraceCursorRecord).token === 'string',
+            ),
+          onWarning: this.onWarning,
+        })
+        if (raw) this.records.set(raw.token, raw)
       } catch { /* 坏 record 隔离跳过 */ }
     }
   }
 
   private persist(record: TraceCursorRecord): Promise<void> {
     const write = this.writeTail.then(async () => {
-      await fs.mkdir(this.dir, { recursive: true, mode: 0o700 })
       const finalPath = join(this.dir, `${record.token}.json`)
-      const tmpPath = `${finalPath}.tmp-${randomBytes(6).toString('hex')}`
-      await fs.writeFile(tmpPath, JSON.stringify(record), { mode: 0o600 })
-      await fs.rename(tmpPath, finalPath)
+      await writeJsonDurable(finalPath, record, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
     })
     this.writeTail = write.catch((error) => {
       console.warn('[TraceCursorStore] persist failed:', error instanceof Error ? error.message : String(error))

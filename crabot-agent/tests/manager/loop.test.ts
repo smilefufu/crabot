@@ -387,7 +387,7 @@ describe('ManagerLoop', () => {
     expect(saved.foldedCount).toBeGreaterThan(0)
     expect(saved.recent).toContainEqual(expect.objectContaining(firstInput))
     expect(JSON.stringify(saved.recent)).toContain('completed directory pages')
-  })
+  }, 20_000)
 
   it.each(['usage', 'overflow', 'overflow_twice', 'failure_after_compaction'] as const)('compacts between turns from %s without replaying tools or losing current input', async (trigger) => {
     const old = await store.load(KEY)

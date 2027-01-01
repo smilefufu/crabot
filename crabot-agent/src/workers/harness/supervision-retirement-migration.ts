@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { writeFileDurable } from 'crabot-shared'
 import { ATOMIC_TEMP_FILE } from './ledger-store.js'
 
 const MIGRATION_NAME = 'worker-supervision-retirement-v1'
@@ -94,15 +95,7 @@ function withoutSupervision(ledger: LegacyLedger): LegacyLedger {
 }
 
 async function writeAtomic(file: string, contents: string): Promise<void> {
-  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
-  await fs.writeFile(temporary, contents, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-  try {
-    await fs.rename(temporary, file)
-    await fs.chmod(file, 0o600)
-  } catch (error) {
-    await fs.unlink(temporary).catch(() => {})
-    throw error
-  }
+  await writeFileDurable(file, contents, { encoding: 'utf8', mode: 0o600 })
 }
 
 async function writeOnceOrVerify(file: string, contents: string): Promise<void> {

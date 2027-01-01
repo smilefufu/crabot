@@ -11,7 +11,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { generateId } from 'crabot-shared'
+import { generateId, writeJsonDurable } from 'crabot-shared'
 
 const AUDIENCE = 'crabot-agent'
 const PURPOSE = 'worker_operation'
@@ -170,9 +170,6 @@ export class WorkerOperationAssertions {
   }
 
   private async persistConsumed(): Promise<void> {
-    await fs.mkdir(path.dirname(this.consumedPath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${this.consumedPath}.tmp-${process.pid}`
-    await fs.writeFile(tmpPath, JSON.stringify(Object.fromEntries(this.consumed!)), { mode: 0o600 })
-    await fs.rename(tmpPath, this.consumedPath)
+    await writeJsonDurable(this.consumedPath, Object.fromEntries(this.consumed!), { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

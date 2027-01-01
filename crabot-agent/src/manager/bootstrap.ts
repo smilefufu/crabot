@@ -353,6 +353,7 @@ export interface BootstrapDeps {
    * 而那是 agent 的东西,不是 manager 栈的。这里只交出口子。
    */
   readonly reportEpisodeFailure?: EpisodeFailureReporter
+  readonly onStorageWarning?: (event: import('crabot-shared').DurableReadCorruptionEvent) => void
 }
 
 /**
@@ -425,6 +426,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   const builtinDataDir = adapterDataDir('builtin')
 
   const ledger = new LedgerStore(join(agentDir, 'worker-ledgers'))
+  if (deps.onStorageWarning) ledger.setStorageWarningHandler(deps.onStorageWarning)
   const principalBindings = new PrincipalBindingStore(join(agentDir, 'manager-principal-bindings.json'))
   const workspaces = new WorkspaceManager(resolveWorkspacesRoot(deps.dataRoot), deps.dataRoot)
   const workersDir = join(agentDir, 'workers')
@@ -696,7 +698,10 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   }
 
   // --- step 2:把空壳 Map 交给 harness ---
-  const harness = new WorkerHarness(harnessDeps)
+  const harness = new WorkerHarness({
+    ...harnessDeps,
+    ...(deps.onStorageWarning ? { onStorageWarning: deps.onStorageWarning } : {}),
+  })
   const readOriginalNativeHistory = async (handle: IncarnationHandle) => {
     const original = await harness.readOriginalNativeHistory(handle)
     return original && { ...original, connectionHome: join(agentDir, 'worker-impls', 'runtime', handle.worker_id) }
@@ -746,7 +751,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
   const principals = new ManagerPrincipalStore(deps.principalResolver, principalBindings, () => new Date(deps.now()))
 
   const managersDir = join(agentDir, 'managers')
-  const sessionStore = new ManagerSessionStore(managersDir)
+  const sessionStore = new ManagerSessionStore(managersDir, { onWarning: deps.onStorageWarning })
   const trustedHumanInputs = new TrustedHumanInputStore(managersDir, {
     now: deps.now,
     resolveSender: async (channelId, platformUserId) => {
@@ -799,6 +804,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
     registry?.onWorkboardChanged(key)
     scheduleCandidates(key)
   })
+  if (deps.onStorageWarning) workboardStore.setStorageWarningHandler(deps.onStorageWarning)
   reconcileContinuationCandidatesForWorker = (workerId) => {
     void (async () => {
       const found = await ledger.findWorker(workerId)

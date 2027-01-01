@@ -2,7 +2,14 @@ import { promises as fs, type BigIntStats } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
 import { isDeepStrictEqual } from 'node:util'
-import { canonicalizeJson, sha256CanonicalJson } from 'crabot-shared'
+import {
+  canonicalizeJson,
+  renameWithRetry,
+  sha256CanonicalJson,
+  writeJsonDurable,
+  type DurableReadCorruptionEvent,
+  type StorageCorruptionKind,
+} from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex'
 import { assertConversationRequestBinding } from './request-binding.js'
 import type { Incarnation, LedgerWorker, LegacyArchivedIncarnation, ManagerKey, WorkerLedger, RequestAwareWorkerLedgerFile } from './ledger-types'
@@ -53,16 +60,27 @@ export function filenameToManagerKey(filename: string): ManagerKey | undefined {
 }
 
 async function writeJsonAtomic(path: string, data: unknown, privateFile = false, confirmPublication = false): Promise<void> {
+  if (!confirmPublication) {
+    await writeJsonDurable(path, data, {
+      spaces: 2,
+      ...(privateFile ? { mode: 0o600 } : {}),
+    })
+    return
+  }
   const tmpPath = join(dirname(path), `.tmp-${randomUUID()}${FILE_SUFFIX}`)
-  const directory = confirmPublication && process.platform !== 'win32' ? await fs.open(dirname(path), 'r') : undefined
+  const directory = process.platform !== 'win32' ? await fs.open(dirname(path), 'r') : undefined
   try {
     // Detect unsupported directory barriers while the original capacity proof is still in place.
     await directory?.sync()
-    if (privateFile) {
-      const handle = await fs.open(tmpPath, 'wx', 0o600)
-      try { await handle.writeFile(JSON.stringify(data, null, 2)); await handle.sync() } finally { await handle.close() }
-    } else await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf-8')
-    await fs.rename(tmpPath, path)
+    const handle = await fs.open(tmpPath, 'wx', privateFile ? 0o600 : 0o666)
+    try {
+      await handle.writeFile(JSON.stringify(data, null, 2), 'utf-8')
+      if (privateFile) await handle.chmod(0o600)
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    await renameWithRetry(tmpPath, path)
     await directory?.sync()
   } catch (error) { await fs.rm(tmpPath, { force: true }).catch(() => undefined); throw error }
   finally { await directory?.close() }
@@ -90,8 +108,13 @@ export class LedgerStore {
   private readonly readCache = new Map<ManagerKey, CachedLedger>()
   private cacheBytes = 0
   private initPromise: Promise<void> | undefined
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(ledgersDir: string) { this.ledgersDir = ledgersDir }
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
 
   async init(): Promise<void> {
     if (!this.initPromise) this.initPromise = this.scanAndBuildIndex()
@@ -422,7 +445,26 @@ export class LedgerStore {
       if (archivedAmbiguousLegacy) await this.writeLedgerFile(key, ledger)
       return { ledger, archivedAmbiguousLegacy }
     } catch (err) {
-      throw new Error(`[LedgerStore] invalid ledger ${filePath}: ${(err as Error).message}`)
+      const detail = err instanceof Error ? err.message : String(err)
+      const message = `[LedgerStore] invalid ledger ${filePath}: ${detail}`
+      const kind: StorageCorruptionKind = raw.includes('\0')
+        ? 'corrupt_zero_filled'
+        : (() => {
+            try {
+              JSON.parse(raw)
+              return 'corrupt_schema' as const
+            } catch {
+              return 'corrupt_json' as const
+            }
+          })()
+      this.onWarning?.({
+        filePath,
+        kind,
+        action: 'failed_closed',
+        message,
+        recordedAt: new Date().toISOString(),
+      })
+      throw new Error(message)
     }
   }
 

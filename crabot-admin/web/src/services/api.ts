@@ -43,6 +43,29 @@ export function fetchAdmin(relative: string, options: RequestInit = {}): Promise
   return fetch(adminUrl(relative), { ...options, headers, redirect: 'error', ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) })
 }
 
+export interface StorageCorruptionWarning {
+  module_id: string
+  path: string
+  kind: 'corrupt_zero_filled' | 'corrupt_json' | 'corrupt_schema'
+  action: 'quarantined' | 'failed_closed'
+  quarantine_path?: string
+  recorded_at: string
+}
+
+export interface ApiClientModuleInfo {
+  module_id: string
+  module_type: string
+  status: string
+  pid?: number
+  port: number
+  last_health_status?: string
+}
+
+export interface ApiListModulesResponse {
+  modules: ApiClientModuleInfo[]
+  storage_warnings?: StorageCorruptionWarning[]
+}
+
 class ApiClient {
   private async request<T>(
     endpoint: string,
@@ -93,7 +116,7 @@ class ApiClient {
   }
 
   listModules() {
-    return this.get<{ modules: Array<{ module_id: string; module_type: string; status: string; pid?: number; port: number; last_health_status?: string }> }>('/modules')
+    return this.get<ApiListModulesResponse>('/modules')
   }
 
   getModuleLog(moduleId: string, tail = 500) {

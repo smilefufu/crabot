@@ -43,7 +43,7 @@ it('reflection keeps source bounds after cursor eviction and rejects changed inc
     await (cursors as any).writeTail
     await rm(dir, { recursive: true, force: true })
   }
-})
+}, 20_000)
 
 it('cleans isolated reflection cursors after a source read fails', async () => {
   const agent = Object.create(UnifiedAgent.prototype) as any

@@ -32,6 +32,7 @@ import { nativeRuntimeRoot, nativeEventChannel, nativeEventSource, runtimeWorksp
  */
 import { workspaceWorkerTaskInstructions } from '../../guidance/worker-bridge.js'
 import { promises as fs } from 'fs'
+import { writeJsonDurable } from 'crabot-shared'
 import { join, dirname } from 'path'
 import { randomUUID } from 'crypto'
 import { homedir } from 'os'
@@ -642,12 +643,9 @@ export class ClaudeCodeAdapter implements WorkerAdapter {
 
       // 原子替换:先写同目录临时文件再 rename,避免进程/机器在写一半时挂掉留下半截 JSON——
       // 这份文件是用户全局配置,截断的代价远大于一次 provision 失败。
-      const tmpPath = `${configPath}.crabot-${randomUUID()}.tmp`
       try {
-        await fs.writeFile(tmpPath, JSON.stringify(config, null, 2) + '\n', { encoding: 'utf-8', mode: mode ?? 0o600 })
-        await fs.rename(tmpPath, configPath)
+        await writeJsonDurable(configPath, config, { spaces: 2, trailingNewline: true, mode: mode ?? 0o600 })
       } catch (err) {
-        await fs.rm(tmpPath, { force: true }).catch(() => {})
         throw new Error(`ClaudeCodeAdapter.provision: cannot write ${configPath} to pre-accept workspace trust: ${(err as Error).message}`)
       }
     })

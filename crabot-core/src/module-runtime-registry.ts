@@ -3,6 +3,12 @@ import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import {
+  DurableStorageCorruptionError,
+  readJsonDurable,
+  writeFileDurable,
+  type DurableReadCorruptionEvent,
+} from 'crabot-shared'
+import {
   isProcessTreeAlive as isOwnedProcessTreeAlive,
   terminateProcessTree as terminateOwnedProcessTree,
   waitForProcessTreeExit,
@@ -87,6 +93,7 @@ export interface ModuleRuntimeRegistryOptions {
   probeRuntimeIdentity?: (port: number) => Promise<RuntimeIdentity | null>
   confirmOrphanTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   confirmStaleManagedRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
+  onStorageWarning?: (event: DurableReadCorruptionEvent) => void
   ownerPid?: number
   platform?: NodeJS.Platform
   createId?: () => string
@@ -288,6 +295,7 @@ export class ModuleRuntimeRegistry {
   private readonly probeModuleIdentity: (port: number) => Promise<RuntimeIdentity | null>
   private readonly confirmTermination?: (candidate: OrphanTerminationCandidate) => Promise<boolean>
   private readonly confirmStaleRecord?: (candidate: StaleManagedRecordCandidate) => Promise<boolean>
+  private readonly onStorageWarning?: (event: DurableReadCorruptionEvent) => void
   private readonly ownerPid: number
   private readonly platform: NodeJS.Platform
   private readonly createId: () => string
@@ -311,6 +319,7 @@ export class ModuleRuntimeRegistry {
     this.probeModuleIdentity = options.probeRuntimeIdentity ?? probeRuntimeIdentity
     this.confirmTermination = options.confirmOrphanTermination
     this.confirmStaleRecord = options.confirmStaleManagedRecord
+    this.onStorageWarning = options.onStorageWarning
     this.ownerPid = options.ownerPid ?? process.pid
     this.createId = options.createId ?? (() => crypto.randomUUID())
     this.now = options.now ?? (() => new Date().toISOString())
@@ -385,8 +394,15 @@ export class ModuleRuntimeRegistry {
       const filePath = path.join(this.recordsDir, entry.name)
       let parsed: unknown
       try {
-        parsed = JSON.parse(await fs.readFile(filePath, 'utf8'))
+        parsed = await readJsonDurable<unknown>(filePath, {
+          onCorrupt: 'throw',
+          validate: (value) => isModuleRuntimeRecord(value) && `${(value as ModuleRuntimeRecord).runtime_id}.json` === entry.name,
+          onWarning: this.onStorageWarning,
+        })
       } catch (error) {
+        if (error instanceof DurableStorageCorruptionError && error.kind === 'corrupt_schema') {
+          throw new Error(`Invalid module runtime record: ${filePath}`)
+        }
         throw new Error(`Cannot read module runtime record ${filePath}: ${String(error)}`)
       }
       if (!isModuleRuntimeRecord(parsed) || `${parsed.runtime_id}.json` !== entry.name) {
@@ -583,8 +599,19 @@ export class ModuleRuntimeRegistry {
   private async initializeOnce(): Promise<void> {
     await fs.mkdir(this.recordsDir, { recursive: true })
     try {
-      const instanceId = (await fs.readFile(this.instanceIdPath, 'utf8')).trim()
-      if (!instanceId) throw new Error(`Empty instance ID: ${this.instanceIdPath}`)
+      const raw = await fs.readFile(this.instanceIdPath, 'utf8')
+      const instanceId = raw.trim()
+      if (!instanceId || raw.includes('\0')) {
+        const message = `Corrupt or empty instance ID at ${this.instanceIdPath}`
+        this.onStorageWarning?.({
+          filePath: this.instanceIdPath,
+          kind: raw.includes('\0') ? 'corrupt_zero_filled' : 'corrupt_schema',
+          action: 'failed_closed',
+          message,
+          recordedAt: new Date().toISOString(),
+        })
+        throw new Error(message)
+      }
       this.instanceId = instanceId
       return
     } catch (error) {
@@ -604,13 +631,6 @@ export class ModuleRuntimeRegistry {
   }
 
   private async writeAtomic(target: string, content: string): Promise<void> {
-    const temporary = `${target}.${process.pid}.${this.createId()}.tmp`
-    try {
-      await fs.writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' })
-      await fs.rename(temporary, target)
-    } catch (error) {
-      await fs.rm(temporary, { force: true }).catch(() => undefined)
-      throw error
-    }
+    await writeFileDurable(target, content)
   }
 }

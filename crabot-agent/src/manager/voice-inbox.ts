@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { sha256CanonicalJson, validateSubmitVoiceTurn, type VoiceReplyContext, type VoiceTurnAuthorizedPayload } from 'crabot-shared'
+import { sha256CanonicalJson, validateSubmitVoiceTurn, writeJsonDurableSync, type VoiceReplyContext, type VoiceTurnAuthorizedPayload } from 'crabot-shared'
 
 type StoredPayload = Omit<VoiceTurnAuthorizedPayload, 'reply_context'>
 export interface VoiceInboxRecord {
@@ -87,11 +87,8 @@ export class VoiceInbox {
     this.contexts.delete(key)
   }
   private write(key: string, record: VoiceInboxRecord): void {
-    fs.mkdirSync(this.directory, { recursive: true })
     const filename = path.join(this.directory, key + '.json')
-    const tmp = filename + '.' + randomUUID() + '.tmp'
-    try { fs.writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 }); fs.renameSync(tmp, filename) }
-    finally { fs.rmSync(tmp, { force: true }) }
+    writeJsonDurableSync(filename, record, { spaces: 0, mode: 0o600 })
     this.records.set(key, record)
   }
 }

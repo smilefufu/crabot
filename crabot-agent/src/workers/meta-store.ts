@@ -5,13 +5,11 @@
  */
 import { promises as fs } from 'fs'
 import { join } from 'path'
-import { randomUUID } from 'crypto'
+import { writeJsonDurable } from 'crabot-shared'
 
 export async function writeMetaAtomic(dir: string, seq: number, meta: unknown): Promise<void> {
   const metaPath = join(dir, `meta-${seq}.json`)
-  const tmpPath = join(dir, `.meta-${seq}.json.tmp-${randomUUID()}`)
-  await fs.writeFile(tmpPath, JSON.stringify(meta), 'utf-8')
-  await fs.rename(tmpPath, metaPath)
+  await writeJsonDurable(metaPath, meta, { spaces: 0 })
 }
 
 /**

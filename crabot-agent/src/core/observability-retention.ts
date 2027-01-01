@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { writeFileDurable } from 'crabot-shared'
 import { isWorkerRetirable, type LedgerStore } from '../workers/harness/ledger-store'
 import type { LedgerWorker } from '../workers/harness/ledger-types'
 import type { ManagerSessionStore } from '../manager/session-store'
@@ -61,11 +62,7 @@ export class ObservabilityRetention {
     await retentionPath(this.deps.agentDir, ['observability-cleanup'])
     const file = path.join(directory, `${id}.json`)
     if (!value) { await fs.rm(file, { force: true }); return }
-    const temporary = `${file}.tmp`
-    const handle = await fs.open(temporary, 'wx', 0o600)
-    try { await handle.writeFile(JSON.stringify(value) + '\n'); await handle.sync() }
-    finally { await handle.close() }
-    await fs.rename(temporary, file)
+    await writeFileDurable(file, JSON.stringify(value) + '\n', { mode: 0o600, ensureDirMode: 0o700 })
   }
   private async treeSafe(directory: string, protectedPaths: string[], before = Infinity): Promise<boolean> {
     if ((await fs.lstat(directory)).mtimeMs >= before) return false

@@ -7,7 +7,7 @@
 
 import fs from 'fs/promises'
 import path from 'path'
-import { generateId, generateTimestamp, isLocalePreference } from 'crabot-shared'
+import { generateId, generateTimestamp, isLocalePreference, readJsonDurable, type DurableReadCorruptionEvent } from 'crabot-shared'
 import { fetchGeminiModels, probeGeminiChat, probeGeminiEndpoint, GEMINI_OPERATION_TIMEOUT_MS } from './gemini-provider.js'
 import { durableAtomicWriteFile } from './durable-file.js'
 import type {
@@ -369,12 +369,17 @@ export class ModelProviderManager {
   private mutationRunner: ProviderConfigMutationRunner | null = null
   private semanticSnapshotProvider: (() => unknown) | null = null
   private mutationTail: Promise<void> = Promise.resolve()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(dataDir: string) {
     this.dataDir = dataDir
     this.providersFilePath = path.join(dataDir, 'model_providers.json')
     this.globalConfigFilePath = path.join(dataDir, 'global_model_config.json')
     this.moduleConfigsDir = path.join(dataDir, 'module_model_configs')
+  }
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   async initialize(): Promise<void> {
@@ -1272,39 +1277,46 @@ export class ModelProviderManager {
   // ============================================================================
 
   private async loadData(): Promise<void> {
-    // Load providers
-    try {
-      const data = await fs.readFile(this.providersFilePath, 'utf-8')
-      const providers = JSON.parse(data) as ModelProvider[]
+    // Load providers (fail-closed on corruption so NUL/corrupt JSON is never overwritten with [])
+    const providers = await readJsonDurable<ModelProvider[]>(this.providersFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: Array.isArray,
+    })
+    if (providers) {
       for (const provider of providers) {
         this.providers.set(provider.id, provider)
       }
       console.log(`[ModelProviderManager] Loaded ${this.providers.size} providers`)
-    } catch {
+    } else {
       console.log('[ModelProviderManager] No existing providers data')
     }
 
     // Load global config（只取已知字段，防止历史脏数据污染内存和后续写入）
-    try {
-      const data = await fs.readFile(this.globalConfigFilePath, 'utf-8')
-      const raw = JSON.parse(data)
+    const raw = await readJsonDurable<Record<string, unknown>>(this.globalConfigFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: (value) => value !== null && typeof value === 'object' && !Array.isArray(value),
+    })
+    if (raw) {
       // v3 起 default_embedding_* 字段已移除，老 raw 数据里如有这些字段直接忽略。
-      const retention = raw.observability_retention_days ?? raw.trace_retention_days ?? legacyRetentionDays()
+      const rawRetention = raw.observability_retention_days ?? raw.trace_retention_days
+      const retention = typeof rawRetention === 'number' ? rawRetention : legacyRetentionDays()
 
       this.globalConfig = {
-        default_llm_provider_id: raw.default_llm_provider_id,
-        default_llm_model_id: raw.default_llm_model_id,
-        default_image_provider_id: raw.default_image_provider_id,
-        default_image_model_id: raw.default_image_model_id,
-        image_slot_user_set: raw.image_slot_user_set,
-        proxy: raw.proxy,
-        public_base_url: raw.public_base_url,
+        default_llm_provider_id: raw.default_llm_provider_id as string | undefined,
+        default_llm_model_id: raw.default_llm_model_id as string | undefined,
+        default_image_provider_id: raw.default_image_provider_id as string | undefined,
+        default_image_model_id: raw.default_image_model_id as string | undefined,
+        image_slot_user_set: raw.image_slot_user_set as boolean | undefined,
+        proxy: raw.proxy as GlobalModelConfig['proxy'],
+        public_base_url: raw.public_base_url as string | undefined,
         observability_retention_days: typeof retention === 'number' && Number.isFinite(retention) && retention >= 1 ? retention : 7,
         ...(isLocalePreference(raw.locale) ? { locale: raw.locale } : {}),
       }
       if (raw.observability_retention_days !== this.globalConfig.observability_retention_days || ['trace_retention_days', 'task_retention_count', 'trace_retention_count'].some(key => Object.prototype.hasOwnProperty.call(raw, key))) await this.saveGlobalConfig()
       console.log('[ModelProviderManager] Loaded global config')
-    } catch {
+    } else {
       console.log('[ModelProviderManager] No existing global config')
     }
 
@@ -1314,12 +1326,17 @@ export class ModelProviderManager {
       for (const file of files) {
         if (!file.endsWith('.json')) continue
         const filePath = path.join(this.moduleConfigsDir, file)
-        const data = await fs.readFile(filePath, 'utf-8')
-        const config = JSON.parse(data) as ModuleModelConfig
-        this.moduleConfigs.set(config.module_id, config)
+        const config = await readJsonDurable<ModuleModelConfig>(filePath, {
+          onCorrupt: 'throw',
+          onWarning: this.onWarning,
+        })
+        if (config) {
+          this.moduleConfigs.set(config.module_id, config)
+        }
       }
       console.log(`[ModelProviderManager] Loaded ${this.moduleConfigs.size} module configs`)
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       console.log('[ModelProviderManager] No existing module configs')
     }
   }

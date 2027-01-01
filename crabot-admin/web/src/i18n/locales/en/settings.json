@@ -362,7 +362,11 @@
       "restartFailed": "Restart failed: {{error}}",
       "logTitle": "Logs: {{id}}",
       "close": "Close",
-      "logEmpty": "(Log is empty)"
+      "logEmpty": "(Log is empty)",
+      "storageWarningTitle": "Storage file corruption detected (typically caused by unexpected power loss)",
+      "storageWarningQuarantined": "Module {{moduleId}}: quarantined corrupt file {{path}} ({{kind}}) and fell back to empty state.",
+      "storageWarningFailedClosed": "Module {{moduleId}}: blocked reading corrupt file {{path}} ({{kind}}) and preserved the original file for recovery.",
+      "storageWarningQuarantinePath": "Quarantined copy: {{quarantinePath}}"
     },
     "plugins": {
       "sectionTitle": "Installable Channel Plugins",

@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto'
 import { promises as fs } from 'fs'
-import { dirname, join } from 'path'
+import { join } from 'path'
+import { readJsonDurable, writeFileDurable, type DurableReadCorruptionEvent } from 'crabot-shared'
 import { AsyncMutex } from '../async-mutex.js'
 import type { IncarnationId, NormalizedTraceEvent, WorkerImplId } from '../types.js'
 import type { ManagerKey } from './ledger-types.js'
@@ -64,15 +65,7 @@ interface ActivityState {
 }
 
 async function writeAtomic(path: string, contents: string): Promise<void> {
-  const temp = join(dirname(path), `.${randomUUID()}.tmp`)
-  await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 })
-  try {
-    await fs.writeFile(temp, contents, { encoding: 'utf8', mode: 0o600 })
-    await fs.rename(temp, path)
-  } catch (error) {
-    await fs.rm(temp, { force: true }).catch(() => undefined)
-    throw error
-  }
+  await writeFileDurable(path, contents, { encoding: 'utf8', mode: 0o600, ensureDirMode: 0o700 })
 }
 
 /**
@@ -84,8 +77,13 @@ export class NativeActivityStore {
   private readonly mutexes = new Map<string, AsyncMutex>()
   /** Cache only unconsumed notifications (not historical activities arrays). */
   private readonly pendingCache = new WorkerFileCache<PendingActivityNotification[]>()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(private readonly workersDir: string) {}
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
 
   async cursor(workerId: string, incarnationId: IncarnationId): Promise<number> {
     return this.mutex(workerId).run(async () =>
@@ -402,22 +400,34 @@ export class NativeActivityStore {
   }
 
   private async read(workerId: string): Promise<ActivityState> {
-    try {
-      const parsed = JSON.parse(await fs.readFile(this.path(workerId), 'utf8')) as Partial<ActivityState>
-      if (parsed.version !== 1 || !Array.isArray(parsed.cursors) || !Array.isArray(parsed.notifications)) {
-        throw new Error('invalid native activity state')
-      }
-      return {
-        version: 1,
-        cursors: parsed.cursors as NativeActivityCursor[],
-        activities: Array.isArray(parsed.activities) ? parsed.activities as PersistedNativeActivity[] : [],
-        notifications: parsed.notifications as PendingActivityNotification[],
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { version: 1, cursors: [], activities: [], notifications: [] }
-      }
-      throw error
+    let quarantined = false
+    const parsed = await readJsonDurable<Partial<ActivityState>>(this.path(workerId), {
+      onCorrupt: 'quarantine',
+      validate: (value) =>
+        Boolean(
+          value
+          && typeof value === 'object'
+          && !Array.isArray(value)
+          && (value as Partial<ActivityState>).version === 1
+          && Array.isArray((value as Partial<ActivityState>).cursors)
+          && Array.isArray((value as Partial<ActivityState>).notifications),
+        ),
+      onWarning: (event) => {
+        quarantined = true
+        this.onWarning?.(event)
+      },
+    })
+    if (quarantined) {
+      this.pendingCache.invalidate(workerId)
+    }
+    if (!parsed) {
+      return { version: 1, cursors: [], activities: [], notifications: [] }
+    }
+    return {
+      version: 1,
+      cursors: parsed.cursors as NativeActivityCursor[],
+      activities: Array.isArray(parsed.activities) ? parsed.activities as PersistedNativeActivity[] : [],
+      notifications: parsed.notifications as PendingActivityNotification[],
     }
   }
 

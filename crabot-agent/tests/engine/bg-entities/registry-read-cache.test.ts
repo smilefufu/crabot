@@ -79,15 +79,19 @@ describe('BgEntityRegistry 读缓存', () => {
     expect(second.command).toBe('echo hello')
   })
 
-  it('损坏的 JSON 不进入缓存，修复后恢复读取', async () => {
+  it('损坏的 JSON 自动隔离并写入 corrupt 副本，不污染缓存且修复后可恢复读取', async () => {
     await registry.register(makeShellRecord())
     await registry.get('shell-cache-001')
 
     await fs.writeFile(registryFile, 'not-json')
-    await expect(registry.get('shell-cache-001')).rejects.toThrow()
-
-    await fs.writeFile(registryFile, JSON.stringify({ entities: {} }))
     await expect(registry.get('shell-cache-001')).resolves.toBeNull()
+    const entries = await fs.readdir(path.dirname(registryFile))
+    const quarantine = entries.find((name) => name.startsWith('registry.json.corrupt.'))
+    expect(quarantine).toBeDefined()
+    expect(await fs.readFile(path.join(path.dirname(registryFile), quarantine!), 'utf8')).toBe('not-json')
+
+    await fs.writeFile(registryFile, JSON.stringify({ entities: { 'shell-cache-001': makeShellRecord({ command: 'echo recovered' }) } }))
+    await expect(registry.get('shell-cache-001')).resolves.toMatchObject({ command: 'echo recovered' })
   })
 
   it('读写串行：rename 不会与读正文重叠', async () => {

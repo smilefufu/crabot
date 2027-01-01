@@ -857,6 +857,8 @@ export interface HarnessDeps {
   readonly isClosing?: () => boolean
   /** Fetches channel thread messages for Worker thread context injection. */
   readonly fetchThreadHistory?: FetchThreadHistoryFn
+  /** Records sanitized durable storage read corruption warnings (quarantined or failed closed). */
+  readonly onStorageWarning?: (event: import('crabot-shared').DurableReadCorruptionEvent) => void
 }
 
 interface WorkerTurnActivityRead {
@@ -1143,6 +1145,7 @@ export class WorkerHarness {
     this.queryReceiptStore = new QueryReceiptStore(deps.workersDir)
     this.turnStore = new WorkerTurnStore(deps.workersDir)
     this.nativeActivityStore = new NativeActivityStore(deps.workersDir)
+    if (deps.onStorageWarning) this.nativeActivityStore.setStorageWarningHandler(deps.onStorageWarning)
     this.controlOperationStore = new WorkerControlOperationStore(deps.workersDir)
     this.uiSnapshotStore = new WorkerUiSnapshotStore(deps.workersDir)
   }

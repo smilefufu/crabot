@@ -4,15 +4,9 @@
  * 负责为模块分配可用端口，持久化端口分配信息
  */
 
-import fs from 'node:fs/promises'
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { readJsonDurable, writeFileDurable, type DurableReadCorruptionEvent } from 'crabot-shared'
 import { type PortAllocation } from './types.js'
-
-/**
- * 错误类型兼容
- */
-type ErrnoException = Error & { code?: string }
 
 /**
  * 端口分配记录
@@ -23,19 +17,38 @@ interface PortRecord {
   allocated_at: string
 }
 
+function isPortRecordList(value: unknown): value is PortRecord[] {
+  return Array.isArray(value) && value.every((item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false
+    const record = item as Partial<PortRecord>
+    return typeof record.module_id === 'string'
+      && record.module_id.length > 0
+      && typeof record.port === 'number'
+      && Number.isInteger(record.port)
+      && record.port > 0
+      && typeof record.allocated_at === 'string'
+  })
+}
+
 /**
  * 端口分配器
  */
 export class PortAllocator {
   private readonly range: PortAllocation
   private readonly storagePath: string
+  private readonly onStorageWarning?: (event: DurableReadCorruptionEvent) => void
   private readonly allocated: Map<string, number> = new Map() // module_id -> port
   private readonly usedPorts: Set<number> = new Set()
   private persistence: Promise<void> = Promise.resolve()
 
-  constructor(range: PortAllocation, dataDir: string) {
+  constructor(
+    range: PortAllocation,
+    dataDir: string,
+    options?: { onStorageWarning?: (event: DurableReadCorruptionEvent) => void },
+  ) {
     this.range = range
     this.storagePath = path.join(dataDir, 'port-allocations.json')
+    this.onStorageWarning = options?.onStorageWarning
   }
 
   /**
@@ -43,8 +56,12 @@ export class PortAllocator {
    */
   async initialize(): Promise<void> {
     try {
-      const data = await fs.readFile(this.storagePath, 'utf-8')
-      const records: PortRecord[] = JSON.parse(data) as PortRecord[]
+      const records = await readJsonDurable<PortRecord[]>(this.storagePath, {
+        onCorrupt: 'quarantine',
+        validate: isPortRecordList,
+        onWarning: this.onStorageWarning,
+      })
+      if (!records) return
 
       for (const record of records) {
         this.allocated.set(record.module_id, record.port)
@@ -53,10 +70,8 @@ export class PortAllocator {
 
       console.log(`[PortAllocator] Loaded ${records.length} port allocations`)
     } catch (error) {
-      // 文件不存在或解析失败，从空开始
-      if ((error as ErrnoException).code !== 'ENOENT') {
-        console.warn('[PortAllocator] Failed to load port allocations:', error)
-      }
+      // 其他不可预期的 I/O 失败，记录告警并从空开始
+      console.warn('[PortAllocator] Failed to load port allocations:', error)
     }
   }
 
@@ -119,14 +134,7 @@ export class PortAllocator {
     }
 
     const content = JSON.stringify(records, null, 2)
-    const operation = this.persistence.then(async () => {
-      await fs.mkdir(path.dirname(this.storagePath), { recursive: true })
-      const temporary = `${this.storagePath}.${randomUUID()}.tmp`
-      try {
-        await fs.writeFile(temporary, content, { flag: 'wx' })
-        await fs.rename(temporary, this.storagePath)
-      } finally { await fs.rm(temporary, { force: true }) }
-    })
+    const operation = this.persistence.then(() => writeFileDurable(this.storagePath, content))
     // Preserve allocation order without letting one failed write poison later saves.
     this.persistence = operation.catch(() => {})
     return operation

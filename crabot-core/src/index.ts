@@ -93,6 +93,9 @@ import {
   assertWorkspaceExecutionAllowed,
   workspaceMaintenancePending,
   sha256CanonicalJson,
+  StorageWarningCollector,
+  writeFileDurableSync,
+  type DurableReadCorruptionEvent,
   generateId,
   generateTimestamp,
   createSuccessResponse,
@@ -469,6 +472,7 @@ export class ModuleManager {
   private readonly healthProbes: Set<ModuleId> = new Set()
   private readonly healthRecoveries: Set<ModuleId> = new Set()
   private readonly runtimeRegistry: ModuleRuntimeRegistry
+  private readonly storageWarnings: StorageWarningCollector
   private readonly subscriptions: EventSubscription[] = []
   private readonly methodHandlers: Map<string, MethodHandler> = new Map()
   private readonly runtimeBearers = new Map<ModuleId, { token: string; child: ChildProcess; revoked: boolean }>()
@@ -515,10 +519,16 @@ export class ModuleManager {
     if (this.config.hotplug_allowed_types.includes('agent')) {
       throw new Error('Invalid Module Manager config: hotplug_allowed_types must not contain reserved type "agent"')
     }
-    this.portAllocator = new PortAllocator(this.config.port_range, dataDir)
+    this.storageWarnings = new StorageWarningCollector({ moduleId: 'module-manager', dataDir })
+    const onStorageWarning = (event: DurableReadCorruptionEvent): void => {
+      this.storageWarnings.record(event)
+      console.warn(`[ModuleManager] ${event.message}`)
+    }
+    this.portAllocator = new PortAllocator(this.config.port_range, dataDir, { onStorageWarning })
     this.runtimeRegistry = new ModuleRuntimeRegistry(dataDir, {
       confirmOrphanTermination: options.confirmOrphanTermination,
       confirmStaleManagedRecord: options.confirmStaleManagedRecord,
+      onStorageWarning,
     })
     this.logsDir = path.join(dataDir, 'logs')
     fs.mkdirSync(this.logsDir, { recursive: true })
@@ -1242,18 +1252,8 @@ export class ModuleManager {
   }
 
   private saveCutoverRecord(record: NonNullable<ModuleManager['cutoverRecord']>): void {
-    const directory = path.join(this.dataDir, 'migrations')
-    fs.mkdirSync(directory, { recursive: true })
-    const target = path.join(directory, 'core-agent-singleton-v1.json')
-    const temporary = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`
-    const fd = fs.openSync(temporary, 'w', 0o600)
-    try { fs.writeFileSync(fd, JSON.stringify(record, null, 2)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    fs.renameSync(temporary, target)
-    // Node's Windows directory handles cannot be flushed; the file was synced before rename.
-    if (process.platform !== 'win32') {
-      const directoryFd = fs.openSync(directory, 'r')
-      try { fs.fsyncSync(directoryFd) } finally { fs.closeSync(directoryFd) }
-    }
+    const target = path.join(this.dataDir, 'migrations', 'core-agent-singleton-v1.json')
+    writeFileDurableSync(target, JSON.stringify(record, null, 2))
   }
 
   private assertWorkspaceStartAllowed(moduleId: ModuleId): void {
@@ -1826,6 +1826,7 @@ export class ModuleManager {
         total_modules: modules.length,
         running_modules: modules.filter((m) => m.status === 'running').length,
         error_modules: errorCount,
+        ...this.storageWarnings.toHealthField(),
       },
     }
   }

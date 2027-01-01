@@ -2,6 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 
+import {
+  DurableStorageCorruptionError,
+  readJsonDurable,
+  writeJsonDurable,
+  type DurableReadCorruptionEvent,
+} from 'crabot-shared'
+
 import { AsyncMutex } from '../workers/async-mutex.js'
 import { decodeSegment, encodeSegment, isManagerKey } from '../workers/harness/ledger-store.js'
 import type { ManagerKey } from './types.js'
@@ -653,12 +660,17 @@ export class ManagerWorkboardStore {
   }
 
   private readonly mutexes = new Map<ManagerKey, AsyncMutex>()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(
     private readonly managersDir: string,
     private readonly now: () => string = () => new Date().toISOString(),
     private readonly onChanged?: (key: ManagerKey) => void,
   ) {}
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
 
   async load(key: ManagerKey): Promise<ManagerWorkboard> {
     this.assertKey(key)
@@ -1179,19 +1191,19 @@ export class ManagerWorkboardStore {
 
   private async readUnlocked(key: ManagerKey): Promise<InternalBoard> {
     const file = this.pathFor(key)
-    let raw: string
-    try {
-      raw = await fs.readFile(file, 'utf-8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return emptyBoard(key)
-      throw error
-    }
     let parsed: unknown
     try {
-      parsed = JSON.parse(raw)
+      parsed = await readJsonDurable<unknown>(file, {
+        onCorrupt: 'throw',
+        onWarning: this.onWarning,
+      })
     } catch (error) {
-      throw new Error(`[ManagerWorkboardStore] workboard.json 损坏: ${file}: ${(error as Error).message}`)
+      if (error instanceof DurableStorageCorruptionError) {
+        throw Object.assign(new Error(`[ManagerWorkboardStore] workboard.json 损坏: ${file}: ${error.message}`), { cause: error })
+      }
+      throw error
     }
+    if (parsed === undefined) return emptyBoard(key)
     const shouldMigrate = isRecord(parsed) && parsed.schema_version === 3
     let board: InternalBoard
     try {
@@ -1210,17 +1222,8 @@ export class ManagerWorkboardStore {
   }
 
   private async writeUnlocked(key: ManagerKey, board: InternalBoard): Promise<void> {
-    const directory = this.dirFor(key)
     const target = this.pathFor(key)
-    const temporary = path.join(directory, `.tmp-${randomUUID()}.json`)
-    await fs.mkdir(directory, { recursive: true })
-    try {
-      await fs.writeFile(temporary, JSON.stringify(board, null, 2), 'utf-8')
-      await fs.rename(temporary, target)
-    } catch (error) {
-      await fs.rm(temporary, { force: true }).catch(() => undefined)
-      throw error
-    }
+    await writeJsonDurable(target, board, { spaces: 2 })
   }
 
   private mutexFor(key: ManagerKey): AsyncMutex {

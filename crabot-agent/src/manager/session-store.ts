@@ -9,10 +9,18 @@
  */
 
 import { promises as fs } from 'fs'
-import { writeFileSync, renameSync, unlinkSync, readFileSync } from 'fs'
+import { readFileSync, unlinkSync } from 'fs'
 import { join, dirname } from 'path'
 import { randomUUID, createHash } from 'crypto'
 import { isDeepStrictEqual } from 'node:util'
+import {
+  DurableStorageCorruptionError,
+  readJsonDurable,
+  readJsonDurableSync,
+  writeJsonDurable,
+  writeJsonDurableSync,
+  type DurableReadCorruptionEvent,
+} from 'crabot-shared'
 import type { DailyReflectionState } from './daily-reflection-types'
 import { retentionPath } from '../core/retention-files'
 import { AsyncMutex } from '../workers/async-mutex'
@@ -58,13 +66,7 @@ const EPISODE_SCAN_YIELD_INTERVAL = 256
 const EPISODE_DELETE_BATCH_SIZE = 32
 
 async function writeJsonAtomic(path: string, data: unknown, mode?: number): Promise<void> {
-  const tmpPath = join(dirname(path), `.tmp-${randomUUID()}.json`)
-  try {
-    await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), { encoding: 'utf-8', mode })
-    await fs.rename(tmpPath, path)
-  } finally {
-    await fs.unlink(tmpPath).catch(() => {})
-  }
+  await writeJsonDurable(path, data, { spaces: 2, ...(mode !== undefined ? { mode } : {}) })
 }
 
 /** Retain a complete call/results group if any of its messages belongs to this episode. */
@@ -85,9 +87,15 @@ export class ManagerSessionStore {
   private readonly rootDir: string
   private readonly mutexes = new Map<ManagerKey, AsyncMutex>()
   private readonly retentionMutex = new AsyncMutex()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
-  constructor(rootDir: string) {
+  constructor(rootDir: string, options?: { onWarning?: (event: DurableReadCorruptionEvent) => void }) {
     this.rootDir = rootDir
+    this.onWarning = options?.onWarning
+  }
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   /** 不存在的 key 返回空态,不建目录;坏 JSON 抛明确错误(不静默当空,否则会覆盖历史) */
@@ -97,28 +105,31 @@ export class ManagerSessionStore {
 
   private async loadUnlocked(key: ManagerKey): Promise<ManagerSessionState> {
     const statePath = this.statePathFor(key)
-    let raw: Buffer
+    let parsed: ManagerSessionState | undefined
     try {
-      raw = await fs.readFile(statePath)
+      parsed = await readJsonDurable<ManagerSessionState>(statePath, {
+        onCorrupt: 'throw',
+        onWarning: this.onWarning,
+      })
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { key, recent: [], foldedCount: 0 }
+      if (err instanceof DurableStorageCorruptionError) {
+        throw Object.assign(
+          new Error(`[ManagerSessionStore] state.json 损坏(非法 JSON),拒绝当作空状态处理: ${statePath}: ${err.message}`),
+          { cause: err },
+        )
       }
       throw err
     }
-    let parsed: ManagerSessionState
-    try {
-      parsed = JSON.parse(raw.toString('utf-8')) as ManagerSessionState
-    } catch (err) {
-      throw new Error(
-        `[ManagerSessionStore] state.json 损坏(非法 JSON),拒绝当作空状态处理: ${statePath}: ${(err as Error).message}`
-      )
+    if (!parsed) {
+      return { key, recent: [], foldedCount: 0 }
     }
-    const incomplete = completeToolUseMessages(parsed.recent)
-    if (incomplete.some((message, index) => message !== parsed.recent[index])) {
+    let state = parsed
+    const incomplete = completeToolUseMessages(state.recent)
+    if (incomplete.some((message, index) => message !== state.recent[index])) {
+      const raw = await fs.readFile(statePath)
       const checkpoint = await this.loadCheckpoint(key)
       if (checkpoint) completeToolUseMessages(checkpoint.state.recent)
-      const recent = completeToolUseMessages(parsed.recent, block => {
+      const recent = completeToolUseMessages(state.recent, block => {
         // A matching checkpoint's real result is stronger evidence than a synthetic unknown.
         const recordedCall = checkpoint?.state.recent.flatMap(message => message.role === 'assistant'
           ? message.content.filter(candidate => candidate.type === 'tool_use') : [])
@@ -148,11 +159,11 @@ export class ManagerSessionStore {
       if (!(await fs.readFile(backup)).equals(raw) || ((await fs.stat(backup)).mode & 0o777 & ~mode) !== 0) {
         throw new Error(`[ManagerSessionStore] tool history backup verification failed: ${backup}`)
       }
-      parsed = { ...parsed, recent }
-      await writeJsonAtomic(statePath, parsed, mode)
+      state = { ...state, recent }
+      await writeJsonAtomic(statePath, state, mode)
     }
     // 旧结构兼容:29a25d08 写出的 imageRefs 是 {message_id, paths},归一化为 images 形态
-    return parsed.imageRefs ? { ...parsed, imageRefs: normalizeImageRefs(parsed.imageRefs) } : parsed
+    return state.imageRefs ? { ...state, imageRefs: normalizeImageRefs(state.imageRefs) } : state
   }
 
   /**
@@ -241,18 +252,16 @@ export class ManagerSessionStore {
   /** Same atomic, synchronous turn-boundary flush used by the existing Engine resume path. */
   saveCheckpoint(checkpoint: ManagerResumeCheckpoint): void {
     const target = join(this.dirFor(checkpoint.state.key), CHECKPOINT_FILE)
-    const temporary = `${target}.${randomUUID()}.tmp`
     const durableEnvelope = ({ activity_context_receipt: _receipt, voice_reply_context: _voice, ...envelope }: TimedWakeEnvelope): TimedWakeEnvelope => envelope
-    try {
-      writeFileSync(temporary, JSON.stringify({
+    writeJsonDurableSync(
+      target,
+      {
         ...checkpoint,
         envelopes: checkpoint.envelopes.map(durableEnvelope),
         pending: checkpoint.pending.map(durableEnvelope),
-      }), { encoding: 'utf-8', mode: 0o600 })
-      renameSync(temporary, target)
-    } finally {
-      try { unlinkSync(temporary) } catch { /* rename already removed the temporary file */ }
-    }
+      },
+      { spaces: 0, mode: 0o600 },
+    )
   }
 
   /**
@@ -262,32 +271,35 @@ export class ManagerSessionStore {
    */
   markCheckpointFinished(key: ManagerKey, episodeId: string): void {
     const target = join(this.dirFor(key), CHECKPOINT_FILE)
-    const temporary = `${target}.${randomUUID()}.tmp`
     try {
-      const checkpoint = JSON.parse(readFileSync(target, 'utf-8')) as ManagerResumeCheckpoint
-      if (checkpoint.episodeId !== episodeId || checkpoint.finished === true) return
-      writeFileSync(temporary, JSON.stringify({ ...checkpoint, finished: true }), { encoding: 'utf-8', mode: 0o600 })
-      renameSync(temporary, target)
+      const checkpoint = readJsonDurableSync<ManagerResumeCheckpoint>(target, {
+        onCorrupt: 'quarantine',
+        validate: (value) => ManagerSessionStore.isValidCheckpointShape(key, value),
+        onWarning: this.onWarning,
+      })
+      if (!checkpoint || checkpoint.episodeId !== episodeId || checkpoint.finished === true) return
+      writeJsonDurableSync(target, { ...checkpoint, finished: true }, { spaces: 0, mode: 0o600 })
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.warn(`[ManagerSessionStore] checkpoint terminal mark failed for ${key}:`, error)
-      }
-    } finally {
-      try { unlinkSync(temporary) } catch { /* rename already removed the temporary file */ }
+      console.warn(`[ManagerSessionStore] checkpoint terminal mark failed for ${key}:`, error)
     }
   }
 
   async loadCheckpoint(key: ManagerKey): Promise<ManagerResumeCheckpoint | undefined> {
-    let raw: string
-    try {
-      const file = join(this.dirFor(key), CHECKPOINT_FILE)
-      // Keep Windows read handles inside the synchronous checkpoint replacement boundary.
-      raw = process.platform === 'win32' ? readFileSync(file, 'utf-8') : await fs.readFile(file, 'utf-8')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-      throw error
+    const file = join(this.dirFor(key), CHECKPOINT_FILE)
+    const opts = {
+      onCorrupt: 'quarantine' as const,
+      validate: (value: unknown) => ManagerSessionStore.isValidCheckpointShape(key, value),
+      onWarning: (event: DurableReadCorruptionEvent) => {
+        console.error(
+          `[ManagerSessionStore] resume checkpoint unavailable for ${key} (quarantined to ${event.quarantinePath ?? 'corrupt copy'}):`,
+          new Error(event.message),
+        )
+        this.onWarning?.(event)
+      },
     }
-    return ManagerSessionStore.decodeCheckpoint(key, raw)
+    return process.platform === 'win32'
+      ? readJsonDurableSync<ManagerResumeCheckpoint>(file, opts)
+      : await readJsonDurable<ManagerResumeCheckpoint>(file, opts)
   }
 
   /** Same checkpoint validation without store initialization, history repair or input acknowledgement. */
@@ -295,17 +307,23 @@ export class ManagerSessionStore {
     return ManagerSessionStore.decodeCheckpoint(key, raw)
   }
 
+  private static isValidCheckpointShape(key: ManagerKey, value: unknown): value is ManagerResumeCheckpoint {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+    const checkpoint = value as ManagerResumeCheckpoint
+    return checkpoint.state?.key === key && typeof checkpoint.episodeId === 'string'
+      && Array.isArray(checkpoint.state.recent) && Array.isArray(checkpoint.envelopes)
+      && Number.isInteger(checkpoint.wakeIndex) && checkpoint.wakeIndex >= -1 && checkpoint.wakeIndex < checkpoint.envelopes.length
+      && Array.isArray(checkpoint.pending) && Array.isArray(checkpoint.turns)
+      && Array.isArray(checkpoint.responses) && Array.isArray(checkpoint.tools) && Array.isArray(checkpoint.pendingToolCallIds)
+      && Array.isArray(checkpoint.adminChatClaims) && Array.isArray(checkpoint.transientMessageIds)
+      && Array.isArray(checkpoint.spawnedWorkerIds) && typeof checkpoint.hasEngineMessages === 'boolean'
+      && (checkpoint.finished === undefined || typeof checkpoint.finished === 'boolean')
+      && Array.isArray(checkpoint.execution?.successfulSendMessageTargets) && Array.isArray(checkpoint.execution?.continuedWorkers)
+  }
+
   private static decodeCheckpoint(key: ManagerKey, raw: string): ManagerResumeCheckpoint {
-    const checkpoint = JSON.parse(raw) as ManagerResumeCheckpoint
-    if (checkpoint.state?.key !== key || typeof checkpoint.episodeId !== 'string'
-      || !Array.isArray(checkpoint.state.recent) || !Array.isArray(checkpoint.envelopes)
-      || !Number.isInteger(checkpoint.wakeIndex) || checkpoint.wakeIndex < -1 || checkpoint.wakeIndex >= checkpoint.envelopes.length
-      || !Array.isArray(checkpoint.pending) || !Array.isArray(checkpoint.turns)
-      || !Array.isArray(checkpoint.responses) || !Array.isArray(checkpoint.tools) || !Array.isArray(checkpoint.pendingToolCallIds)
-      || !Array.isArray(checkpoint.adminChatClaims) || !Array.isArray(checkpoint.transientMessageIds)
-      || !Array.isArray(checkpoint.spawnedWorkerIds) || typeof checkpoint.hasEngineMessages !== 'boolean'
-      || (checkpoint.finished !== undefined && typeof checkpoint.finished !== 'boolean')
-      || !Array.isArray(checkpoint.execution?.successfulSendMessageTargets) || !Array.isArray(checkpoint.execution?.continuedWorkers)) {
+    const checkpoint = JSON.parse(raw) as unknown
+    if (!ManagerSessionStore.isValidCheckpointShape(key, checkpoint)) {
       throw new Error(`[ManagerSessionStore] invalid resume checkpoint for ${key}`)
     }
     return checkpoint
@@ -314,12 +332,14 @@ export class ManagerSessionStore {
   clearCheckpoint(key: ManagerKey, episodeId: string): void {
     const target = join(this.dirFor(key), CHECKPOINT_FILE)
     try {
-      const checkpoint = JSON.parse(readFileSync(target, 'utf-8')) as ManagerResumeCheckpoint
-      if (checkpoint.episodeId === episodeId) unlinkSync(target)
+      const checkpoint = readJsonDurableSync<ManagerResumeCheckpoint>(target, {
+        onCorrupt: 'quarantine',
+        validate: (value) => ManagerSessionStore.isValidCheckpointShape(key, value),
+        onWarning: this.onWarning,
+      })
+      if (checkpoint && checkpoint.episodeId === episodeId) unlinkSync(target)
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.warn(`[ManagerSessionStore] checkpoint cleanup failed for ${key}:`, error)
-      }
+      console.warn(`[ManagerSessionStore] checkpoint cleanup failed for ${key}:`, error)
     }
   }
 

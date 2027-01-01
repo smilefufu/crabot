@@ -10,7 +10,7 @@
 
 import fs from 'fs/promises'
 import path from 'path'
-import { canonicalizeJson, generateTimestamp, type RpcClient } from 'crabot-shared'
+import { canonicalizeJson, generateTimestamp, readJsonDurable, type DurableReadCorruptionEvent, type RpcClient } from 'crabot-shared'
 import { durableAtomicWriteFile } from './durable-file.js'
 import type {
   AgentImplementation,
@@ -237,8 +237,11 @@ export class AgentManager {
       for (const file of files) {
         if (!file.endsWith('.json')) continue
         const filePath = path.join(this.configsDir, file)
-        const data = await fs.readFile(filePath, 'utf-8')
-        const config = JSON.parse(data) as AgentInstanceConfig & { model_config?: Record<string, Record<string, unknown>> }
+        const config = await readJsonDurable<AgentInstanceConfig & { model_config?: Record<string, Record<string, unknown>> }>(
+          filePath,
+          { onCorrupt: 'throw', onWarning: this.onWarning },
+        )
+        if (!config) continue
 
         // Snapshot migration is deliberately deferred: coordinator must first validate
         // the exact persisted semantic state, then own the single durable rewrite.
@@ -261,9 +264,16 @@ export class AgentManager {
         this.configs.set(config.instance_id, config as AgentInstanceConfig)
       }
       console.log(`[AgentManager] Loaded ${this.configs.size} configs`)
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       console.log('[AgentManager] No existing configs data')
     }
+  }
+
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   /** 仅保证 exact core 配置容器存在（空 model config 是合法未配置状态，§3.18）。 */

@@ -9,7 +9,7 @@ import { existsSync } from 'node:fs'
 import path from 'path'
 import { createHash, randomBytes } from 'node:crypto'
 import AdmZip from 'adm-zip'
-import { canonicalizeJson, generateId, generateTimestamp } from 'crabot-shared'
+import { canonicalizeJson, generateId, generateTimestamp, readJsonDurable, type DurableReadCorruptionEvent } from 'crabot-shared'
 import { durableAtomicWriteFile, durableRemovePath, durableRename } from './durable-file.js'
 import type { ConfigDomain, CoreAgentConfigMutationContext } from './core-agent-config-revision-store.js'
 import type { OnConflict } from './backup/import/import-types.js'
@@ -209,11 +209,16 @@ export class MCPServerManager {
   private mutationRunner: RegistryMutationRunner | null = null
   private semanticSnapshotProvider: (() => unknown) | null = null
   private mutationTail: Promise<void> = Promise.resolve()
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(dataDir: string, private readonly bundledRuntime = existsSync(path.join(
     process.env.CRABOT_HOME ?? path.resolve(__dirname, '../..'), 'core-release.json',
   ))) {
     this.filePath = path.join(dataDir, 'mcp-servers.json')
+  }
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   async initialize(): Promise<void> {
@@ -250,19 +255,22 @@ export class MCPServerManager {
   }
 
   private async load(): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf-8')
-      const entries: MCPServerRegistryEntry[] = JSON.parse(raw)
-      // Migrate: default missing transport to 'stdio' for backward compatibility
-      for (const entry of entries) {
-        if (!entry.transport && !isRetiredBuiltinGit(entry)) {
-          entry.transport = 'stdio'
-        }
-      }
-      this.servers = new Map(entries.map((e) => [e.id, e]))
-    } catch {
+    const entries = await readJsonDurable<MCPServerRegistryEntry[]>(this.filePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: Array.isArray,
+    })
+    if (!entries) {
       this.servers = new Map()
+      return
     }
+    // Migrate: default missing transport to 'stdio' for backward compatibility
+    for (const entry of entries) {
+      if (!entry.transport && !isRetiredBuiltinGit(entry)) {
+        entry.transport = 'stdio'
+      }
+    }
+    this.servers = new Map(entries.map((e) => [e.id, e]))
   }
 
   /**
@@ -642,12 +650,17 @@ export class SkillManager {
   private semanticSnapshotProvider: (() => Promise<unknown> | unknown) | null = null
   private contentTreeHashes = new Map<string, string>()
   private legacyMigrationPending = false
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'skills.json')
     this.skillsRoot = path.join(dataDir, 'skills')
     this.transactionRoot = path.join(this.skillsRoot, '.transactions')
     this.journalPath = path.join(this.transactionRoot, 'skill-source-journal.json')
+  }
+
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
   }
 
   async initialize(): Promise<void> {
@@ -1267,32 +1280,31 @@ export class SkillManager {
   }
 
   private async load(): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf-8')
-      const entries: SkillRegistryEntry[] = JSON.parse(raw)
-      for (const entry of entries) {
-        if (!entry.source_type) {
-          entry.source_type = entry.is_builtin ? 'builtin' : 'imported'
-        }
-      }
-      this.skills = new Map(entries.map((e) => [e.id, e]))
-      this.legacyMigrationPending = entries.some((entry) => {
-        const rawEntry = entry as SkillRegistryEntry & { content?: string }
-        const previous = rawEntry.previous_snapshot as { content?: string; files?: Record<string, string> } | undefined
-        if (rawEntry.content !== undefined || previous?.content !== undefined || (entry.is_builtin && !entry.skill_dir)) return true
-        if (!entry.is_builtin && entry.source_type !== 'scanned') {
-          const dirName = isValidSkillName(entry.name) ? entry.name : entry.id
-          return !entry.skill_dir || path.resolve(entry.skill_dir) !== path.join(this.skillsRoot, dirName)
-        }
-        return false
-      })
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        this.skills = new Map()
-        return
-      }
-      throw new Error('Invalid skills registry')
+    const entries = await readJsonDurable<SkillRegistryEntry[]>(this.filePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+      validate: Array.isArray,
+    })
+    if (!entries) {
+      this.skills = new Map()
+      return
     }
+    for (const entry of entries) {
+      if (!entry.source_type) {
+        entry.source_type = entry.is_builtin ? 'builtin' : 'imported'
+      }
+    }
+    this.skills = new Map(entries.map((e) => [e.id, e]))
+    this.legacyMigrationPending = entries.some((entry) => {
+      const rawEntry = entry as SkillRegistryEntry & { content?: string }
+      const previous = rawEntry.previous_snapshot as { content?: string; files?: Record<string, string> } | undefined
+      if (rawEntry.content !== undefined || previous?.content !== undefined || (entry.is_builtin && !entry.skill_dir)) return true
+      if (!entry.is_builtin && entry.source_type !== 'scanned') {
+        const dirName = isValidSkillName(entry.name) ? entry.name : entry.id
+        return !entry.skill_dir || path.resolve(entry.skill_dir) !== path.join(this.skillsRoot, dirName)
+      }
+      return false
+    })
   }
 
   /**
@@ -2312,18 +2324,22 @@ const DEFAULT_ESSENTIAL_CONFIG: EssentialToolsConfig = {
 export class EssentialToolsManager {
   private config: EssentialToolsConfig = { ...DEFAULT_ESSENTIAL_CONFIG }
   private readonly filePath: string
+  private onWarning?: (event: DurableReadCorruptionEvent) => void
 
   constructor(dataDir: string) {
     this.filePath = path.join(dataDir, 'essential-tools.json')
   }
 
+  setStorageWarningHandler(handler: (event: DurableReadCorruptionEvent) => void): void {
+    this.onWarning = handler
+  }
+
   async initialize(): Promise<void> {
-    try {
-      const raw = await fs.readFile(this.filePath, 'utf-8')
-      this.config = JSON.parse(raw) as EssentialToolsConfig
-    } catch {
-      this.config = { ...DEFAULT_ESSENTIAL_CONFIG }
-    }
+    const parsed = await readJsonDurable<EssentialToolsConfig>(this.filePath, {
+      onCorrupt: 'throw',
+      onWarning: this.onWarning,
+    })
+    this.config = parsed ?? { ...DEFAULT_ESSENTIAL_CONFIG }
   }
 
   get(): EssentialToolsConfig {

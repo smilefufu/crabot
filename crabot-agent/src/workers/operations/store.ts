@@ -8,6 +8,7 @@
 
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { writeJsonDurable } from 'crabot-shared'
 import type { CLIWorkerImplId, WorkerInstallProfile } from '../types.js'
 
 export type WorkerOperationKind = 'install' | 'setup' | 'verify' | 'cancel'
@@ -94,9 +95,6 @@ export class WorkerOperationStore {
   }
 
   private async persist(): Promise<void> {
-    await fs.mkdir(path.dirname(this.filePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${this.filePath}.tmp-${process.pid}`
-    await fs.writeFile(tmpPath, JSON.stringify([...this.records.values()]), { mode: 0o600 })
-    await fs.rename(tmpPath, this.filePath)
+    await writeJsonDurable(this.filePath, [...this.records.values()], { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 }

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { writeFileDurableSync } from 'crabot-shared'
 import type { AgentSpan, AgentSpanDetails, AgentTrace, ResumeCheckpoint } from '../types.js'
 import type { ManagerEpisodeSpan, ManagerEpisodeTrace } from '../manager/trace-types.js'
 
@@ -609,18 +610,9 @@ export class TraceLog {
     if (cut <= startIndex + 1) return false
     const kept = [records[startIndex], ...records.slice(cut)]
     if (kept.length >= records.length) return false
-    const temporary = `${file}.compact-${process.pid}`
-    fs.writeFileSync(temporary, kept.map((record) => JSON.stringify(record)).join('\n') + '\n', 'utf-8')
-    for (let attempt = 0; ; attempt++) {
-      try { fs.renameSync(temporary, file); this.windowCache.delete(traceId); return true }
-      catch (error) {
-        const code = (error as NodeJS.ErrnoException).code ?? ''
-        if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(code) || attempt >= 8) {
-          fs.rmSync(temporary, { force: true }); throw error
-        }
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt)
-      }
-    }
+    writeFileDurableSync(file, kept.map((record) => JSON.stringify(record)).join('\n') + '\n', { encoding: 'utf-8' })
+    this.windowCache.delete(traceId)
+    return true
   }
 
   private dateDirectories(): Array<{ date: string; dir: string }> {

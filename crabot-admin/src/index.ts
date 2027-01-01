@@ -1,5 +1,20 @@
 import { verifyWorkspaceRecoveryAdmin } from './workspace-recovery-auth.js'
-import { assertWorkspaceExecutionAllowed, isExecutionProtectionStatus, workspaceMaintenancePending, detectSystemLocale, resolveLocale, type SupportedLocale } from 'crabot-shared'
+import {
+  assertWorkspaceExecutionAllowed,
+  isExecutionProtectionStatus,
+  isStorageCorruptionWarning,
+  readJsonDurable,
+  sanitizeRelativeStoragePath,
+  StorageWarningCollector,
+  type DurableReadCorruptionEvent,
+  type StorageCorruptionWarning,
+  workspaceMaintenancePending,
+  detectSystemLocale,
+  resolveLocale,
+  type SupportedLocale,
+  writeFileDurable,
+  writeJsonDurable,
+} from 'crabot-shared'
 import { createWorkspaceFinalizationWeb } from './workspace-finalization-web.js'
 import { createWorkspaceRecoveryFinalizationWeb } from './workspace-recovery-finalization-web.js'
 import { createWorkspaceInterruptedFinalizationWeb } from './workspace-interrupted-finalization-web.js'
@@ -901,6 +916,10 @@ export class AdminModule extends ModuleBase {
   // 同时 writeFile(tasks.json.tmp) → rename(tmp→tasks.json) 在 rename 阶段抢同一个 tmp 文件，
   // 后到的拿 ENOENT 抛错 → schedule create_task 失败 → ScheduledTaskRunner 不触发 → task 卡 pending。
   private saveTasksLock: Promise<void> | null = null
+  private readonly storageWarnings: StorageWarningCollector
+  private readonly recordStorageWarning = (event: DurableReadCorruptionEvent): void => {
+    this.storageWarnings.record(event)
+  }
 
   constructor(
     moduleConfig: ModuleConfig,
@@ -908,6 +927,10 @@ export class AdminModule extends ModuleBase {
   ) {
     super(moduleConfig)
     this.adminConfig = { ...DEFAULT_ADMIN_CONFIG, ...adminConfig }
+    this.storageWarnings = new StorageWarningCollector({
+      moduleId: moduleConfig.moduleId,
+      dataDir: path.resolve(this.adminConfig.data_dir, '..'),
+    })
     this.workspaceService = new WorkspaceService({ dataRoot: path.resolve(this.adminConfig.data_dir, '..'),
       storageRoot: process.env.WORKER_WORKSPACES_DIR || undefined,
       execution: async () => WorkspaceExecutionInventorySchema.parse(await this.callAgentRpc('get_workspace_execution_admin', {})) })
@@ -1034,6 +1057,12 @@ export class AdminModule extends ModuleBase {
     this.subAgentManager = new SubAgentManager(this.adminConfig.data_dir, getBuiltinSubAgents)
     this.workerImplementationStore = new WorkerImplementationStore(this.adminConfig.data_dir)
     this.workerConnectionRevisionSigner = new WorkerConnectionRevisionSigner(this.adminConfig.data_dir)
+    this.modelProviderManager.setStorageWarningHandler(this.recordStorageWarning)
+    this.agentManager.setStorageWarningHandler(this.recordStorageWarning)
+    this.channelManager.setStorageWarningHandler(this.recordStorageWarning)
+    this.mcpServerManager.setStorageWarningHandler(this.recordStorageWarning)
+    this.skillManager.setStorageWarningHandler(this.recordStorageWarning)
+    this.essentialToolsManager.setStorageWarningHandler(this.recordStorageWarning)
 
     this.browserManager = new BrowserManager(
       this.adminConfig.data_dir,
@@ -1310,7 +1339,7 @@ export class AdminModule extends ModuleBase {
     }
     const internalToken = signJwt(internalTokenPayload, this.jwtSecret)
     const tokenPath = path.join(this.adminConfig.data_dir, 'internal-token')
-    await fs.writeFile(tokenPath, internalToken, { mode: 0o600 })
+    await writeFileDurable(tokenPath, internalToken, { mode: 0o600 })
     console.log(`[Admin] Internal token written to ${tokenPath}`)
 
     // 加载数据（filePath 已在 constructor 初始化）
@@ -1591,6 +1620,7 @@ export class AdminModule extends ModuleBase {
       friends_count: this.friends.size,
       pending_messages_count: this.pendingMessages.size,
       providers_count: this.modelProviderManager.listProviders().length,
+      ...(this.storageWarnings?.toHealthField() ?? {}),
     }
 
     return health
@@ -5601,9 +5631,12 @@ export class AdminModule extends ModuleBase {
   }
 
   private async loadData(): Promise<void> {
-    try {
-      const friendsData = await fs.readFile(this.friendsFilePath, 'utf-8')
-      const friendsArray = JSON.parse(friendsData) as Friend[]
+    const friendsArray = await readJsonDurable<Friend[]>(this.friendsFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.recordStorageWarning,
+      validate: Array.isArray,
+    })
+    if (friendsArray) {
       for (const friend of friendsArray) {
         // 兼容旧数据：ChannelIdentity 缺少 platform_display_name 时使用 platform_user_id
         const migratedFriend: Friend = {
@@ -5620,22 +5653,31 @@ export class AdminModule extends ModuleBase {
         }
       }
       console.log(`[Admin] Loaded ${this.friends.size} friends`)
-    } catch {
+    } else {
       console.log('[Admin] No existing friends data, starting fresh')
     }
 
-    try {
-      const templatesData = await fs.readFile(this.templatesFilePath, 'utf-8')
-      const templatesArray = JSON.parse(templatesData) as PermissionTemplate[]
+    const templatesArray = await readJsonDurable<PermissionTemplate[]>(this.templatesFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.recordStorageWarning,
+      validate: Array.isArray,
+    })
+    if (templatesArray) {
       this.permissionTemplateManager.loadFromArray(templatesArray)
       console.log(`[Admin] Loaded ${this.permissionTemplateManager.size} permission templates`)
-    } catch {
+    } else {
       console.log('[Admin] No existing templates data')
     }
 
-    try {
-      const pendingData = await fs.readFile(this.pendingMessagesFilePath, 'utf-8')
-      const pendingArray = JSON.parse(pendingData) as Array<Omit<PendingMessage, 'intent'> & { intent?: 'pair' | 'apply' }>
+    const pendingArray = await readJsonDurable<Array<Omit<PendingMessage, 'intent'> & { intent?: 'pair' | 'apply' }>>(
+      this.pendingMessagesFilePath,
+      {
+        onCorrupt: 'throw',
+        onWarning: this.recordStorageWarning,
+        validate: Array.isArray,
+      },
+    )
+    if (pendingArray) {
       const now = new Date()
       for (const msg of pendingArray) {
         // 跳过过期消息
@@ -5646,16 +5688,21 @@ export class AdminModule extends ModuleBase {
         }
       }
       console.log(`[Admin] Loaded ${this.pendingMessages.size} pending messages`)
-    } catch {
+    } else {
       console.log('[Admin] No existing pending messages data')
     }
 
-    this.sessionConfigs = await loadGroupSessionConfigs(this.sessionConfigsFilePath)
+    this.sessionConfigs = await loadGroupSessionConfigs(this.sessionConfigsFilePath, {
+      onWarning: this.recordStorageWarning,
+    })
     console.log(`[Admin] Loaded ${this.sessionConfigs.size} group session configs`)
 
-    try {
-      const friendPermissionConfigsData = await fs.readFile(this.friendPermissionConfigsFilePath, 'utf-8')
-      const entries = parseFriendPermissionRecords(JSON.parse(friendPermissionConfigsData))
+    const parsedFriendPermConfigs = await readJsonDurable<unknown>(this.friendPermissionConfigsFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.recordStorageWarning,
+    })
+    if (parsedFriendPermConfigs !== undefined) {
+      const entries = parseFriendPermissionRecords(parsedFriendPermConfigs)
       this.friendPermissionConfigs.clear()
       this.friendStorageOverrides.clear()
       for (const entry of entries) {
@@ -5667,8 +5714,7 @@ export class AdminModule extends ModuleBase {
         else this.friendStorageOverrides.set(entry.friend_id, entry.storage_override)
       }
       console.log(`[Admin] Loaded ${this.friendPermissionConfigs.size} friend permission configs`)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    } else {
       const schema = await fs.lstat(path.join(this.adminConfig.data_dir, 'SCHEMA_VERSION')).catch(error => {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
         throw error
@@ -5677,9 +5723,12 @@ export class AdminModule extends ModuleBase {
       console.log('[Admin] No existing friend permission configs data')
     }
 
-    try {
-      const schedulesData = await fs.readFile(this.schedulesFilePath, 'utf-8')
-      const schedulesArray = JSON.parse(schedulesData) as Schedule[]
+    const schedulesArray = await readJsonDurable<Schedule[]>(this.schedulesFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.recordStorageWarning,
+      validate: Array.isArray,
+    })
+    if (schedulesArray) {
       for (const schedule of schedulesArray) {
         this.schedules.set(schedule.id, schedule)
       }
@@ -5687,17 +5736,19 @@ export class AdminModule extends ModuleBase {
 
       // 一次性迁移 legacy task_template.input.target_* → target_session（幂等，跑失败 no-op）
       await this.runScheduleMigration()
-    } catch {
+    } else {
       console.log('[Admin] No existing schedules data')
     }
 
     // Legacy Admin tasks are no longer executable in v3. Any persisted non-terminal
     // entry is historical state from the retired AgentHandler loop and must be
     // finalized locally instead of being resumed through a second truth source.
-    try {
-      const tasksData = await fs.readFile(this.tasksFilePath, 'utf-8')
-      const loaded = JSON.parse(tasksData) as Task[]
-
+    const loaded = await readJsonDurable<Task[]>(this.tasksFilePath, {
+      onCorrupt: 'throw',
+      onWarning: this.recordStorageWarning,
+      validate: Array.isArray,
+    })
+    if (loaded) {
       // 修正历史脏数据，并把已退役 legacy loop 的非终态记录本地收口为 failed。
       let repairCount = 0
       let retiredInflightCount = 0
@@ -5730,12 +5781,8 @@ export class AdminModule extends ModuleBase {
         (repairCount > 0 ? `, repaired ${repairCount} legacy dirty task(s)` : '') +
         (retiredInflightCount > 0 ? `, failed ${retiredInflightCount} retired in-flight task(s)` : ''),
       )
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        console.log('[Admin] No existing tasks data')
-      } else {
-        throw err  // assert 抛错或其他读取异常，不能静默
-      }
+    } else {
+      console.log('[Admin] No existing tasks data')
     }
   }
 
@@ -5825,9 +5872,7 @@ export class AdminModule extends ModuleBase {
     if (!filePath) {
       throw new Error('atomicWriteFile: filePath must be a non-empty string')
     }
-    const tempPath = `${filePath}.tmp`
-    await fs.writeFile(tempPath, content, 'utf-8')
-    await fs.rename(tempPath, filePath)
+    await writeFileDurable(filePath, content, { encoding: 'utf-8' })
   }
 
   private async saveData(): Promise<void> {
@@ -10319,14 +10364,13 @@ export class AdminModule extends ModuleBase {
     if (!isPathSafeSegment(params.module_id)) {
       throw Object.assign(new Error('Invalid module id'), { code: 'INVALID_MODULE_ID' })
     }
-    await fs.mkdir(this.moduleConfigsDir, { recursive: true })
     const filePath = path.join(this.moduleConfigsDir, `${params.module_id}.json`)
     const data = {
       module_id: params.module_id,
       config: params.config,
       updated_at: generateTimestamp(),
     }
-    await fs.writeFile(filePath, JSON.stringify(data, null, 2))
+    await writeJsonDurable(filePath, data, { spaces: 2 })
     // 同步内存缓存
     this.moduleEnvConfigCache.set(params.module_id, params.config)
     return { updated: true }
@@ -10423,12 +10467,11 @@ export class AdminModule extends ModuleBase {
       }
     }
 
-    await fs.mkdir(this.moduleConfigsDir, { recursive: true })
-    await fs.writeFile(filePath, JSON.stringify({
+    await writeJsonDurable(filePath, {
       module_id: moduleId,
       config: mergedConfig,
       updated_at: generateTimestamp(),
-    }, null, 2))
+    }, { spaces: 2 })
     this.moduleEnvConfigCache.set(moduleId, mergedConfig)
 
     // 2. 推送到所有运行中的 Memory 模块
@@ -12146,10 +12189,7 @@ export class AdminModule extends ModuleBase {
       }
     }
     const writeMarker = async (marker: Marker): Promise<void> => {
-      await fs.mkdir(path.dirname(markerPath), { recursive: true, mode: 0o700 })
-      const tmp = `${markerPath}.tmp-${process.pid}`
-      await fs.writeFile(tmp, JSON.stringify(marker), { mode: 0o600 })
-      await fs.rename(tmp, markerPath)
+      await writeJsonDurable(markerPath, marker, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
     }
 
     const existing = await readMarker()
@@ -12721,15 +12761,84 @@ export class AdminModule extends ModuleBase {
   }
 
 
+  private probeHealthWithTimeout(port: number): Promise<{ details?: Record<string, unknown> }> {
+    const HEALTH_PROBE_TIMEOUT_MS = 1000
+    let timer: NodeJS.Timeout | undefined
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('health probe timeout')), HEALTH_PROBE_TIMEOUT_MS)
+      timer.unref?.()
+    })
+    const callPromise = Promise.resolve().then(() =>
+      this.rpcClient.call<Record<string, never>, { details?: Record<string, unknown> }>(
+        port,
+        'health',
+        {},
+        this.config.moduleId,
+        undefined,
+        { timeoutMs: HEALTH_PROBE_TIMEOUT_MS },
+      ),
+    )
+    return Promise.race([callPromise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer)
+    })
+  }
+
+  private async collectStorageWarnings(
+    modules: ReadonlyArray<{ module_id: string; module_type: string; status: string; port?: number }>,
+    includeModuleManager = true,
+  ): Promise<StorageCorruptionWarning[]> {
+    const dataRoot = path.resolve(this.adminConfig.data_dir, '..')
+    const collected: StorageCorruptionWarning[] = [...(this.storageWarnings?.list() ?? [])]
+    if (typeof this.rpcClient.call === 'function') {
+      const probes: Array<Promise<{ details?: Record<string, unknown> }>> = []
+      if (includeModuleManager && typeof this.rpcClient.moduleManagerTargetPort === 'number' && this.rpcClient.moduleManagerTargetPort > 0) {
+        probes.push(this.probeHealthWithTimeout(this.rpcClient.moduleManagerTargetPort))
+      }
+      for (const mod of modules) {
+        if (mod.module_id === this.config.moduleId) continue
+        if (mod.status !== 'running' || typeof mod.port !== 'number' || mod.port <= 0) continue
+        probes.push(this.probeHealthWithTimeout(mod.port))
+      }
+      const results = await Promise.allSettled(probes)
+      for (const entry of results) {
+        if (entry.status !== 'fulfilled') continue
+        const rawWarnings = entry.value?.details?.storage_warnings
+        if (!Array.isArray(rawWarnings)) continue
+        for (const item of rawWarnings) {
+          if (!isStorageCorruptionWarning(item)) continue
+          collected.push({
+            ...item,
+            path: sanitizeRelativeStoragePath(item.path, dataRoot),
+            ...(item.quarantine_path
+              ? { quarantine_path: sanitizeRelativeStoragePath(item.quarantine_path, dataRoot) }
+              : {}),
+          })
+        }
+      }
+    }
+    const deduped = new Map<string, StorageCorruptionWarning>()
+    for (const warning of collected) {
+      deduped.set(`${warning.module_id}\0${warning.path}\0${warning.recorded_at}\0${warning.action}`, warning)
+    }
+    return Array.from(deduped.values())
+  }
+
   private async handleListModulesApi(_req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
-      const result = await this.rpcClient.callModuleManager<unknown, { modules: unknown[] }>(
+      const result = await this.rpcClient.callModuleManager<
+        unknown,
+        { modules: Array<{ module_id: string; module_type: string; status: string; pid?: number; port: number; last_health_status?: string }> }
+      >(
         'list_modules',
         {},
         this.config.moduleId
       )
+      const storageWarnings = await this.collectStorageWarnings(Array.isArray(result.modules) ? result.modules : [])
       res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify(result))
+      res.end(JSON.stringify({
+        ...result,
+        ...(storageWarnings.length > 0 ? { storage_warnings: storageWarnings } : {}),
+      }))
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       res.writeHead(500, { 'Content-Type': 'application/json' })
@@ -13616,6 +13725,11 @@ export class AdminModule extends ModuleBase {
     const mcpServers = this.mcpServerManager.list()
     const skills = this.skillManager.list().filter((s) => !isRetiredNonAgentSkill(s.name))
     const hasErrorModule = modules.some((m) => m.status === 'error' || m.status === 'stopped')
+    const storageWarnings = await this.collectStorageWarnings(modules, moduleManagerAvailable)
+    for (const warning of storageWarnings) {
+      const actionLabel = warning.action === 'quarantined' ? '已自动隔离损坏文件' : '损坏文件已阻断读取'
+      warnings.push(`存储异常 [${warning.module_id}] ${actionLabel}: ${warning.path} (${warning.kind})`)
+    }
 
     return {
       status: !moduleManagerAvailable || hasErrorModule ? 'degraded' : 'healthy',

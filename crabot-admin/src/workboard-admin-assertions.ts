@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { generateId } from 'crabot-shared'
+import { generateId, writeJsonDurable } from 'crabot-shared'
 
 const AUDIENCE = 'crabot-agent'
 const PURPOSE = 'admin_workboard_change'
@@ -211,10 +211,7 @@ export class WorkboardAdminAssertions {
   }
 
   private async persistUnlocked(state: PersistedAssertions): Promise<void> {
-    await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 })
-    const temporary = `${this.filePath}.tmp-${generateId()}`
-    await fs.writeFile(temporary, JSON.stringify(state), { mode: 0o600 })
-    await fs.rename(temporary, this.filePath)
+    await writeJsonDurable(this.filePath, state, { spaces: 0, mode: 0o600, ensureDirMode: 0o700 })
   }
 
   private async serialize<T>(action: () => Promise<T>): Promise<T> {

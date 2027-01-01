@@ -19,6 +19,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { createHmac, randomBytes } from 'node:crypto'
+import { writeFileDurable, writeJsonDurable } from 'crabot-shared'
 import { externalExecutionRestriction } from './execution-policy.js'
 import type {
   WorkerAdapter,
@@ -399,10 +400,7 @@ export class ActivationRegistry {
 
   private async persist(): Promise<void> {
     const state: RegistryStateFile = { version: 1, verifications: this.verifications }
-    await fs.mkdir(path.dirname(this.statePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${this.statePath}.tmp-${crypto.randomUUID()}`
-    await fs.writeFile(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 })
-    await fs.rename(tmpPath, this.statePath)
+    await writeJsonDurable(this.statePath, state, { spaces: 2, mode: 0o600, ensureDirMode: 0o700 })
   }
 
   private async loadKey(): Promise<Buffer> {
@@ -417,10 +415,7 @@ export class ActivationRegistry {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       const generated = randomBytes(32)
-      await fs.mkdir(path.dirname(this.keyPath), { recursive: true, mode: 0o700 })
-      const tmpPath = `${this.keyPath}.tmp-${process.pid}`
-      await fs.writeFile(tmpPath, generated, { mode: 0o600 })
-      await fs.rename(tmpPath, this.keyPath)
+      await writeFileDurable(this.keyPath, generated, { mode: 0o600, ensureDirMode: 0o700 })
       this.hmacKey = generated
       return generated
     }

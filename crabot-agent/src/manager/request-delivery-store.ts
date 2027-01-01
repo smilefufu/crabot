@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { sha256CanonicalJson } from 'crabot-shared'
+import { sha256CanonicalJson, syncDirectory, writeJsonDurable } from 'crabot-shared'
 import { AsyncMutex } from '../workers/async-mutex.js'
 import type { ConversationRequestRecord } from './conversation-request.js'
 import { parseRequestDeliveryAttempt, readRequestDeliveryConfirmation, readRequestDeliveryFile, isRequestDeliveryReceipt, type RequestDeliveryAttempt as Attempt, type RequestDeliveryReceipt as Receipt } from './request-runtime-metadata.js'
@@ -33,6 +33,7 @@ export class RequestDeliveryStore {
       await fs.mkdir(path.join(this.root, 'deliveries'), { recursive: true, mode: 0o700 })
       const handle = await fs.open(this.pending, 'wx', 0o600)
       try { await handle.writeFile(JSON.stringify(attempt)); await handle.sync() } finally { await handle.close() }
+      await syncDirectory(this.root)
       let invoked = false
       try {
         await authorize()
@@ -40,12 +41,7 @@ export class RequestDeliveryStore {
         const response = await send()
         if (!isRequestDeliveryReceipt(response)) throw new Error('DELIVERY_OUTCOME_UNKNOWN')
         const receipt: Receipt = { platform_message_id: response.platform_message_id, sent_at: response.sent_at }
-        const file = this.file(attempt.operation_id), temporary = `${file}.${randomUUID()}.tmp`
-        try {
-          const output = await fs.open(temporary, 'wx', 0o600)
-          try { await output.writeFile(JSON.stringify({ ...attempt, receipt })); await output.sync() } finally { await output.close() }
-          await fs.rename(temporary, file)
-        } finally { await fs.rm(temporary, { force: true }) }
+        await writeJsonDurable(this.file(attempt.operation_id), { ...attempt, receipt }, { spaces: 0, mode: 0o600 })
         await fs.rm(this.pending)
         return receipt
       } catch (error) { if (!invoked) await fs.rm(this.pending); throw error }

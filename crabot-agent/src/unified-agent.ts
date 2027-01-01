@@ -32,7 +32,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
-import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, detectSystemLocale, resolveLocale, type SupportedLocale, type VerifyExecutionReadyParams,
+import { assertWorkspaceExecutionAllowed, ModuleBase, RpcError, generateId, sha256CanonicalJson, detectSystemLocale, resolveLocale,
+  StorageWarningCollector, type DurableReadCorruptionEvent,
+  type SupportedLocale, type VerifyExecutionReadyParams,
   type VerifyExecutionReadyResult, type AgentCliExecutionRef, type ModuleConfig, type Event, type ModuleId,
   type ReconnectMcpServerParams, type ReconnectMcpServerResult } from 'crabot-shared'
 import { resolveTimezone } from './utils/time.js'
@@ -970,6 +972,10 @@ export class UnifiedAgent extends ModuleBase {
   /** True after startup reconciliation has settled, even when it failed. */
   private managerReconciliationSettled = false
   private runtimeClosing = false
+  private storageWarnings?: StorageWarningCollector
+  private readonly recordStorageWarning = (event: DurableReadCorruptionEvent): void => {
+    this.storageWarnings?.record(event)
+  }
   /** register() 后的 MCP 启动连接；关闭时只用于标记，不额外等待。 */
   private mcpStartupPromise?: Promise<void>
   /** register() 后的 CLI worker implementation 探测；关闭时不额外等待。 */
@@ -1041,6 +1047,11 @@ export class UnifiedAgent extends ModuleBase {
     }
 
     super(moduleConfig)
+    this.storageWarnings = new StorageWarningCollector({
+      moduleId: moduleConfig.moduleId,
+      dataDir: getDataRootDir(),
+    })
+    this.builtinBgRegistry.setStorageWarningHandler(this.recordStorageWarning)
     const builtinMcpCatalogue = createBuiltinMcpCatalogue(path.resolve(__dirname, '../..'), getDataRootDir())
     // A system Agent keeps its Core-only route, including after a lost connection or installation change.
     const systemMcp = requiresManagedWork()
@@ -1416,6 +1427,7 @@ export class UnifiedAgent extends ModuleBase {
     this.grandfatherBootstrapStore = new GrandfatherBootstrapStore(getAgentDataDir())
 
     this.managerStack = buildManagerStack({
+      onStorageWarning: this.recordStorageWarning,
       coreRuntimeBearer: () => ConfigLoader.getRuntimeBearer(),
       dataRoot: getDataRootDir(),
       reflectionEvidence: {
@@ -5464,7 +5476,7 @@ export class UnifiedAgent extends ModuleBase {
       const fallback = executionObservation({ role: 'worker', impl: incarnation.impl, source: 'legacy', state: 'legacy_unknown',
         worker_id: found.worker.worker_id, incarnation_id: incarnation.incarnation_id,
         constraints: ['无该化身执行事实记录；不从当前配置补推历史工具。'] })
-      return incarnation.incarnation_id ? readObservation(observationFile(path.join(getAgentDataDir(), 'workers'), found.worker.worker_id, incarnation.incarnation_id), fallback) : fallback
+      return incarnation.incarnation_id ? readObservation(observationFile(path.join(getAgentDataDir(), 'workers'), found.worker.worker_id, incarnation.incarnation_id), fallback, { onWarning: this.recordStorageWarning }) : fallback
     }))
     let requestAuthority: import('./manager/read-model.js').WorkerRequestAuthorityView | undefined
     const binding = found.worker.origin.request
@@ -5819,6 +5831,7 @@ export class UnifiedAgent extends ModuleBase {
   private traceCursorStore(): TraceCursorStore {
     if (!this.traceCursorStoreInstance) {
       this.traceCursorStoreInstance = new TraceCursorStore(path.join(getAgentDataDir(), 'trace-cursors'))
+      this.traceCursorStoreInstance.setStorageWarningHandler(this.recordStorageWarning)
     }
     return this.traceCursorStoreInstance
   }
@@ -6424,6 +6437,7 @@ export class UnifiedAgent extends ModuleBase {
       // peak_event_loop_lag_ms：自启动以来观察到的最大 lag
       last_event_loop_lag_ms: this.lastEventLoopLagMs,
       peak_event_loop_lag_ms: this.peakEventLoopLagMs,
+      ...(this.storageWarnings?.toHealthField() ?? {}),
     }
   }
 
@@ -6750,7 +6764,11 @@ export class UnifiedAgent extends ModuleBase {
         void stack.registry.resumeInterruptedEpisodes().catch((error) => {
           console.error(`[${this.config.moduleId}] Manager startup resume failed:`, error)
         })
-        await this.agentHandler?.releaseRecoveredWorkerEntityExits()
+        try {
+          await this.agentHandler?.releaseRecoveredWorkerEntityExits()
+        } catch (error) {
+          console.error(`[${this.config.moduleId}] releaseRecoveredWorkerEntityExits failed (non-fatal):`, error)
+        }
         // Candidate sweeps can keep requeuing; recovery and liveness must not wait for convergence.
         if (continuationStartupReady) void stack.startContinuationReconciliation().catch(error => {
           console.error(`[${this.config.moduleId}] continuation reconciliation failed:`, error)
@@ -6772,6 +6790,9 @@ export class UnifiedAgent extends ModuleBase {
         if (this.runtimeClosing) return
         stack.harness.startLivenessSweep()
         this.startObservabilityRetention()
+      })
+      .catch((error) => {
+        console.error(`[${this.config.moduleId}] manager stack post-reconciliation setup failed (non-fatal):`, error)
       })
   }
 

@@ -9,6 +9,7 @@
 import { promises as fs } from 'fs'
 import { dirname, join } from 'path'
 import { randomBytes } from 'crypto'
+import { writeFileDurable } from 'crabot-shared'
 import type { NormalizedTraceEvent, WorkerSubagentSummary } from '../types.js'
 
 interface CopyHeader {
@@ -111,11 +112,9 @@ export class NativeTraceCopyStore {
       lines.push(redact(JSON.stringify(event)))
     }
     await fs.mkdir(join(this.rootDir, encodeURIComponent(workerId)), { recursive: true, mode: 0o700 })
-    const tmpPath = `${filePath}.tmp-${randomBytes(6).toString('hex')}`
     if (rewrite) {
       // 新 header：整文件重写（已有内容属于旧化身）。
-      await fs.writeFile(tmpPath, lines.join('\n') + '\n', { mode: 0o600 })
-      await fs.rename(tmpPath, filePath)
+      await writeFileDurable(filePath, lines.join('\n') + '\n', { mode: 0o600, ensureDirMode: 0o700 })
     } else {
       await fs.appendFile(filePath, lines.join('\n') + '\n', { mode: 0o600 })
     }
@@ -237,10 +236,8 @@ export class NativeTraceCopyStore {
         seq,
         incarnation_fingerprint: fingerprint,
       }
-      const tmpPath = `${filePath}.tmp-${randomBytes(6).toString('hex')}`
       // 只替换 header；已经脱敏的原始 event 行按字节保留，不再经过第二次 redaction。
-      await fs.writeFile(tmpPath, `${JSON.stringify(replacement)}\n${body}`, { mode: 0o600 })
-      await fs.rename(tmpPath, filePath)
+      await writeFileDurable(filePath, `${JSON.stringify(replacement)}\n${body}`, { mode: 0o600 })
       return { events: this.eventsFromRaw(raw) }
     })
     // 后续 append 必须排在 header 升级之后，避免将旧副本误判为另一化身而覆盖。
@@ -467,10 +464,7 @@ export class NativeTraceCopyStore {
       redact(JSON.stringify(header)),
       ...events.map((event) => redact(JSON.stringify(event))),
     ]
-    await fs.mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
-    const tmpPath = `${filePath}.tmp-${randomBytes(6).toString('hex')}`
-    await fs.writeFile(tmpPath, `${lines.join('\n')}\n`, { mode: 0o600 })
-    await fs.rename(tmpPath, filePath)
+    await writeFileDurable(filePath, `${lines.join('\n')}\n`, { mode: 0o600, ensureDirMode: 0o700 })
   }
 
   private async readSubagentHeader(filePath: string): Promise<SubagentCopyHeader | null> {

@@ -12,6 +12,7 @@ import {
   type ChannelCatalogItem,
 } from './channel-catalog.js'
 import { assertTrustedRegistryOrigin, CHANNEL_NPM_REGISTRY, type FetchMetadataOptions } from './channel-package.js'
+import { writeJsonDurable } from 'crabot-shared'
 
 export const CHANNEL_REGISTRY_PACKAGE_NAME = '@crabot/channel-registry'
 export const CHANNEL_REGISTRY_SCHEMA_VERSION = 1
@@ -512,15 +513,7 @@ export class ChannelRegistryStore {
 
   private async writeCache(record: CachedRegistryRecord): Promise<void> {
     const operation = this.cacheWrites.then(async () => {
-      await fs.mkdir(this.directory, { recursive: true })
-      const target = this.cachePath()
-      const tmp = `${target}.tmp-${process.pid}-${Date.now()}`
-      try {
-        await fs.writeFile(tmp, JSON.stringify(record, null, 2), 'utf8')
-        await fs.rename(tmp, target)
-      } finally {
-        await fs.rm(tmp, { force: true })
-      }
+      await writeJsonDurable(this.cachePath(), record, { spaces: 2 })
     })
     this.cacheWrites = operation.catch(() => {})
     return operation
