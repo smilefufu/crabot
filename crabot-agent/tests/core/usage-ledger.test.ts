@@ -3,6 +3,8 @@ import { promises as fs } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { HarnessUsageLedger } from '../../src/core/usage-ledger.js'
+import { TraceStore } from '../../src/core/trace-store.js'
+import { recordEngineLlmResponse } from '../../src/engine/sub-agent-trace.js'
 import { ManagerLoop } from '../../src/manager/loop.js'
 import { ManagerSessionStore } from '../../src/manager/session-store.js'
 import { wrapAdapterWithUsageScope, type LLMAdapter } from '../../src/engine/llm-adapter-types.js'
@@ -266,6 +268,103 @@ describe('HarnessUsageLedger', () => {
     expect(summary.by_actor[0].actor_kind).toBe('manager')
     expect(summary.by_channel[0].channel_platform).toBe('feishu')
     expect(summary.by_model[0].model_id).toBe('live-manager-model')
+  })
+
+  it('backfills completed Subagent calls from real running upserts and completion patches exactly once', async () => {
+    const store = new TraceStore(100, tracesDir)
+    const trace = store.startTrace({ module_id: 'sub-agent', trigger: { type: 'sub_agent_call', summary: 'test' } })
+    recordEngineLlmResponse(store, trace.trace_id, {
+      responseId: 'r1', turnNumber: 1, assistantText: 'hello', stopReason: 'end_turn', toolCallsCount: 0,
+      llmStartedAtMs: Date.now(), llmCallMs: 1, modelId: 'test', usage: { inputTokens: 100, outputTokens: 10 },
+    })
+    store.endTrace(trace.trace_id, 'completed')
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    expect((await ledger.recalculateFromHistory({ tracesDir })).added_from_traces).toBe(1)
+    expect((await ledger.recalculateFromHistory({ tracesDir })).added_from_traces).toBe(0)
+    expect(ledger.querySummary({ period: 'all' }).by_actor).toMatchObject([
+      { actor_kind: 'subagent', total_tokens: 110 },
+    ])
+  })
+
+  it('estimates nonempty historical replies with placeholder usage and preserves cached provider usage', async () => {
+    const spans = [0, 10].map(cache => ({
+      type: 'llm_call', span_id: 's' + cache, status: 'completed',
+      details: { assistant_text: 'hello', usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: cache } },
+    }))
+    await fs.writeFile(path.join(tracesDir, 'history.jsonl'), JSON.stringify({ trace_id: 't', spans }) + '\n')
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    await ledger.recalculateFromHistory({ tracesDir })
+    const { totals } = ledger.querySummary({ period: 'all' })
+    expect(totals.precision).toMatchObject({ exact_calls: 1, estimated_calls: 1 })
+    expect(totals.total_tokens).toBeGreaterThan(10)
+  })
+
+  function codexWorker(closed = false): LedgerWorker {
+    const now = new Date().toISOString()
+    return {
+      worker_id: 'w1', manager_key: 'admin-web::admin-chat' as LedgerWorker['manager_key'],
+      task: { id: 't1', title: 'Codex', status: closed ? 'closed' : 'running', created_at: now },
+      origin: { trigger_type: 'message' },
+      report_to: { channel_id: 'admin-web', session_id: 'admin-chat' },
+      incarnations: [{
+        seq: 1, impl: 'codex', session_ref: 'sess-1', workspace: path.join(tempDir, 'project'),
+        state: closed ? 'exited' : 'running', started_at: now,
+      }],
+      updated_at: now,
+    }
+  }
+
+  const count = { type: 'event_msg', payload: { type: 'token_count', info: {
+    total_token_usage: { input_tokens: 100, output_tokens: 10 },
+  } } }
+
+  it.each(['codex_home', 'runtime_root', 'default'])('retries missing closed Codex rollouts using %s', async source => {
+    const runtime = source === 'default' ? path.join(tempDir, 'worker-runtime', 'w1') : path.join(tempDir, 'isolated')
+    const home = source === 'codex_home' ? path.join(tempDir, 'provider') : path.join(runtime, '.codex')
+    const dir = path.join(tempDir, 'worker-adapters', 'codex', 'w1')
+    if (source !== 'default') {
+      await fs.mkdir(dir, { recursive: true })
+      const meta = { session_id: 'sess-1', runtime_root: runtime, codex_home: source === 'codex_home' ? home : undefined }
+      await fs.writeFile(path.join(dir, 'meta-1.json'), JSON.stringify(meta))
+    }
+    const sessions = path.join(home, 'sessions')
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    const workers = [codexWorker(true)]
+    const externalOptions = { codexHomeDir: path.join(tempDir, 'empty') }
+    await ledger.initialize()
+    expect(await ledger.syncExternalHarnessWorkers(workers, externalOptions)).toBe(0)
+    await fs.mkdir(sessions, { recursive: true })
+    await fs.writeFile(path.join(sessions, 'rollout-sess-1.jsonl'), JSON.stringify(count) + '\n')
+    expect(await ledger.syncExternalHarnessWorkers(workers, externalOptions)).toBe(1)
+    await ledger.recalculateFromHistory({ workers, externalOptions })
+    expect(ledger.querySummary({ period: 'all' }).totals.total_tokens).toBe(110)
+  })
+
+  it.each([false, true])('replaces earlier Codex sources across reads, recalculation and restart (closed=%s)', async closed => {
+    const workers = [codexWorker(closed)]
+    const externalOptions = { codexHomeDir: tempDir }
+    const sessions = path.join(tempDir, 'sessions')
+    await fs.mkdir(sessions)
+    const ledger = new HarnessUsageLedger(ledgerDir)
+    await ledger.initialize()
+    const append = async (event: object) => {
+      await fs.appendFile(path.join(sessions, 'rollout-sess-1.jsonl'), JSON.stringify(event) + '\n')
+      await ledger.syncExternalHarnessWorkers(workers, externalOptions)
+      await ledger.flush()
+      return ledger.querySummary({ period: 'all' }).totals
+    }
+    const message = { type: 'response_item', payload: { type: 'message', role: 'assistant', content: 'hi' } }
+    expect((await append(message)).precision.estimated_calls).toBe(1)
+    expect(await append(count)).toMatchObject({ call_count: 1, total_tokens: 110 })
+    const usage = { type: 'token_usage_record', payload: { response_id: 'r1', usage: { input_tokens: 30, output_tokens: 5 } } }
+    expect(await append(usage)).toMatchObject({ call_count: 1, total_tokens: 35 })
+    expect(await append({ ...usage, payload: { ...usage.payload, response_id: 'r2' } })).toMatchObject({ call_count: 2, total_tokens: 70 })
+    expect((await ledger.recalculateFromHistory({ workers, externalOptions })).added_from_external_workers).toBe(0)
+    const restored = new HarnessUsageLedger(ledgerDir)
+    await restored.initialize()
+    expect(restored.querySummary({ period: 'all' }).totals).toMatchObject({
+      call_count: 2, total_tokens: 70, precision: { exact_calls: 2, estimated_calls: 0 },
+    })
   })
 
   it('harvests Claude Code and Codex workers with mutually exclusive Codex token events (no double-counting)', async () => {

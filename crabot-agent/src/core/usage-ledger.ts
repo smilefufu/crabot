@@ -374,7 +374,9 @@ export class HarnessUsageLedger {
   private readonly externalWatermarks = new Map<string, FileWatermark>()
   private readonly memoryWatermarks = new Map<string, FileWatermark>()
   private readonly finalizedExternalWorkers = new Set<string>()
+  private readonly terminalCodexFiles = new Map<string, string[]>()
   private readonly codexIndices = new Map<string, CodexRootIndex>()
+  private readonly codexSources = new Map<string, { rank: number; ids: Set<string> }>()
   private initialized = false
   private initPromise?: Promise<void>
   private recalculatePromise?: Promise<HarnessUsageRecalculateResult>
@@ -422,11 +424,7 @@ export class HarnessUsageLedger {
     try {
       const parsed = JSON.parse(trimmed) as UsageLedgerRecord
       if (parsed && parsed.v === 1 && typeof parsed.id === 'string' && typeof parsed.ts === 'string') {
-        const existing = this.recordsById.get(parsed.id)
-        if (!existing || parsed.total_tokens > existing.total_tokens) {
-          this.recordsById.set(parsed.id, parsed)
-          return true
-        }
+        return this.mergeRecord(parsed)
       }
     } catch {
       /* skip malformed line */
@@ -465,6 +463,38 @@ export class HarnessUsageLedger {
     return loaded
   }
 
+  // Older monthly files may already contain all three ID families for one rollout.
+  // Match harvestCodexWorkerFile's preference: structured usage > token_count > estimate.
+  private acceptCodexSource(rec: UsageLedgerRecord): boolean {
+    const prefix = `ext:codex:${rec.worker_id}:`
+    const split = rec.id.indexOf(':', prefix.length)
+    if (split === -1 || !rec.id.startsWith(prefix)) return true
+    const rollout = rec.id.slice(0, split)
+    const isCount = /^(?:cum-\d+-\d+|tc-\d+)$/.test(rec.id.slice(split + 1))
+    const rank = rec.usage_source === 'estimated' ? 0 : isCount ? 1 : 2
+    const source = this.codexSources.get(rollout)
+    if (source && source.rank > rank) return false
+    if (source?.rank === rank) {
+      source.ids.add(rec.id)
+    } else {
+      for (const id of source?.ids ?? []) this.recordsById.delete(id)
+      this.codexSources.set(rollout, { rank, ids: new Set([rec.id]) })
+    }
+    return true
+  }
+
+  private mergeRecord(rec: UsageLedgerRecord): boolean {
+    if (rec.actor_kind === 'codex_worker' && !this.acceptCodexSource(rec)) return false
+    const existing = this.recordsById.get(rec.id)
+    if (existing) {
+      const exact = rec.usage_source === 'provider' && rec.total_tokens > 0
+      const wasExact = existing.usage_source === 'provider' && existing.total_tokens > 0
+      if (exact === wasExact ? existing.total_tokens >= rec.total_tokens : wasExact) return false
+    }
+    this.recordsById.set(rec.id, rec)
+    return true
+  }
+
   /** Synchronously accepts an observed usage event and queues durable append. */
   record(event: ObservedLlmUsageEvent): boolean {
     const input = safeNonNegInt(event.input_tokens)
@@ -472,11 +502,6 @@ export class HarnessUsageLedger {
     const cacheRead = safeNonNegInt(event.cache_read_tokens)
     const cacheCreation = safeNonNegInt(event.cache_creation_tokens)
     const total = input + output + cacheRead + cacheCreation
-
-    const existing = this.recordsById.get(event.id)
-    if (existing && existing.total_tokens >= total) {
-      return false
-    }
 
     const channelPlatform = sanitizeChannelPlatform(event.manager_key)
     const rec: UsageLedgerRecord = {
@@ -502,7 +527,7 @@ export class HarnessUsageLedger {
       tool_calls: safeNonNegInt(event.tool_calls),
     }
 
-    this.recordsById.set(rec.id, rec)
+    if (!this.mergeRecord(rec)) return false
     this.enqueuePersist([rec])
     return true
   }
@@ -555,6 +580,7 @@ export class HarnessUsageLedger {
       const startedAt = Date.now()
       await this.initialize()
       this.finalizedExternalWorkers.clear()
+      this.terminalCodexFiles.clear()
       const memoryLoaded = await this.syncMemoryLedgerFiles(true)
       const addedFromTraces = options.tracesDir
         ? await this.backfillFromTracesDir(options.tracesDir)
@@ -625,6 +651,7 @@ export class HarnessUsageLedger {
       relatedTaskId?: string
       triggerType?: string
       readonly spansByKey: Map<string, ExtractedSpan>
+      readonly pending: Map<string, Record<string, unknown>>
       readonly toolSpansByResponseId: Map<string, Set<string>>
     }
 
@@ -635,6 +662,7 @@ export class HarnessUsageLedger {
         bucket = {
           traceId,
           spansByKey: new Map(),
+          pending: new Map(),
           toolSpansByResponseId: new Map(),
         }
         buckets.set(traceId, bucket)
@@ -658,6 +686,11 @@ export class HarnessUsageLedger {
         return
       }
 
+      // TraceStore writes a running upsert followed by a patch, often without a final snapshot.
+      if ((spanType === 'llm_call' || spanType === 'rpc_call') && typeof span.span_id === 'string') {
+        if (status === 'running') bucket.pending.set(span.span_id, span)
+        else bucket.pending.delete(span.span_id)
+      }
       const isLlmCall = spanType === 'llm_call' && status === 'completed'
       const isCompletedLlmRpc = spanType === 'rpc_call' && details.kind === 'llm_request' && status === 'completed'
       if (!isLlmCall && !isCompletedLlmRpc) return
@@ -686,16 +719,17 @@ export class HarnessUsageLedger {
         output = safeNonNegInt(rawUsage.outputTokens ?? rawUsage.output_tokens)
         cacheRead = safeNonNegInt(rawUsage.cacheReadTokens ?? rawUsage.cache_read_tokens)
         cacheCreate = safeNonNegInt(rawUsage.cacheCreationTokens ?? rawUsage.cache_creation_tokens)
-      } else if (isLlmCall) {
-        const assistantText = typeof details.assistant_text === 'string' ? details.assistant_text : ''
-        output = assistantText ? estimateTextTokens(assistantText) : 1
-        input = Math.max(1, safeNonNegInt(details.schema_bytes) > 0 ? Math.round(safeNonNegInt(details.schema_bytes) / 4) : 32)
-        usageSource = 'estimated'
-      } else {
-        return
       }
-
-      if (input + output + cacheRead + cacheCreate === 0 && !isLlmCall) return
+      if (input + output + cacheRead + cacheCreate === 0) {
+        if (!isLlmCall) return
+        const assistantText = typeof details.assistant_text === 'string' ? details.assistant_text : ''
+        const schemaBytes = safeNonNegInt(details.schema_bytes)
+        if (!rawUsage || assistantText.trim() || details.tool_calls_count || schemaBytes || details.input_summary) {
+          output = assistantText ? estimateTextTokens(assistantText) : 1
+          input = schemaBytes > 0 ? Math.max(1, Math.round(schemaBytes / 4)) : 32
+          usageSource = 'estimated'
+        }
+      }
 
       const rawPurpose = typeof details.purpose === 'string' ? details.purpose : undefined
       const purpose: HarnessCallPurpose =
@@ -706,6 +740,15 @@ export class HarnessUsageLedger {
             : 'inference'
 
       const prev = bucket.spansByKey.get(dedupKey)
+      // A matching RPC and LLM span can disagree. Never mix estimated and provider counts.
+      if (prev && (prev.usage_source === usageSource || prev.usage_source === 'provider')) {
+        const keepExact = prev.usage_source !== usageSource
+        input = keepExact ? prev.input_tokens : Math.max(input, prev.input_tokens)
+        output = keepExact ? prev.output_tokens : Math.max(output, prev.output_tokens)
+        cacheRead = Math.max(cacheRead, prev.cache_read_tokens)
+        cacheCreate = Math.max(cacheCreate, prev.cache_creation_tokens)
+        usageSource = prev.usage_source
+      }
       const modelId =
         (typeof details.model_id === 'string' && details.model_id) ||
         (typeof details.model === 'string' && details.model) ||
@@ -726,11 +769,11 @@ export class HarnessUsageLedger {
         provider_id: (typeof details.provider_id === 'string' ? details.provider_id : undefined) ?? prev?.provider_id,
         format: (typeof details.format === 'string' ? details.format : undefined) ?? prev?.format,
         model_id: modelId,
-        input_tokens: Math.max(input, prev?.input_tokens ?? 0),
-        output_tokens: Math.max(output, prev?.output_tokens ?? 0),
-        cache_read_tokens: Math.max(cacheRead, prev?.cache_read_tokens ?? 0),
-        cache_creation_tokens: Math.max(cacheCreate, prev?.cache_creation_tokens ?? 0),
-        usage_source: rawUsage ? 'provider' : (prev?.usage_source ?? usageSource),
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cacheRead,
+        cache_creation_tokens: cacheCreate,
+        usage_source: usageSource,
         response_id: responseId ?? prev?.response_id,
         tool_calls: Math.max(directTools, prev?.tool_calls ?? 0),
       })
@@ -752,6 +795,12 @@ export class HarnessUsageLedger {
           (traceObj && typeof traceObj.trace_id === 'string' && traceObj.trace_id) ||
           fallbackTraceId
         const bucket = getBucket(lineTraceId)
+
+        if (rec.type === 'span_patch' && typeof rec.span_id === 'string' && rec.patch && typeof rec.patch === 'object') {
+          const pending = bucket.pending.get(rec.span_id)
+          if (pending) observeSpan(bucket, { ...pending, ...rec.patch })
+          return
+        }
 
         if (typeof rec.kind === 'string') bucket.kind = rec.kind
         if (typeof rec.module_id === 'string') bucket.moduleId = rec.module_id
@@ -828,8 +877,8 @@ export class HarnessUsageLedger {
    * Incrementally harvests token usage from external CLI workers (`claude-code` and `codex`)
    * explicitly spawned and tracked by Crabot's `WorkerHarness` in `LedgerStore`.
    *
-   * Terminal incarnations already harvested are skipped on routine queries (bypassed when
-   * `options.forceRescan` is true during manual historical recalculation).
+   * For terminal Codex workers cache resolved files, not a permanent "done" bit:
+   * the CLI can flush its final usage after the worker exits.
    */
   async syncExternalHarnessWorkers(
     workers: ReadonlyArray<LedgerWorker>,
@@ -878,26 +927,51 @@ export class HarnessUsageLedger {
           }
           if (isTerminal) this.finalizedExternalWorkers.add(incKey)
         } else if (inc.impl === 'codex') {
-          const candidateRoots = [
-            path.join(codexHomeDir, 'sessions'),
-            ...(inc.workspace ? [path.join(inc.workspace, '.codex', 'sessions')] : []),
-          ]
-          for (const sessionsRoot of candidateRoots) {
-            if (!codexRootsToRefresh.has(sessionsRoot)) {
-              await this.refreshCodexRootIndex(sessionsRoot, forceRescan)
-              codexRootsToRefresh.add(sessionsRoot)
-            }
-            const rolloutFiles = this.lookupCodexRollouts(sessionsRoot, inc.session_ref)
-            for (const rollout of rolloutFiles) {
-              added += await this.harvestCodexWorkerFile(rollout, worker.worker_id, worker.manager_key)
+          let files = !forceRescan && isTerminal ? this.terminalCodexFiles.get(incKey) : undefined
+          if (!files) {
+            const homes = await this.codexHomes(worker.worker_id, inc.seq, inc.workspace, codexHomeDir)
+            for (const home of homes) {
+              const sessionsRoot = path.join(home, 'sessions')
+              if (!codexRootsToRefresh.has(sessionsRoot)) {
+                await this.refreshCodexRootIndex(sessionsRoot, forceRescan)
+                codexRootsToRefresh.add(sessionsRoot)
+              }
+              files = this.lookupCodexRollouts(sessionsRoot, inc.session_ref)
+              if (files.length) break
             }
           }
-          if (isTerminal) this.finalizedExternalWorkers.add(incKey)
+          if (!files?.length) continue
+          let readable = true
+          for (const rollout of files) {
+            const result = await this.harvestCodexWorkerFile(rollout, worker.worker_id, worker.manager_key)
+            if (result === undefined) readable = false
+            else added += result
+          }
+          if (isTerminal && readable) this.terminalCodexFiles.set(incKey, files)
+          else this.terminalCodexFiles.delete(incKey)
         }
       }
       await yieldEventLoop()
     }
     return added
+  }
+
+  private async codexHomes(workerId: string, seq: number, workspace: string | undefined, fallback: string): Promise<Set<string>> {
+    const agentDir = path.dirname(this.ledgerDir)
+    const homes = new Set<string>()
+    // Mirror CodexWorkerAdapter's per-incarnation home, including admin-provider overrides.
+    const metaPath = path.join(agentDir, 'worker-adapters', 'codex', workerId, `meta-${seq}.json`)
+    try {
+      const meta = JSON.parse(await fsp.readFile(metaPath, 'utf8'))
+      if (typeof meta?.codex_home === 'string' && meta.codex_home) homes.add(meta.codex_home)
+      if (typeof meta?.runtime_root === 'string' && meta.runtime_root) homes.add(path.join(meta.runtime_root, '.codex'))
+    } catch {
+      // Metadata may have been collected before the rollout.
+    }
+    homes.add(path.join(agentDir, 'worker-runtime', workerId, '.codex'))
+    if (workspace) homes.add(path.join(workspace, '.codex'))
+    homes.add(fallback)
+    return homes
   }
 
   private async refreshCodexRootIndex(sessionsRoot: string, forceRescan: boolean): Promise<void> {
@@ -1083,9 +1157,9 @@ export class HarnessUsageLedger {
     filePath: string,
     workerId: string,
     managerKey: string,
-  ): Promise<number> {
+  ): Promise<number | undefined> {
     const stat = await fsp.stat(filePath).catch(() => null)
-    if (!stat || !stat.isFile()) return 0
+    if (!stat || !stat.isFile()) return undefined
     const prev = this.externalWatermarks.get(filePath)
     if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) return 0
 
@@ -1228,7 +1302,7 @@ export class HarnessUsageLedger {
         }
       })
     } catch {
-      return 0
+      return undefined
     }
 
     // Mutually exclusive: prefer structured `token_usage_record` when present to prevent
