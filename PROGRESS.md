@@ -1,5 +1,12 @@
 # Crabot 项目进度
 
+### 异常掉电耐受存储与损坏收敛（2027-01-01，PR #323 已合并）
+
+- PR [#323](https://github.com/smilefufu/crabot/pull/323)（squash merge `5b19add4`，`@claude` Approve/`merge-gate` [run `53113206262`](https://github.com/smilefufu/crabot/actions/runs/53113206262)、`i18n Check` [run `53113206263`](https://github.com/smilefufu/crabot/actions/runs/53113206263) 均 `success`）：依据 `crabot-docs` `b8f484d`（Spec `2027-01-01-power-loss-durable-storage-design.md` D1–D5、`protocol-admin.md` `v0.5.33` §3.5.1），全面消除 NTFS 异常掉电零填充（`0x00`）导致的单文件损坏崩溃循环：
+  - **D1–D4（共享落盘原语、启动隔离与 A/B 损坏分级）**：`crabot-shared/src/durable-storage.ts` 统一 `open('wx', mode) -> write -> fchmod -> fsync -> close -> renameWithRetry -> syncDirectory` 与 `readJsonDurable`/`Sync` 损坏分类，迁移 `crabot-core`、`crabot-admin`（21 模块及入口）与 `crabot-agent`（~35 处存储，保留既有 Windows ACL 与只读迁移边界）；在 `AgentHandler.releaseRecoveredWorkerEntityExits` 与 `UnifiedAgent.startManagerStackReconciliation` 隔离启动恢复异常，B 类可重建状态（`port-allocations.json`、`bg-entities/registry.json`、`managers/*/running.json`、`workers/*/native-activity.json`、`trace-cursors/*.json`）自动隔离至 `<file>.corrupt.<ts>` 并回退空态，A 类核心配置与账本严格 fail-closed 保留损坏现场，三端均补齐静态反回归守卫。
+  - **D5（脱敏健康告警与 `/modules` 展示）**：新增 `StorageWarningCollector`（相对路径脱敏、上限 50 条去重）通过 `HealthResult.details.storage_warnings` 透传至 `get_system_health`、`GET /api/modules`（1 秒 fail-open 探测）及 Admin Web `/modules` 双语告警横幅。
+- **非阻塞后续记录（`@claude` 审校及合并跟踪）**：`conversation-request` 路径新建 `ManagerSessionStore` 尚未接 `onWarning`；Admin `collectStorageWarnings` 当前探测全部运行中模块，后续可按协议收窄至声明 `storage_warnings` 的模块；`tests/core/workspace-background-processes.test.ts` 第 60/131 行既有 `(registry as any).readFile.bind` 失败由 `main` 既有重命名遗留导致，留待单独修复。
+
 ### v2026.12.29.1 / 0.9.0-rc.7 全 5 平台预览版（2026-12-29，已公开发包）
 
 - [发布页](https://github.com/smilefufu/crabot/releases/tag/v2026.12.29.1)（标题：`Crabot v2026.12.29.1 (0.9.0-rc.7)`，`Latest`，`candidate_only=true`，`release_signed=false`），源码锁定 `75384d6f5fc1aec4d71c66a0e07ae35ad522ff04`（收录双语 i18n #314/#315、官方渠道拆仓及 SDK 0.1.1 / Slack Win11 ARM64 / 微信文件句柄 #312/#313/#316/#321/`0210912bc`、Provider 并发闸门与重连聚拢 #318、单次 JSON 兼容 #320、LLM 流式 TTFB 对齐与 15 分钟连接恢复收敛 #322、实例存活锁恢复 #317 及渠道落盘/状态修复 `139bb85e2`/`3647f4a55`），共 21 个公开附件（5 平台桌面候选包 + 5 份 `.sha256` + [0.9.0-rc.7-verification.json](https://github.com/smilefufu/crabot/releases/download/v2026.12.29.1/0.9.0-rc.7-verification.json) + 5 平台 CLI 归档 + 5 份 `.sha256`）：
