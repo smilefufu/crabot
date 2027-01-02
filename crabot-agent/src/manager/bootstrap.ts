@@ -234,7 +234,7 @@ export interface BootstrapDeps {
    *  callNonStreaming 记账消费,用于消费「sleep 窗口之外落地的变更」。 */
   readonly runtimeConfigAppliedGeneration?: () => number
   /** Re-resolves the active builtin worker slot during retry-stage hot-reload. */
-  readonly resolveBuiltinModelConfig?: () => import('../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../engine/llm-adapter-types.js').LLMConfigSwap>
+  readonly resolveBuiltinModelConfig?: (context?: { readonly workerId: string; readonly managerKey?: string }) => import('../engine/llm-adapter-types.js').LLMConfigSwap | Promise<import('../engine/llm-adapter-types.js').LLMConfigSwap>
   readonly onLlmRetry?: import('./registry.js').ManagerRegistryDeps['onLlmRetry']
   /** manager 的槽位思考强度(随 powerful slot),thunk 以支持热更;返回 undefined = 跟随默认 */
   readonly managerThinking?: () => import('../engine/llm-adapter-types.js').LLMThinkingConfig | undefined
@@ -256,6 +256,7 @@ export interface BootstrapDeps {
   readonly memoryServerFor: (ctx: MemoryTaskContext) => McpServer
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
+  readonly getUsageSummary?: import('./tools/crabot-info.js').CrabotInfoToolsDeps['getUsageSummary']
   readonly getMcpLiveStatuses?: () => ReadonlyArray<import('crabot-shared').McpServerLiveStatus>
   readonly syncRuntimeConfig?: () => Promise<void>
   /** 返回当前已连接、供 Manager 按 episode 权限过滤的外部 MCP 工具定义。 */
@@ -1263,6 +1264,7 @@ export function buildManagerStack(deps: BootstrapDeps): ManagerStack {
         memoryServer: deps.memoryServerFor(memoryContext),
         callAdmin: deps.callAdmin,
         getRuntimeConfigSummary: deps.getRuntimeConfigSummary,
+        ...(deps.getUsageSummary ? { getUsageSummary: deps.getUsageSummary } : {}),
         profile,
         faceState,
         candidatePermissions: managerPermissions ?? undefined,

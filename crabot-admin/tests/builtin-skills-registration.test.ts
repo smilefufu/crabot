@@ -149,6 +149,7 @@ describe('仓库 builtins/skills 载荷', () => {
       ].sort()).toEqual([
         'browser-interaction-test-check', 'web-page-visual-check', 'pptx-source-to-delivery',
         'tmp-page',
+        'harness-wrapped-report',
         'scrapling-official',
         'writing-plans',
         'systematic-debugging',

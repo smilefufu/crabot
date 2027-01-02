@@ -46,10 +46,27 @@ export const INSPECT_CRABOT_VIEWS = [
   'config',
   'capabilities',
   'status',
+  'usage',
   ...INSPECT_CRABOT_DOMAIN_VIEWS,
 ] as const
 
+export interface InspectCrabotUsageParams {
+  readonly period?: 'today' | '7d' | '30d' | 'year' | 'all' | 'custom'
+  readonly start?: string
+  readonly end?: string
+}
+
 const DOMAIN_VIEW_SET: ReadonlySet<string> = new Set(INSPECT_CRABOT_DOMAIN_VIEWS)
+
+/**
+ * 返回 inspect_crabot 指定视图所需的 CliDomain 读权限。
+ * view='usage' 暴露全实例跨渠道用量与作息画像，必须受 cli_access.agent 读取/写入权限门控。
+ */
+export function requiredDomainForInspectCrabotView(view: string): CliDomain | undefined {
+  if (view === 'usage') return 'agent'
+  if (DOMAIN_VIEW_SET.has(view)) return view as CliDomain
+  return undefined
+}
 
 export interface ManagerSelfManagementContext {
   /** 每次工具调用都实时解析当前主体权限，不得传过期快照。 */
@@ -102,6 +119,8 @@ export interface CrabotInfoToolsDeps {
     default_impl: string
     statuses: Array<{ impl: string; ready: boolean; enabled: boolean; capabilities?: unknown }>
   }
+  /** 只读查询 Harness 模型 Token 用量与协作画像（自我认知）。 */
+  readonly getUsageSummary?: (params: InspectCrabotUsageParams) => Promise<unknown>
   readonly schedule?: ManagerScheduleToolsContext
   readonly selfManagement?: ManagerSelfManagementContext
 }
@@ -785,7 +804,7 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
   const inspectCrabot = defineTool({
     name: 'inspect_crabot',
     description:
-      '查询 crabot 的只读自省信息。view=deployment|config|capabilities|status 查拓扑/脱敏配置/能力/实时健康，' +
+      '查询 crabot 的只读自省信息。view=deployment|config|capabilities|status|usage 查拓扑/脱敏配置/能力/实时健康/Harness模型Token用量与协作画像（view=usage 可选 period 或 start/end 自选日期），' +
       'view=mcp|skill|provider|agent|channel|friend|permission|undo 按当前权限查询 Admin 脱敏详情（可传 ref/include_content）。',
     inputSchema: {
       type: 'object',
@@ -794,6 +813,13 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
         view: { type: 'string', enum: [...INSPECT_CRABOT_VIEWS] },
         ref: { type: 'string', description: '可选：按 ID 或名称查询单条记录（仅域视图生效）' },
         include_content: { type: 'boolean', description: '仅 view=skill 且传 ref 时返回 SKILL.md 正文' },
+        period: {
+          type: 'string',
+          enum: ['today', '7d', '30d', 'year', 'all', 'custom'],
+          description: '仅 view=usage 可选：统计周期预设（默认 30d）',
+        },
+        start: { type: 'string', description: '仅 view=usage 可选：起始日期 YYYY-MM-DD' },
+        end: { type: 'string', description: '仅 view=usage 可选：结束日期 YYYY-MM-DD' },
       },
       required: ['view'],
     },
@@ -804,6 +830,31 @@ export function buildCrabotInfoTools(deps: CrabotInfoToolsDeps): ToolDefinition[
       if (view === 'deployment') return getDeploymentInfo.call({}, context)
       if (view === 'config') return getConfigSummary.call({}, context)
       if (view === 'capabilities') return listCapabilities.call({}, context)
+      if (view === 'usage') {
+        try {
+          if (!deps.selfManagement) {
+            return fail(new Error('PERMISSION_DENIED: 缺少当前主体权限上下文'))
+          }
+          const permissions = await deps.selfManagement.resolvePermissions()
+          if (!permissions || !hasScheduleAccess(permissions.cli_access.agent, 'read')) {
+            return fail(new Error('PERMISSION_DENIED: 查询 usage 视图需要 cli_access.agent 读取或写入权限'))
+          }
+          if (!deps.getUsageSummary) throw new Error('Harness usage summary is unavailable')
+          const validPeriods = new Set(['today', '7d', '30d', 'year', 'all', 'custom'])
+          const period = typeof input.period === 'string' && validPeriods.has(input.period)
+            ? (input.period as InspectCrabotUsageParams['period'])
+            : undefined
+          const start = typeof input.start === 'string' && input.start.trim() ? input.start.trim() : undefined
+          const end = typeof input.end === 'string' && input.end.trim() ? input.end.trim() : undefined
+          return ok(await deps.getUsageSummary({
+            ...(period ? { period } : {}),
+            ...(start ? { start } : {}),
+            ...(end ? { end } : {}),
+          }))
+        } catch (error) {
+          return fail(error)
+        }
+      }
       if (view === 'status') {
         try {
           const health = await callAdmin<Record<string, never>, Record<string, unknown>>('get_system_health', {})

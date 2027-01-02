@@ -43,6 +43,7 @@ export interface BuiltinRuntimeContext {
   readonly incarnation_id?: string
   readonly workspace_git?: WorkerWorkspaceGitContext
   readonly worker_id: string
+  readonly manager_key?: string
   readonly workspace: Workspace
   /** Immutable AGENTS.md capture for the incarnation currently being configured. */
   readonly workspace_instructions?: WorkspaceInstructionPayload

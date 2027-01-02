@@ -33,6 +33,7 @@ export type {
 export {
   parseLlmJson,
   resetJsonFormatCapabilityCacheForTests,
+  resetStreamOptionsCapabilityCacheForTests,
 } from './llm-json.js'
 
 export {

@@ -12,6 +12,7 @@ export const CRABOT_BUILTIN_SKILL_NAMES: ReadonlySet<string> = new Set([
   'web-page-visual-check',
   'pptx-source-to-delivery',
   'tmp-page',
+  'harness-wrapped-report',
   'scrapling-official',
   'writing-plans',
   'systematic-debugging',
@@ -41,6 +42,7 @@ export const MAINLINE_ONLY_CRABOT_SKILL_NAMES: ReadonlySet<string> = new Set([
   'web-page-visual-check',
   'pptx-source-to-delivery',
   'tmp-page',
+  'harness-wrapped-report',
   'workspace-context-maintenance', // Preserve the existing child boundary, including historical catalogs.
 ])
 
@@ -102,6 +104,9 @@ export function selectMainlineWorkerSkills(
   }
 
   const selectedBuiltinNames = new Set<string>(REQUIRED_MAINLINE_WORKER_SKILL_NAMES)
+  if (byName.has('harness-wrapped-report')) {
+    selectedBuiltinNames.add('harness-wrapped-report')
+  }
   if (availableMcpServers.some((server) => server.name === 'scrapling')) {
     if (!byName.has('scrapling-official')) {
       throw new Error("worker capability policy: required Crabot builtin Skill 'scrapling-official' is unavailable")

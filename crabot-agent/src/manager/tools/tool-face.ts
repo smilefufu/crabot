@@ -34,7 +34,8 @@ import type { WorkerHarness } from '../../workers/harness/harness'
 import type { CancelPendingDelegationResult } from '../delegation-review.js'
 import {
   buildCrabotInfoTools,
-  INSPECT_CRABOT_DOMAIN_VIEWS,
+  requiredDomainForInspectCrabotView,
+  type InspectCrabotUsageParams,
   type ManagerScheduleToolsContext,
   type ManagerSelfManagementContext,
 } from './crabot-info.js'
@@ -86,6 +87,7 @@ export interface ToolFaceDeps {
   readonly memoryServer: McpServer
   readonly callAdmin: <P, R>(m: string, p: P) => Promise<R>
   readonly getRuntimeConfigSummary?: () => unknown
+  readonly getUsageSummary?: (params: InspectCrabotUsageParams) => Promise<unknown>
   readonly schedule?: ManagerScheduleToolsContext
   readonly selfManagement?: ManagerSelfManagementContext
   /** 该 manager 是否为保留的"系统任务"线程（决定 send_master_private / send_private_message 可见性）。 */
@@ -650,6 +652,7 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
   const infoTools = buildCrabotInfoTools({
     callAdmin: deps.callAdmin,
     getRuntimeConfigSummary: deps.getRuntimeConfigSummary,
+    ...(deps.getUsageSummary ? { getUsageSummary: deps.getUsageSummary } : {}),
     ...(deps.workerImplSnapshot ? { workerImplSnapshot: deps.workerImplSnapshot } : {}),
     ...(deps.schedule ? { schedule: deps.schedule } : {}),
     ...(deps.selfManagement ? { selfManagement: deps.selfManagement } : {}),
@@ -731,11 +734,12 @@ export function buildManagerToolFace(deps: ToolFaceDeps): ToolDefinition[] {
     } else if (original.name === 'inspect_crabot') {
       policy = { ...policy, async check(input) {
         const view = typeof input?.view === 'string' ? input.view : ''
-        if (!(INSPECT_CRABOT_DOMAIN_VIEWS as readonly string[]).includes(view)) return allowed
-        const access = principal()?.cli_access[view as CliDomain]
+        const domain = requiredDomainForInspectCrabotView(view)
+        if (!domain) return allowed
+        const access = principal()?.cli_access[domain]
         return access === 'read' || access === 'write'
           ? allowed
-          : denied('PERMISSION_DENIED', `查询 ${view} 域需要 cli_access.${view} 读取或写入权限`)
+          : denied('PERMISSION_DENIED', `查询 ${view} 视图需要 cli_access.${domain} 读取或写入权限`)
       } }
     } else if (original.name === 'manage_mcp' || original.name === 'manage_skill' || original.name === 'undo_crabot_change') {
       const domain: CliDomain = original.name === 'manage_mcp' ? 'mcp' : original.name === 'manage_skill' ? 'skill' : 'undo'

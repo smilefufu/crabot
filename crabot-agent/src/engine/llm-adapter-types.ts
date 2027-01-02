@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { assertExecutionProtection } from './execution-protection.js'
 import { StreamProcessor } from './stream-processor.js'
 import { type LLMJsonResponseFormat, parseLlmJson } from './llm-json.js'
+import { resolveDualTrackUsage } from './token-estimator.js'
 import {
   CONNECTION_RECOVERY_MAX_ELAPSED_MS,
   DEFAULT_MAX_RETRIES,
@@ -196,15 +197,123 @@ export interface LLMConfigSwap {
   readonly thinking?: LLMThinkingConfig
 }
 
+export type HarnessActorKind =
+  | 'manager'
+  | 'builtin_worker'
+  | 'subagent'
+  | 'claude_code_worker'
+  | 'codex_worker'
+  | 'memory'
+  | 'system'
+
+export type HarnessCallPurpose =
+  | 'inference'
+  | 'compaction'
+  | 'delegation_review'
+  | 'daily_reflection'
+  | 'memory'
+  | 'helper'
+
+export interface ObservedLlmUsageEvent {
+  readonly id: string
+  readonly ts: string
+  readonly duration_ms?: number
+  readonly actor_kind: HarnessActorKind
+  readonly purpose: HarnessCallPurpose
+  readonly provider_id?: string
+  readonly format?: string
+  readonly model_id: string
+  readonly manager_key?: string
+  readonly worker_id?: string
+  readonly input_tokens: number
+  readonly output_tokens: number
+  readonly cache_read_tokens: number
+  readonly cache_creation_tokens: number
+  readonly usage_source: 'provider' | 'estimated'
+  readonly tool_calls: number
+}
+
+export type UsageRecorder = (event: ObservedLlmUsageEvent) => void
+
+export interface UsageExecutionScope {
+  readonly recorder?: UsageRecorder
+  readonly actorKind?: HarnessActorKind
+  readonly purpose?: HarnessCallPurpose
+  readonly managerKey?: string
+  readonly workerId?: string
+}
+
 export interface LLMAdapter {
   /** 调用方从连接快照显式选取的安全标识，不能包含 endpoint 或 credential。 */
   readonly traceIdentity?: { readonly providerId?: string; readonly format?: string }
+  /** Harness 用量归属上下文（随 adapter 跨异步边界传递，避免并发串扰）。 */
+  readonly usageScope?: UsageExecutionScope
   /** 同步 best-effort 内部观察；未装配时不额外生成请求事实。 */
   onRequestLifecycle?: (event: LLMRequestEvent) => void
   // 统一只暴露 stream()：所有 LLM 调用走流式消费 + 缓冲整流重试（见 callNonStreaming）。
   // 2026-06 起移除了非流式 complete()——静默连接易被链路网关掐断，详见 stream-timeout.ts。
   stream(params: LLMStreamParams): AsyncGenerator<StreamChunk>
   updateConfig(config: Partial<LLMAdapterConfig>): void
+}
+
+export interface AdapterDecoration {
+  readonly traceIdentity?: { readonly providerId?: string; readonly format?: string }
+  readonly usageScope?: UsageExecutionScope
+  readonly onRequestLifecycle?: (event: LLMRequestEvent) => void
+  readonly stream?: (params: LLMStreamParams) => AsyncGenerator<StreamChunk>
+  readonly updateConfig?: (config: Partial<LLMAdapterConfig>) => void
+}
+
+function mergeUsageScope(
+  base: UsageExecutionScope | undefined,
+  override: UsageExecutionScope | undefined,
+): UsageExecutionScope | undefined {
+  if (!override) return base
+  if (!base) return override
+  return {
+    recorder: override.recorder ?? base.recorder,
+    actorKind: override.actorKind ?? base.actorKind,
+    purpose: override.purpose ?? base.purpose,
+    managerKey: override.managerKey ?? base.managerKey,
+    workerId: override.workerId ?? base.workerId,
+  }
+}
+
+/**
+ * 统一 LLMAdapter 装饰入口：确保任何行为包装（日志观察、消息投影、用量作用域叠加）
+ * 都确定性透传 traceIdentity、usageScope 与 onRequestLifecycle，杜绝手写对象字面量漏字段。
+ */
+export function decorateAdapter(adapter: LLMAdapter, decoration: AdapterDecoration): LLMAdapter {
+  const mergedScope = mergeUsageScope(adapter.usageScope, decoration.usageScope)
+  const mergedTraceIdentity = decoration.traceIdentity ?? adapter.traceIdentity
+  let lifecycleOverride = decoration.onRequestLifecycle
+  return {
+    ...(mergedTraceIdentity ? { traceIdentity: mergedTraceIdentity } : {}),
+    ...(mergedScope ? { usageScope: mergedScope } : {}),
+    get onRequestLifecycle() {
+      return lifecycleOverride ?? adapter.onRequestLifecycle
+    },
+    set onRequestLifecycle(handler) {
+      if (decoration.onRequestLifecycle !== undefined) {
+        lifecycleOverride = handler
+      } else {
+        adapter.onRequestLifecycle = handler
+      }
+    },
+    stream: decoration.stream ?? ((params) => adapter.stream(params)),
+    updateConfig: decoration.updateConfig ?? ((config) => adapter.updateConfig(config)),
+  }
+}
+
+export function wrapAdapterWithUsageScope(
+  adapter: LLMAdapter,
+  scope: UsageExecutionScope,
+  traceIdentity?: { readonly providerId?: string; readonly format?: string },
+): LLMAdapter {
+  return decorateAdapter(adapter, {
+    usageScope: scope,
+    ...(traceIdentity ? { traceIdentity } : {}),
+  })
 }
 
 export interface LLMAdapterConfig {
@@ -346,9 +455,10 @@ async function withStreamConsumptionRetry(
     startedAt ??= Date.now()
     const attemptStart = Date.now()
     requestAttempt++
+    const attemptRequestId = randomUUID()
     const observer = currentAdapter.onRequestLifecycle
     const request: LLMRequestEvent | undefined = observer || params.onRequestLifecycle ? {
-      requestId: randomUUID(), callId, attempt: requestAttempt,
+      requestId: attemptRequestId, callId, attempt: requestAttempt,
       providerId: currentAdapter.traceIdentity?.providerId,
       format: currentAdapter.traceIdentity?.format,
       model: currentRequestParams.model,
@@ -414,11 +524,41 @@ async function withStreamConsumptionRetry(
           releaseSlot?.()
         }
       })()
+      const endedAtMs = Date.now()
       const completed: LLMRequestEvent | undefined = request ? {
-        ...request, status: 'completed', endedAtMs: Date.now(), firstChunkMs, chunkCount,
+        ...request, status: 'completed', endedAtMs, firstChunkMs, chunkCount,
         ...(result.usage ? { usage: { ...result.usage } } : {}),
       } : undefined
       if (completed) observe(completed)
+      const adpScope = currentAdapter.usageScope
+      const usageRecorder = adpScope?.recorder
+      if (usageRecorder) {
+        try {
+          const dual = resolveDualTrackUsage(
+            result.usage,
+            { systemPrompt: params.systemPrompt, messages: params.messages, tools: params.tools },
+            result,
+          )
+          usageRecorder({
+            id: `req:${attemptRequestId}`,
+            ts: new Date(endedAtMs).toISOString(),
+            duration_ms: Math.max(0, endedAtMs - attemptStart),
+            actor_kind: adpScope.actorKind ?? 'system',
+            purpose: adpScope.purpose ?? 'inference',
+            ...(currentAdapter.traceIdentity?.providerId ? { provider_id: currentAdapter.traceIdentity.providerId } : {}),
+            ...(currentAdapter.traceIdentity?.format ? { format: currentAdapter.traceIdentity.format } : {}),
+            model_id: currentRequestParams.model,
+            ...(adpScope.managerKey ? { manager_key: adpScope.managerKey } : {}),
+            ...(adpScope.workerId ? { worker_id: adpScope.workerId } : {}),
+            input_tokens: dual.usage.inputTokens,
+            output_tokens: dual.usage.outputTokens,
+            cache_read_tokens: dual.usage.cacheReadTokens ?? 0,
+            cache_creation_tokens: dual.usage.cacheCreationTokens ?? 0,
+            usage_source: dual.usageSource,
+            tool_calls: result.toolUseBlocks.length,
+          })
+        } catch { /* usage ledger observation must never affect LLM responses */ }
+      }
       return {
         content: [
           // Reasoning items come first so they precede text/tool_use when replayed to Codex
@@ -433,6 +573,8 @@ async function withStreamConsumptionRetry(
           retries: attempt,
           firstChunkMs,
           chunkCount,
+          requestId: attemptRequestId,
+          modelId: currentRequestParams.model,
           ...(completed ? { request: completed } : {}),
         },
       }

@@ -48,6 +48,11 @@ import {
   type LLMAdapter,
   type ContentBlock,
 } from '../engine/index.js'
+import {
+  decorateAdapter,
+  type HarnessCallPurpose,
+  type UsageExecutionScope,
+} from '../engine/llm-adapter-types.js'
 import type { EngineUserMessage, HumanMessageQueueLike, LLMRequestEvent } from '../engine/types.js'
 import { ExecutionProtectionError } from '../engine/execution-protection.js'
 import { AsyncMutex } from '../workers/async-mutex'
@@ -2275,13 +2280,23 @@ export class ManagerLoop {
 
   private observeAdapter(episodeId: string, adapter: LLMAdapter, purpose: 'inference' | 'compaction' | 'delegation_review'): LLMAdapter {
     const writer = this.deps.traceWriter
-    if (!writer) return adapter
-    const mode = this.currentToolFaceState?.mode ?? 'progressive'
     const profile = managerToolProfileForWake(this.effectiveWakeForCurrentEpisode())
-    return {
-      traceIdentity: adapter.traceIdentity,
-      stream: (params) => adapter.stream(params),
-      updateConfig: (config) => adapter.updateConfig(config),
+    const effectivePurpose: HarnessCallPurpose =
+      purpose === 'inference' && profile === 'daily_reflection' ? 'daily_reflection' : purpose
+    const usageScope: UsageExecutionScope | undefined = adapter.usageScope
+      ? {
+          ...adapter.usageScope,
+          actorKind: 'manager',
+          purpose: effectivePurpose,
+          managerKey: this.deps.key,
+        }
+      : undefined
+    if (!writer) {
+      return usageScope ? decorateAdapter(adapter, { usageScope }) : adapter
+    }
+    const mode = this.currentToolFaceState?.mode ?? 'progressive'
+    return decorateAdapter(adapter, {
+      ...(usageScope ? { usageScope } : {}),
       onRequestLifecycle: (event: LLMRequestEvent) => {
         if (this.currentTraceId !== episodeId) return
         if (event.status === 'running') this.observedRequestCount++
@@ -2307,7 +2322,7 @@ export class ManagerLoop {
           },
         })
       },
-    }
+    })
   }
 
   private recordRequestCoverage(episodeId: string, resumed: boolean): void {
@@ -2829,10 +2844,7 @@ export class ManagerLoop {
     const inferenceAdapter = (current: LLMAdapter): LLMAdapter => {
       const observed = this.observeAdapter(episodeId, current, 'inference')
       const imageRefs = () => this.resumeCheckpoint?.state.imageRefs ?? state.imageRefs ?? []
-      return {
-        traceIdentity: observed.traceIdentity,
-        onRequestLifecycle: observed.onRequestLifecycle?.bind(observed),
-        updateConfig: (config) => observed.updateConfig(config),
+      return decorateAdapter(observed, {
         async *stream(params) {
           const projected = groupImages ? await groupImages.project(params.messages, imageRefs()) : params.messages
           const messages = projected.map(message => {
@@ -2842,7 +2854,7 @@ export class ManagerLoop {
           })
           yield* observed.stream({ ...params, messages })
         },
-      }
+      })
     }
 
     const reviewTools = overrides?.delegationReview ?? this.createEpisodeDelegationReview(episodeId)
@@ -2851,9 +2863,9 @@ export class ManagerLoop {
       ...(isBuiltinDailyReflection ? {} : { prepareToolBatch: (context: import('../engine/types.js').ToolBatchContext) =>
         reviewTools({
           ...context,
-          adapter: currentRawAdapter,
+          adapter: this.observeAdapter(episodeId, currentRawAdapter, 'delegation_review'),
           onConfigChanged: async () => ({
-            adapter: this.deps.adapter(),
+            adapter: this.observeAdapter(episodeId, this.deps.adapter(), 'delegation_review'),
             model: this.deps.model(),
             ...(this.deps.thinking ? { thinking: this.deps.thinking() } : {}),
           }),

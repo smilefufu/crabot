@@ -348,6 +348,7 @@ export interface WorkerCapabilityContext {
 export interface SpawnSpec {
   readonly workspace_git?: WorkerWorkspaceGitContext
   readonly worker_id: string
+  readonly manager_key?: string
   /** Harness-owned identity. Direct adapter tests may omit it, production Harness never does. */
   readonly incarnation_id?: IncarnationId
   readonly prompt: string

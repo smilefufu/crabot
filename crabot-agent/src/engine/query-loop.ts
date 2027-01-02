@@ -434,6 +434,7 @@ export async function runEngine(params: RunEngineParams): Promise<EngineResult> 
         llmCallMs,
         llmStartedAtMs,
         ...(forcedSummaryAttempt !== undefined ? { forcedSummaryAttempt } : {}),
+        modelId: response.diagnostics?.modelId ?? options.model,
         ...(response.usage ? { usage: response.usage } : {}),
         ...(response.diagnostics ? { diagnostics: response.diagnostics } : {}),
       }

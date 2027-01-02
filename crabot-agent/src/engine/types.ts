@@ -162,6 +162,7 @@ export interface ToolCallContext {
   /** Injected only while a builtin Worker invokes its child tools. */
   readonly worker_subagent?: {
     readonly worker_id: string
+    readonly manager_key?: string
     readonly parent_incarnation_id?: string
     readonly incarnation_id?: string
     /** Includes mainline incarnations without changing their persisted bg owner. */
@@ -261,6 +262,7 @@ export interface EngineLlmResponseEvent {
   readonly llmCallMs: number
   readonly llmStartedAtMs: number
   readonly forcedSummaryAttempt?: number
+  readonly modelId?: string
   readonly usage?: LLMTokenUsage
   readonly diagnostics?: LLMCallDiagnostics
 }
@@ -361,6 +363,10 @@ export interface LLMCallDiagnostics {
   readonly firstChunkMs?: number
   /** 本次成功 attempt 收到的 chunk 数 */
   readonly chunkCount: number
+  /** 每次成功 attempt 的稳定唯一请求 ID（即使未挂 onRequestLifecycle 也存在，供台账与历史重算幂等去重）。 */
+  readonly requestId?: string
+  /** 实际执行本次成功 attempt 的模型 ID。 */
+  readonly modelId?: string
   /** 启用请求观察时附带实际成功 attempt，供 checkpoint 补漏。 */
   readonly request?: LLMRequestEvent
 }

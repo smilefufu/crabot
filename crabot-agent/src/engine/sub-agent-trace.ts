@@ -57,9 +57,14 @@ function appendLlmResponseIfMissing(
       ...(assistantText.trim() ? { assistant_text: assistantText } : {}),
       tool_calls_count: event.toolCallsCount,
       ...(event.forcedSummaryAttempt !== undefined ? { forced_summary_attempt: event.forcedSummaryAttempt } : {}),
+      ...(event.modelId ?? event.diagnostics?.modelId ? { model_id: event.modelId ?? event.diagnostics?.modelId } : {}),
       ...(event.usage ? { usage: llmUsageToTrace(event.usage) } : {}),
       ...(event.diagnostics ? {
-        ...(event.diagnostics.request ? { request_id: event.diagnostics.request.requestId, call_id: event.diagnostics.request.callId } : {}),
+        ...(event.diagnostics.request
+          ? { request_id: event.diagnostics.request.requestId, call_id: event.diagnostics.request.callId }
+          : event.diagnostics.requestId
+            ? { request_id: event.diagnostics.requestId }
+            : {}),
         stream_retries: event.diagnostics.retries,
         ...(event.diagnostics.firstChunkMs !== undefined ? { first_chunk_ms: event.diagnostics.firstChunkMs } : {}),
         chunk_count: event.diagnostics.chunkCount,
